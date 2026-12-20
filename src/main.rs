@@ -183,6 +183,6 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
 #[cfg(not(target_os = "linux"))]
 fn run_scan(_args: ScanArgs) -> anyhow::Result<ExitCode> {
     anyhow::bail!(
-        "tls-xray live eBPF scanning requires Linux (x86_64 >= 5.15 or aarch64 >= 5.18 with BTF)"
+        "tls-xray live eBPF scanning requires Linux (x86_64 >= 5.15 or RHEL 9.4+ / EL9 with tracing bpf_spin_lock backport, or aarch64 >= 5.18 with BTF)"
     )
 }

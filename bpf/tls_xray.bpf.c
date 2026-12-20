@@ -61,7 +61,7 @@ struct dir_state {
     __u16 rec_rem;
     __u16 captured;
     __u8  hdr_buf[12];
-    __u32 _pad2;
+    __u32 seq;
 };
 
 struct sk_tls_state {
@@ -78,6 +78,8 @@ struct inflight_udp_rx {
     __u64 msg_name;
     __u32 nr_segs;
     __u32 msg_namelen;
+    __u8  is_v6;
+    __u8  _pad[7];
     struct io_seg segs[MAX_IOV_SEGS];
 };
 
@@ -289,6 +291,12 @@ static __always_inline void fill_udp_peer_from_msg_name(struct tls_xray_event_hd
         h->dst_port = bpf_ntohs(sin.sin_port);
         __builtin_memset(h->dst_ip, 0, sizeof(h->dst_ip));
         __builtin_memcpy(h->dst_ip, &sin.sin_addr.s_addr, 4);
+        if (sk) {
+            __u32 sa = BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr);
+            __builtin_memset(h->src_ip, 0, sizeof(h->src_ip));
+            if (sa != 0)
+                __builtin_memcpy(h->src_ip, &sa, 4);
+        }
     } else if (fam == AF_INET6_VAL && msg_namelen >= 28) {
         struct sockaddr_in6 sin6 = {};
         if (bpf_probe_read_kernel(&sin6, sizeof(sin6), (const void *)msg_name_ptr) < 0) return;
@@ -299,16 +307,27 @@ static __always_inline void fill_udp_peer_from_msg_name(struct tls_xray_event_hd
             __builtin_memcpy(h->dst_ip, &sin6.sin6_addr.in6_u.u6_addr8[12], 4);
             if (sk) {
                 __u32 sa = BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr);
-                if (sa != 0) {
-                    __builtin_memset(h->src_ip, 0, sizeof(h->src_ip));
+                __builtin_memset(h->src_ip, 0, sizeof(h->src_ip));
+                if (sa != 0)
                     __builtin_memcpy(h->src_ip, &sa, 4);
-                }
             }
         } else {
             h->ip_family = AF_INET6_VAL;
             __builtin_memcpy(h->dst_ip, &sin6.sin6_addr.in6_u.u6_addr8, 16);
         }
     }
+}
+
+static __always_inline int is_user_iov_iter(struct msghdr *msg) {
+    struct iov_iter___core *it = (struct iov_iter___core *)&msg->msg_iter;
+    __u8 iter_type = BPF_CORE_READ(it, iter_type);
+    if (iter_type == bpf_core_enum_value(enum iter_type___core, ITER_IOVEC___core))
+        return 1;
+    if (bpf_core_enum_value_exists(enum iter_type___core, ITER_UBUF___core) &&
+        bpf_core_field_exists(it->ubuf) &&
+        iter_type == bpf_core_enum_value(enum iter_type___core, ITER_UBUF___core))
+        return 1;
+    return 0;
 }
 
 static __always_inline int snapshot_iov_iter(struct msghdr *msg, struct inflight_io *io) {
@@ -398,11 +417,18 @@ static __always_inline void stamp_l1_to_l2(__u64 cookie) {
             h->peer_cert_pending = 0;
         }
         h->last_tls_ns = now;
-        if (h->ssl_ptr) {
+        /* Only bind ssl_sock_map while inside an active SSL handshake (hs_depth > 0) so
+         * cross-thread SSL_free() cannot be resurrected during the 5s post-handshake window. */
+        if (h->hs_depth > 0 && h->ssl_ptr) {
             struct ssl_key k = { .tgid = (__u32)(tid >> 32), .ssl_ptr = h->ssl_ptr };
             struct ssl_conn_state *cs = bpf_map_lookup_elem(&ssl_sock_map, &k);
             if (cs) {
-                cs->sock_cookie = cookie;
+                if (cs->sock_cookie != cookie) {
+                    cs->sock_cookie = cookie;
+                    cs->peer_cert_idx = 0;
+                    cs->local_cert_idx = 0;
+                    cs->peer_cert_pending = 0;
+                }
             } else {
                 struct ssl_conn_state init_cs = { .sock_cookie = cookie };
                 bpf_map_update_elem(&ssl_sock_map, &k, &init_cs, BPF_ANY);
@@ -586,6 +612,7 @@ static __always_inline int mark_dir_done(struct sk_tls_state *st, int is_rx) {
     struct dir_state *d = is_rx ? &st->rx : &st->tx;
     if (d->state != STATE_DONE) {
         d->state = STATE_DONE;
+        d->seq += 1;
         transitioned = 1;
     }
     bpf_spin_unlock(&st->lock);
@@ -605,15 +632,17 @@ static __always_inline void fail_closed_dir(struct sock *sk, struct sk_tls_state
 static __always_inline int is_tcp_stream_at_start(struct sock *sk, int is_rx) {
     struct tcp_sock *tp = (struct tcp_sock *)sk;
     if (is_rx) {
-        /* tp->bytes_received increments in softirq (tcp_rcv_nxt_update) before tcp_recvmsg().
-         * Unread bytes sitting in Recv-Q equal (u32)(rcv_nxt - copied_seq), so bytes already
-         * consumed by userspace before this call = bytes_received - (rcv_nxt - copied_seq).
-         * Read bytes_received before copied_seq/rcv_nxt so concurrent softirq arrival never false-rejects. */
+        /* Lockless read boundary against softirq tcp_rcv_nxt_update():
+         * tp->rcv_nxt and tp->bytes_received advance in softirq without holding a lock shared
+         * with this fentry probe. Reading rcv_nxt/copied_seq BEFORE bytes_received is fail-closed:
+         * a concurrent softirq arrival increases bytes_received relative to the earlier unread
+         * snapshot, so a mid-stream socket can never slip through as offset 0 (in the rare race
+         * on byte-0 it safely fails closed). */
+        __u32 rcv_nxt = BPF_CORE_READ(tp, rcv_nxt);
+        __u32 copied = BPF_CORE_READ(tp, copied_seq);
         __u64 bytes_rx = BPF_CORE_READ(tp, bytes_received);
         if (bytes_rx == 0)
             return 1;
-        __u32 copied = BPF_CORE_READ(tp, copied_seq);
-        __u32 rcv_nxt = BPF_CORE_READ(tp, rcv_nxt);
         __u64 unread = (__u64)(__u32)(rcv_nxt - copied);
         return bytes_rx <= unread;
     } else {
@@ -666,14 +695,8 @@ static __always_inline int enter_l1(struct sock *sk, struct msghdr *msg, void *i
 }
 
 static __always_inline int exit_l1(struct sock *sk, void *inflight_map, int is_rx, int ret) {
-    struct sk_tls_state *st = bpf_sk_storage_get(&sk_state_map, sk, 0, 0);
-    if (st) {
-        bpf_spin_lock(&st->lock);
-        __u8 cur_state = is_rx ? st->rx.state : st->tx.state;
-        bpf_spin_unlock(&st->lock);
-        if (cur_state == STATE_DONE) return 0;
-    }
-
+    /* Always drain any inflight_map[tid] entry BEFORE STATE_DONE early return so
+     * concurrent transitions to STATE_DONE never leave stale per-tid entries behind. */
     __u64 tid = bpf_get_current_pid_tgid();
     struct inflight_io *io = bpf_map_lookup_elem(inflight_map, &tid);
     int has_io = 0;
@@ -682,6 +705,14 @@ static __always_inline int exit_l1(struct sock *sk, void *inflight_map, int is_r
         copy = *io;
         has_io = 1;
         bpf_map_delete_elem(inflight_map, &tid);
+    }
+
+    struct sk_tls_state *st = bpf_sk_storage_get(&sk_state_map, sk, 0, 0);
+    if (st) {
+        bpf_spin_lock(&st->lock);
+        __u8 cur_state = is_rx ? st->rx.state : st->tx.state;
+        bpf_spin_unlock(&st->lock);
+        if (cur_state == STATE_DONE) return 0;
     }
 
     if (ret <= 0) return 0;
@@ -703,12 +734,14 @@ static __always_inline int exit_l1(struct sock *sk, void *inflight_map, int is_r
     fill_common_hdr(&sc->hdr, kind, cookie, 0, sk);
 
     __u8 already_done = 0;
+    __u32 start_seq = 0;
     bpf_spin_lock(&st->lock);
     struct dir_state *d = is_rx ? &st->rx : &st->tx;
     if (d->state == STATE_DONE) {
         already_done = 1;
     } else {
         sc->dir_work = *d;
+        start_seq = d->seq;
     }
     bpf_spin_unlock(&st->lock);
     if (already_done) {
@@ -734,14 +767,25 @@ static __always_inline int exit_l1(struct sock *sk, void *inflight_map, int is_r
         bump_stat(STAT_FAIL_CLOSED_ERRORS);
     }
 
-    /* Monotonic write-back under spinlock: never revert STATE_DONE set concurrently */
+    /* Monotonic write-back under spinlock with seq version guard: never revert STATE_DONE
+     * and never clobber a concurrent handshake-phase update on the same direction. */
+    int seq_raced = 0;
     bpf_spin_lock(&st->lock);
     d = is_rx ? &st->rx : &st->tx;
     if (d->state != STATE_DONE) {
-        *d = sc->dir_work;
+        if (d->seq != start_seq) {
+            d->state = STATE_DONE;
+            d->seq += 1;
+            seq_raced = 1;
+        } else {
+            sc->dir_work.seq = start_seq + 1;
+            *d = sc->dir_work;
+        }
     }
     bpf_spin_unlock(&st->lock);
     release_busy(&sc->in_use);
+    if (seq_raced)
+        bump_stat(STAT_FAIL_CLOSED_ERRORS);
     return 0;
 }
 
@@ -973,18 +1017,33 @@ static __always_inline int handle_udp_send_enter(struct sock *sk, struct msghdr 
     __u32 msg_namelen = BPF_CORE_READ(msg, msg_namelen);
 
     if (is_v6) {
-        /* Guard dual-stack IPv4-mapped ::ffff:0:0/96 which delegates to udp_sendmsg */
-        __u16 dport = BPF_CORE_READ(sk, __sk_common.skc_dport);
-        if (dport != 0) {
-            __u8 v6[16] = {};
-            BPF_CORE_READ_INTO(&v6, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
-            if (is_ipv4_mapped_v6(v6)) return 0;
-        } else if (msg_name && msg_namelen >= 28) {
-            struct sockaddr_in6 sin6 = {};
-            if (bpf_probe_read_kernel(&sin6, sizeof(sin6), (const void *)msg_name) == 0 &&
-                sin6.sin6_family == AF_INET6_VAL &&
-                is_ipv4_mapped_v6(sin6.sin6_addr.in6_u.u6_addr8))
-                return 0;
+        /* Mirror net/ipv6/udp.c udpv6_sendmsg() delegation to udp_sendmsg() so nested
+         * udpv6_sendmsg -> udp_sendmsg never double-tracks or collides on inflight_udp_tx_map:
+         *   1. Corked IPv4 pending on AF_INET6 socket (`up->pending == AF_INET`)
+         *   2. Explicit `msg_name` (even on connected sockets) with AF_INET or ::ffff:0:0/96
+         *   3. Connected peer `skc_v6_daddr` in ::ffff:0:0/96 when `msg_name` is absent */
+        struct udp_sock *up = (struct udp_sock *)sk;
+        if (BPF_CORE_READ(up, pending) == AF_INET_VAL)
+            return 0;
+        if (msg_name && msg_namelen >= 2) {
+            __u16 fam = 0;
+            if (bpf_probe_read_kernel(&fam, sizeof(fam), (const void *)msg_name) == 0) {
+                if (fam == AF_INET_VAL)
+                    return 0;
+                if (fam == AF_INET6_VAL && msg_namelen >= 28) {
+                    struct sockaddr_in6 sin6 = {};
+                    if (bpf_probe_read_kernel(&sin6, sizeof(sin6), (const void *)msg_name) == 0 &&
+                        is_ipv4_mapped_v6(sin6.sin6_addr.in6_u.u6_addr8))
+                        return 0;
+                }
+            }
+        } else {
+            __u16 dport = BPF_CORE_READ(sk, __sk_common.skc_dport);
+            if (dport != 0) {
+                __u8 v6[16] = {};
+                BPF_CORE_READ_INTO(&v6, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+                if (is_ipv4_mapped_v6(v6)) return 0;
+            }
         }
     }
 
@@ -1001,6 +1060,7 @@ static __always_inline int handle_udp_send_enter(struct sock *sk, struct msghdr 
         .msg_name = msg_name,
         .nr_segs = io.nr_segs,
         .msg_namelen = msg_namelen,
+        .is_v6 = (__u8)is_v6,
     };
     #pragma unroll
     for (int i = 0; i < MAX_IOV_SEGS; i++) {
@@ -1012,14 +1072,14 @@ static __always_inline int handle_udp_send_enter(struct sock *sk, struct msghdr 
     return 0;
 }
 
-static __always_inline int handle_udp_send_exit(struct sock *sk, size_t len, int ret) {
+static __always_inline int handle_udp_send_exit(struct sock *sk, size_t len, int ret, int is_v6) {
     __u64 tid = bpf_get_current_pid_tgid();
     struct inflight_udp_rx *tx = bpf_map_lookup_elem(&inflight_udp_tx_map, &tid);
-    if (!tx) return 0;
+    if (!tx || tx->is_v6 != (__u8)is_v6) return 0;
     struct inflight_udp_rx copy = *tx;
     bpf_map_delete_elem(&inflight_udp_tx_map, &tid);
 
-    /* P2-5: Never emit QUIC TX events when udp_sendmsg/udpv6_sendmsg failed (ret <= 0) */
+    /* Never emit QUIC TX events when udp_sendmsg/udpv6_sendmsg failed (ret <= 0) */
     if (ret < 24 || copy.sk != (__u64)sk) return 0;
     __u32 dlen = (__u32)ret;
     if ((__u64)dlen > len) dlen = (__u32)len;
@@ -1048,7 +1108,7 @@ static __always_inline int handle_udp_recv_enter(struct sock *sk, struct msghdr 
     return 0;
 }
 
-static __always_inline int handle_udp_recv_exit(struct sock *sk, size_t len, int flags, int ret) {
+static __always_inline int handle_udp_recv_exit(struct sock *sk, struct msghdr *msg, size_t len, int flags, int ret) {
     __u64 tid = bpf_get_current_pid_tgid();
     struct inflight_udp_rx *rx = bpf_map_lookup_elem(&inflight_udp_rx_map, &tid);
     int has_rx = 0;
@@ -1060,7 +1120,9 @@ static __always_inline int handle_udp_recv_exit(struct sock *sk, size_t len, int
     }
     if (len < 24 || ret < 24 || ((__u32)flags & MSG_SKIP_MASK)) return 0;
     if (!has_rx || copy.sk != (__u64)sk) {
-        bump_stat(STAT_RINGBUF_DROPS_L1);
+        /* Do not charge expected kernel-buffer skips (e.g. ITER_KVEC/ITER_BVEC) to drop metrics. */
+        if (has_rx || is_user_iov_iter(msg))
+            bump_stat(STAT_RINGBUF_DROPS_L1);
         return 0;
     }
     __u32 dlen = (__u32)ret;
@@ -1081,7 +1143,7 @@ int BPF_PROG(udp_sendmsg_enter, struct sock *sk, struct msghdr *msg, size_t len)
 
 SEC("fexit/udp_sendmsg")
 int BPF_PROG(udp_sendmsg_exit, struct sock *sk, struct msghdr *msg, size_t len, int ret) {
-    return handle_udp_send_exit(sk, len, ret);
+    return handle_udp_send_exit(sk, len, ret, 0);
 }
 
 SEC("fentry/udpv6_sendmsg")
@@ -1091,7 +1153,7 @@ int BPF_PROG(udpv6_sendmsg_enter, struct sock *sk, struct msghdr *msg, size_t le
 
 SEC("fexit/udpv6_sendmsg")
 int BPF_PROG(udpv6_sendmsg_exit, struct sock *sk, struct msghdr *msg, size_t len, int ret) {
-    return handle_udp_send_exit(sk, len, ret);
+    return handle_udp_send_exit(sk, len, ret, 1);
 }
 
 SEC("fentry/udp_recvmsg")
@@ -1103,7 +1165,7 @@ int BPF_PROG(udp_recvmsg_enter_v515, struct sock *sk, struct msghdr *msg, size_t
 SEC("fexit/udp_recvmsg")
 int BPF_PROG(udp_recvmsg_exit_v515, struct sock *sk, struct msghdr *msg, size_t len,
              int noblock, int flags, int *addr_len, int ret) {
-    return handle_udp_recv_exit(sk, len, flags, ret);
+    return handle_udp_recv_exit(sk, msg, len, flags, ret);
 }
 
 SEC("fentry/udp_recvmsg")
@@ -1115,7 +1177,7 @@ int BPF_PROG(udp_recvmsg_enter_v519, struct sock *sk, struct msghdr *msg, size_t
 SEC("fexit/udp_recvmsg")
 int BPF_PROG(udp_recvmsg_exit_v519, struct sock *sk, struct msghdr *msg, size_t len,
              int flags, int *addr_len, int ret) {
-    return handle_udp_recv_exit(sk, len, flags, ret);
+    return handle_udp_recv_exit(sk, msg, len, flags, ret);
 }
 
 SEC("fentry/udpv6_recvmsg")
@@ -1127,7 +1189,7 @@ int BPF_PROG(udpv6_recvmsg_enter_v515, struct sock *sk, struct msghdr *msg, size
 SEC("fexit/udpv6_recvmsg")
 int BPF_PROG(udpv6_recvmsg_exit_v515, struct sock *sk, struct msghdr *msg, size_t len,
              int noblock, int flags, int *addr_len, int ret) {
-    return handle_udp_recv_exit(sk, len, flags, ret);
+    return handle_udp_recv_exit(sk, msg, len, flags, ret);
 }
 
 SEC("fentry/udpv6_recvmsg")
@@ -1139,7 +1201,7 @@ int BPF_PROG(udpv6_recvmsg_enter_v519, struct sock *sk, struct msghdr *msg, size
 SEC("fexit/udpv6_recvmsg")
 int BPF_PROG(udpv6_recvmsg_exit_v519, struct sock *sk, struct msghdr *msg, size_t len,
              int flags, int *addr_len, int ret) {
-    return handle_udp_recv_exit(sk, len, flags, ret);
+    return handle_udp_recv_exit(sk, msg, len, flags, ret);
 }
 
 /* --- Layer 2A: OpenSSL / BoringSSL ABI-Stable X.509 DER & Verification Probes --- */
@@ -1431,21 +1493,28 @@ __noinline int tls_xray_der_is_self_signed(__u32 slot, __u32 der_len) {
     __u32 subject_off = pos + hsz;
     __u32 subject_len = vlen;
 
-    if (issuer_len != subject_len || issuer_len < 4)
+    /* Full DN comparison up to 256 bytes (8 bytes/step, exact tail guard).
+     * DNs > 256 bytes conservatively return 0 so normal leaf certs are never
+     * misclassified into the 4-slot self-signed root CA bucket. */
+    if (issuer_len != subject_len || issuer_len < 4 || issuer_len > 256)
         return 0;
 
-    for (int i = 0; i < 16; i++) {
-        if ((__u32)i < issuer_len) {
-            __u8 a = buf[(issuer_off + (__u32)i) & (TLS_XRAY_MAX_DER - 1)];
-            __u8 b = buf[(subject_off + (__u32)i) & (TLS_XRAY_MAX_DER - 1)];
-            if (a != b) return 0;
+    for (int i = 0; i < 32; i++) {
+        __u32 base = (__u32)i * 8;
+        if (base >= issuer_len)
+            break;
+        __u32 diff = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            __u32 off = base + (__u32)j;
+            if (off < issuer_len) {
+                __u8 a = buf[(issuer_off + off) & (TLS_XRAY_MAX_DER - 1)];
+                __u8 b = buf[(subject_off + off) & (TLS_XRAY_MAX_DER - 1)];
+                diff |= (__u32)(a ^ b);
+            }
         }
-        if (issuer_len > 16) {
-            __u32 tail = issuer_len - 16 + (__u32)i;
-            __u8 a = buf[(issuer_off + tail) & (TLS_XRAY_MAX_DER - 1)];
-            __u8 b = buf[(subject_off + tail) & (TLS_XRAY_MAX_DER - 1)];
-            if (a != b) return 0;
-        }
+        if (diff != 0)
+            return 0;
     }
     return 1;
 }

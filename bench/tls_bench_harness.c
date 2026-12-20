@@ -421,7 +421,7 @@ static void *burst_worker_fn(void *arg) {
                 break;
             }
         } else {
-            if (now_ns() >= w->deadline_ns) {
+            if (now_ns() >= __atomic_load_n(&w->deadline_ns, __ATOMIC_ACQUIRE)) {
                 break;
             }
         }

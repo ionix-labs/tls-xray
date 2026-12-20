@@ -41,7 +41,8 @@ securityContext:
     drop:
       - ALL
     add:
-      # Layer-1 eBPF fentry/fexit + RingBuf + SK_STORAGE (no CAP_NET_ADMIN / CAP_SYS_ADMIN)
+      # Layer-1 eBPF fentry/fexit + RingBuf + SK_STORAGE + bpf_spin_lock (no CAP_NET_ADMIN / CAP_SYS_ADMIN)
+      # Requires x86_64 Linux >= 5.15 (or RHEL 9.4+ / EL9 with tracing bpf_spin_lock backport) or aarch64 >= 5.18
       - BPF
       - PERFMON
       # Layer-2 cross-UID container /proc/[pid]/root OpenSSL & Go uprobe discovery

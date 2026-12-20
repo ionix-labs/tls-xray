@@ -19,8 +19,9 @@ mod linux_impl {
         decode_ringbuf_event_ref, EventKind, KernelEvent, KernelEventRef, ProbeStats, STAT_COUNT,
     };
     use crate::probe::discovery::{
-        discover_targets, discover_targets_for_pid, DiscoveryCache, LibraryTarget,
-        UprobeLinkRegistry, EVICT_AFTER_MISSED_ROUNDS, MAX_ATTACHED_INODES,
+        collect_candidates_for_pid, collect_discovery_candidates, inspect_candidate,
+        process_discovery_candidates, DiscoveryCache, LibraryTarget, UprobeLinkRegistry,
+        EVICT_AFTER_MISSED_ROUNDS, MAX_ATTACHED_INODES,
     };
 
     mod skel {
@@ -29,6 +30,27 @@ mod linux_impl {
     use skel::{TlsXraySkel, TlsXraySkelBuilder};
 
     const MAX_SCANNED_PIDS: usize = 4_096;
+
+    /// Probe whether the running kernel supports `bpf_spin_lock` inside `BPF_PROG_TYPE_TRACING`
+    /// (`fentry`/`fexit` trampolines). Upstream Linux added this in 5.15; RHEL 9.4+ / EL9 backports
+    /// it onto 5.14-el9, while vanilla 5.14 and early unbackported EL9 kernels reject it.
+    fn probe_tracing_spin_lock_support() -> Result<()> {
+        let supported = unsafe {
+            libbpf_rs::libbpf_sys::libbpf_probe_bpf_helper(
+                libbpf_rs::libbpf_sys::BPF_PROG_TYPE_TRACING,
+                libbpf_rs::libbpf_sys::BPF_FUNC_spin_lock,
+                std::ptr::null(),
+            )
+        };
+        if supported == 0 {
+            bail!(
+                "kernel does not support bpf_spin_lock in BPF_PROG_TYPE_TRACING (fentry/fexit); \
+                 tls-xray requires Linux >= 5.15 (x86_64) / >= 5.18 (aarch64) or an RHEL 9.4+ / EL9 \
+                 kernel with the tracing bpf_spin_lock backport"
+            );
+        }
+        Ok(())
+    }
 
     /// Inspect `/sys/kernel/btf/vmlinux` to determine exact parameter count (`vlen`) of a kernel function.
     /// Returns `Ok(None)` if the function is absent (e.g. `udpv6_recvmsg` when IPv6 is disabled).
@@ -107,6 +129,8 @@ mod linux_impl {
             open_obj: &'obj mut MaybeUninit<OpenObject>,
             cfg: ProbeConfig,
         ) -> Result<Self> {
+            probe_tracing_spin_lock_support()?;
+
             let tcp_vlen = detect_btf_func_vlen("tcp_recvmsg")?
                 .ok_or_else(|| anyhow!("BTF symbol `tcp_recvmsg` not found in vmlinux BTF"))?;
             if tcp_vlen != 5 && tcp_vlen != 6 {
@@ -195,7 +219,7 @@ mod linux_impl {
             let attach_req = |res: libbpf_rs::Result<Link>, name: &str| -> Result<Link> {
                 res.map_err(|e| {
                     anyhow!(
-                        "failed to attach fentry/fexit `{name}`: {e} (requires x86_64 >= 5.15 / RHEL9 el9 or aarch64 >= 5.18)"
+                        "failed to attach fentry/fexit `{name}`: {e} (requires x86_64 >= 5.15 or RHEL 9.4+ / EL9 with tracing bpf_spin_lock backport, or aarch64 >= 5.18)"
                     )
                 })
             };
@@ -399,9 +423,11 @@ mod linux_impl {
                 }
             }
 
-            if let Some(&off) = target.openssl_symbols.get("SSL_free") {
-                if let Ok(l) = progs.on_ssl_free.attach_uprobe(false, -1, p, off as usize) {
-                    target_links.push(l);
+            for cleanup_sym in ["SSL_free", "SSL_clear"] {
+                if let Some(&off) = target.openssl_symbols.get(cleanup_sym) {
+                    if let Ok(l) = progs.on_ssl_free.attach_uprobe(false, -1, p, off as usize) {
+                        target_links.push(l);
+                    }
                 }
             }
 
@@ -464,22 +490,22 @@ mod linux_impl {
         }
 
         pub fn attach_discovered_uprobes(&mut self, include_system_dirs: bool) {
-            let scan = discover_targets(
+            let scan = collect_discovery_candidates(
                 &self.cfg.extra_libs,
-                &mut self.discovery_cache,
+                &self.discovery_cache,
                 include_system_dirs,
             );
-            for t in &scan.targets {
-                if Self::attach_target_to_progs(&mut self.skel.progs, &mut self.uprobe_registry, t)
-                {
-                    self.discovery_cache.mark_attached((t.dev, t.ino));
-                }
-            }
-            if !include_system_dirs {
-                let evicted = self.uprobe_registry.record_scan_round(&scan.live_inodes);
-                self.discovery_cache
-                    .evict_inodes(&evicted, &scan.live_inodes);
-            }
+            let live_opt = (!include_system_dirs).then_some(&scan.live_inodes);
+            let progs = &mut self.skel.progs;
+            let _ = process_discovery_candidates(
+                &scan.candidates,
+                live_opt,
+                &mut self.uprobe_registry,
+                &mut self.discovery_cache,
+                true,
+                inspect_candidate,
+                |registry, target| Self::attach_target_to_progs(progs, registry, target),
+            );
             self.attached_libs = self.uprobe_registry.attached_paths();
             if include_system_dirs && !self.cfg.extra_libs.is_empty() {
                 use std::os::unix::fs::MetadataExt;
@@ -580,17 +606,22 @@ mod linux_impl {
                             self.scanned_pids.clear();
                         }
                         if self.scanned_pids.insert((pid, cgroup_id)) {
-                            let targets =
-                                discover_targets_for_pid(pid, &mut self.discovery_cache);
-                            for t in &targets {
-                                if Self::attach_target_to_progs(
-                                    &mut self.skel.progs,
-                                    &mut self.uprobe_registry,
-                                    t,
-                                ) {
-                                    self.discovery_cache.mark_attached((t.dev, t.ino));
-                                    self.attached_libs = self.uprobe_registry.attached_paths();
-                                }
+                            let candidates =
+                                collect_candidates_for_pid(pid, &self.discovery_cache);
+                            let progs = &mut self.skel.progs;
+                            let newly_attached = process_discovery_candidates(
+                                &candidates,
+                                None,
+                                &mut self.uprobe_registry,
+                                &mut self.discovery_cache,
+                                true,
+                                inspect_candidate,
+                                |registry, target| {
+                                    Self::attach_target_to_progs(progs, registry, target)
+                                },
+                            );
+                            if newly_attached > 0 {
+                                self.attached_libs = self.uprobe_registry.attached_paths();
                             }
                         }
                     }

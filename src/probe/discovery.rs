@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Result};
 #[cfg(target_os = "linux")]
@@ -110,11 +111,19 @@ pub const MAX_NEGATIVE_INODES: usize = 8_192;
 pub const MAX_ATTACHED_INODES: usize = 256;
 pub const EVICT_AFTER_MISSED_ROUNDS: u32 = 3;
 
+static UPROBE_CAPACITY_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Total number of unique inodes skipped because `UprobeLinkRegistry` was at its hard capacity cap.
+pub fn uprobe_capacity_rejection_count() -> u64 {
+    UPROBE_CAPACITY_REJECTIONS.load(Ordering::Relaxed)
+}
+
 pub const L2_OPENSSL_SYMBOLS: &[&str] = &[
     "SSL_do_handshake",
     "SSL_connect",
     "SSL_accept",
     "SSL_free",
+    "SSL_clear",
     "d2i_X509",
     "i2d_X509",
     "X509_verify_cert",
@@ -174,6 +183,9 @@ pub struct DiscoveryCache {
     pub attached_inodes: HashSet<(u64, u64)>,
     /// Backing `(dev, ino)` inodes inspected with 0 matching TLS/Go symbols.
     pub negative_inodes: HashSet<(u64, u64)>,
+    /// Backing `(dev, ino)` inodes skipped while `UprobeLinkRegistry` is full (prevents 3s ELF parse storms).
+    pub capacity_rejected_inodes: HashSet<(u64, u64)>,
+    capacity_rejections: u64,
 }
 
 impl DiscoveryCache {
@@ -182,11 +194,14 @@ impl DiscoveryCache {
     }
 
     pub fn is_known(&self, key: &(u64, u64)) -> bool {
-        self.attached_inodes.contains(key) || self.negative_inodes.contains(key)
+        self.attached_inodes.contains(key)
+            || self.negative_inodes.contains(key)
+            || self.capacity_rejected_inodes.contains(key)
     }
 
     pub fn mark_attached(&mut self, key: (u64, u64)) {
         self.negative_inodes.remove(&key);
+        self.capacity_rejected_inodes.remove(&key);
         self.attached_inodes.insert(key);
     }
 
@@ -200,16 +215,153 @@ impl DiscoveryCache {
         self.negative_inodes.insert(key);
     }
 
-    /// Remove evicted inodes from `attached_inodes` and prune stale non-live `negative_inodes`.
+    /// Record an inode skipped because the uprobe registry reached its hard cap.
+    /// Returns `true` the first time `key` is rejected in the current full-capacity window.
+    pub fn mark_capacity_rejected(&mut self, key: (u64, u64)) -> bool {
+        if self.attached_inodes.contains(&key) || self.capacity_rejected_inodes.contains(&key) {
+            return false;
+        }
+        if self.capacity_rejected_inodes.len() >= MAX_NEGATIVE_INODES {
+            self.capacity_rejected_inodes.clear();
+        }
+        self.capacity_rejected_inodes.insert(key);
+        self.capacity_rejections = self.capacity_rejections.saturating_add(1);
+        true
+    }
+
+    /// Total capacity-rejection events recorded on this cache instance.
+    #[inline]
+    pub fn capacity_rejections(&self) -> u64 {
+        self.capacity_rejections
+    }
+
+    /// Clear deferred full-capacity inodes once registry slots become available again.
+    pub fn clear_capacity_rejected(&mut self) {
+        self.capacity_rejected_inodes.clear();
+    }
+
+    /// Remove evicted inodes from `attached_inodes`, clear deferred capacity-rejected inodes when
+    /// slots were freed, and prune stale non-live `negative_inodes`.
     pub fn evict_inodes(&mut self, evicted: &[(u64, u64)], live_inodes: &HashSet<(u64, u64)>) {
         for key in evicted {
             self.attached_inodes.remove(key);
             self.negative_inodes.remove(key);
+            self.capacity_rejected_inodes.remove(key);
+        }
+        if !evicted.is_empty() {
+            self.capacity_rejected_inodes.clear();
+        } else if !live_inodes.is_empty() && !self.capacity_rejected_inodes.is_empty() {
+            // Reclaim exited processes' overflow inodes on every scan round so sustained full-cap
+            // operation never accumulates stale entries in `capacity_rejected_inodes`.
+            self.capacity_rejected_inodes
+                .retain(|k| live_inodes.contains(k));
         }
         if !live_inodes.is_empty() && self.negative_inodes.len() > MAX_NEGATIVE_INODES / 2 {
             self.negative_inodes.retain(|k| live_inodes.contains(k));
         }
     }
+}
+
+/// Candidate ELF binary/shared-library discovered before expensive ELF symbol inspection.
+#[derive(Debug, Clone)]
+pub struct DiscoveryCandidate {
+    pub path: PathBuf,
+    pub fallback_path: Option<PathBuf>,
+    pub dev: u64,
+    pub ino: u64,
+    pub check_go: bool,
+    pub is_system: bool,
+}
+
+/// Outcome of inspecting a single candidate ELF before attempting attachment.
+#[derive(Debug)]
+pub enum CandidateInspection<T> {
+    Target(T),
+    NoSymbols,
+    TransientError,
+}
+
+/// Record a registry-capacity rejection, optionally updating the process-wide Prometheus counter
+/// and emitting a power-of-two throttled stderr warning.
+pub fn record_capacity_rejection(
+    cache: &mut DiscoveryCache,
+    key: (u64, u64),
+    path: &Path,
+    max_inodes: usize,
+    record_global_metric: bool,
+) -> bool {
+    if !cache.mark_capacity_rejected(key) {
+        return false;
+    }
+    if record_global_metric {
+        let count = UPROBE_CAPACITY_REJECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 5 || count.is_power_of_two() {
+            eprintln!(
+                "tls-xray: warning: uprobe link registry full ({max_inodes}/{max_inodes}); skipping ELF inspection and attach for {} (rejections={count})",
+                path.display()
+            );
+        }
+    }
+    true
+}
+
+/// Evict stale inodes BEFORE inspecting/attaching new candidates (P2-7) and gate ELF inspection
+/// on registry capacity (P1-4) so a full 256-slot registry never triggers 3s ELF parse storms.
+pub fn process_discovery_candidates<L, T, FInspect, FAttach>(
+    candidates: &[DiscoveryCandidate],
+    live_inodes: Option<&HashSet<(u64, u64)>>,
+    registry: &mut UprobeLinkRegistry<L>,
+    cache: &mut DiscoveryCache,
+    record_global_metric: bool,
+    mut inspect: FInspect,
+    mut attach: FAttach,
+) -> usize
+where
+    FInspect: FnMut(&DiscoveryCandidate) -> CandidateInspection<T>,
+    FAttach: FnMut(&mut UprobeLinkRegistry<L>, &T) -> bool,
+{
+    if let Some(live) = live_inodes {
+        let evicted = registry.record_scan_round(live);
+        cache.evict_inodes(&evicted, live);
+    }
+    if !registry.is_full() && !cache.capacity_rejected_inodes.is_empty() {
+        cache.clear_capacity_rejected();
+    }
+
+    let mut attached_count = 0usize;
+    let max_inodes = registry.max_inodes();
+
+    for cand in candidates {
+        let key = (cand.dev, cand.ino);
+        if cache.is_known(&key) {
+            continue;
+        }
+        if !registry.can_attach(&key) {
+            record_capacity_rejection(cache, key, &cand.path, max_inodes, record_global_metric);
+            continue;
+        }
+        match inspect(cand) {
+            CandidateInspection::Target(target) => {
+                if attach(registry, &target) {
+                    cache.mark_attached(key);
+                    attached_count += 1;
+                } else if !registry.can_attach(&key) {
+                    record_capacity_rejection(
+                        cache,
+                        key,
+                        &cand.path,
+                        max_inodes,
+                        record_global_metric,
+                    );
+                }
+            }
+            CandidateInspection::NoSymbols => {
+                cache.mark_negative(key);
+            }
+            CandidateInspection::TransientError => {}
+        }
+    }
+    attached_count
 }
 
 #[derive(Debug)]
@@ -245,6 +397,18 @@ impl<L> UprobeLinkRegistry<L> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn max_inodes(&self) -> usize {
+        self.max_inodes
+    }
+
+    pub fn available_slots(&self) -> usize {
+        self.max_inodes.saturating_sub(self.entries.len())
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= self.max_inodes
     }
 
     pub fn contains(&self, key: &(u64, u64)) -> bool {
@@ -651,6 +815,225 @@ pub fn inspect_elf_streaming(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub struct CandidateScanResult {
+    pub candidates: Vec<DiscoveryCandidate>,
+    pub live_inodes: HashSet<(u64, u64)>,
+}
+
+/// Inspect a single `DiscoveryCandidate` via streaming `pread` ELF64 parsing (trying fallback path
+/// if the primary `/proc/[pid]/root/...` path fails transiently).
+#[cfg(target_os = "linux")]
+pub fn inspect_candidate(cand: &DiscoveryCandidate) -> CandidateInspection<LibraryTarget> {
+    let try_path = |p: &Path| -> Result<Option<LibraryTarget>> {
+        let meta = fs::metadata(p)?;
+        if !meta.is_file() || meta.len() < 64 {
+            return Ok(None);
+        }
+        let (openssl_symbols, go_parse_cert_offset) = inspect_elf_streaming(p, cand.check_go)?;
+        if !openssl_symbols.is_empty() || go_parse_cert_offset.is_some() {
+            Ok(Some(LibraryTarget {
+                path: p.to_path_buf(),
+                dev: cand.dev,
+                ino: cand.ino,
+                is_system: cand.is_system,
+                openssl_symbols,
+                go_parse_cert_offset,
+            }))
+        } else {
+            Ok(None)
+        }
+    };
+
+    match try_path(&cand.path) {
+        Ok(Some(target)) => return CandidateInspection::Target(target),
+        Ok(None) => return CandidateInspection::NoSymbols,
+        Err(_) => {}
+    }
+
+    if let Some(ref fallback) = cand.fallback_path {
+        match try_path(fallback) {
+            Ok(Some(target)) => return CandidateInspection::Target(target),
+            Ok(None) => return CandidateInspection::NoSymbols,
+            Err(_) => {}
+        }
+    }
+
+    CandidateInspection::TransientError
+}
+
+#[cfg(target_os = "linux")]
+fn collect_candidate_for_path(
+    path: &Path,
+    check_go: bool,
+    is_system: bool,
+    cache: &DiscoveryCache,
+    batch_seen: &mut HashSet<(u64, u64)>,
+    live_inodes: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<DiscoveryCandidate>,
+) {
+    let Ok(meta) = fs::metadata(path) else { return };
+    if !meta.is_file() || meta.len() < 64 {
+        return;
+    }
+    let key = (meta.dev(), meta.ino());
+    live_inodes.insert(key);
+    if cache.attached_inodes.contains(&key)
+        || cache.negative_inodes.contains(&key)
+        || !batch_seen.insert(key)
+    {
+        return;
+    }
+    out.push(DiscoveryCandidate {
+        path: path.to_path_buf(),
+        fallback_path: None,
+        dev: key.0,
+        ino: key.1,
+        check_go,
+        is_system,
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn collect_candidates_for_pid_with_seen(
+    pid: u32,
+    cache: &DiscoveryCache,
+    batch_seen: &mut HashSet<(u64, u64)>,
+    live_inodes: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<DiscoveryCandidate>,
+) {
+    let maps_path = format!("/proc/{pid}/maps");
+    let Ok(maps) = fs::read_to_string(&maps_path) else {
+        return;
+    };
+
+    let exe_target = fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .filter(|s| s.starts_with('/') && !s.ends_with(" (deleted)"));
+    let allow_host_fallback = same_mnt_ns(pid);
+
+    for line in maps.lines() {
+        let Some((dev, ino, mapped)) = parse_maps_exec_entry(line) else {
+            continue;
+        };
+        let is_ssl_so = is_tls_lib_filename(Path::new(mapped));
+        let is_main_exe = exe_target.as_deref() == Some(mapped);
+        if !is_ssl_so && !is_main_exe {
+            continue;
+        }
+        let backing_key = (dev, ino);
+        live_inodes.insert(backing_key);
+        if cache.attached_inodes.contains(&backing_key)
+            || cache.negative_inodes.contains(&backing_key)
+            || !batch_seen.insert(backing_key)
+        {
+            continue;
+        }
+        out.push(DiscoveryCandidate {
+            path: PathBuf::from(format!("/proc/{pid}/root{mapped}")),
+            fallback_path: allow_host_fallback.then(|| PathBuf::from(mapped)),
+            dev,
+            ino,
+            check_go: is_main_exe,
+            is_system: false,
+        });
+    }
+}
+
+/// Collect uncached ELF candidates for a single PID without performing ELF parsing yet.
+#[cfg(target_os = "linux")]
+pub fn collect_candidates_for_pid(pid: u32, cache: &DiscoveryCache) -> Vec<DiscoveryCandidate> {
+    let mut candidates = Vec::new();
+    let mut batch_seen = HashSet::new();
+    let mut live_inodes = HashSet::new();
+    collect_candidates_for_pid_with_seen(
+        pid,
+        cache,
+        &mut batch_seen,
+        &mut live_inodes,
+        &mut candidates,
+    );
+    candidates
+}
+
+/// Collect live inodes and uncached ELF candidates across explicit paths, system dirs, and `/proc`
+/// without performing expensive ELF parsing (so eviction & capacity checks execute FIRST).
+#[cfg(target_os = "linux")]
+pub fn collect_discovery_candidates(
+    explicit_paths: &[PathBuf],
+    cache: &DiscoveryCache,
+    include_system_dirs: bool,
+) -> CandidateScanResult {
+    let mut candidates = Vec::new();
+    let mut batch_seen = HashSet::new();
+    let mut live_inodes = HashSet::new();
+
+    for p in explicit_paths {
+        collect_candidate_for_path(
+            p,
+            true,
+            true,
+            cache,
+            &mut batch_seen,
+            &mut live_inodes,
+            &mut candidates,
+        );
+    }
+
+    if include_system_dirs {
+        const SYS_DIRS: &[&str] = &[
+            "/usr/lib/x86_64-linux-gnu",
+            "/lib/x86_64-linux-gnu",
+            "/usr/lib64",
+            "/lib64",
+            "/usr/lib/aarch64-linux-gnu",
+            "/lib/aarch64-linux-gnu",
+            "/usr/local/lib",
+            "/usr/local/lib64",
+            "/opt/openssl-3.5/lib64",
+        ];
+        for dir in SYS_DIRS {
+            let Ok(entries) = fs::read_dir(dir) else { continue };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if is_tls_lib_filename(&p) {
+                    collect_candidate_for_path(
+                        &p,
+                        false,
+                        true,
+                        cache,
+                        &mut batch_seen,
+                        &mut live_inodes,
+                        &mut candidates,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Ok(proc_entries) = fs::read_dir("/proc") {
+        for entry in proc_entries.flatten() {
+            let fname = entry.file_name();
+            let pid_str = fname.to_string_lossy();
+            let Ok(pid) = pid_str.parse::<u32>() else { continue };
+            collect_candidates_for_pid_with_seen(
+                pid,
+                cache,
+                &mut batch_seen,
+                &mut live_inodes,
+                &mut candidates,
+            );
+        }
+    }
+
+    CandidateScanResult {
+        candidates,
+        live_inodes,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn try_collect_target(
     path: &Path,
     override_key: Option<(u64, u64)>,
@@ -671,9 +1054,6 @@ fn try_collect_target(
     match inspect_elf_streaming(path, check_go) {
         Ok((openssl_symbols, go_parse_cert_offset)) => {
             if !openssl_symbols.is_empty() || go_parse_cert_offset.is_some() {
-                // Note: caller (`TlsProbe`) marks `cache.mark_attached(key)` ONLY after
-                // `attach_uprobe()` actually succeeds, preventing permanent cache poisoning
-                // if an ephemeral container exits mid-attach.
                 out.push(LibraryTarget {
                     path: path.to_path_buf(),
                     dev: key.0,
@@ -687,7 +1067,7 @@ fn try_collect_target(
             }
             true
         }
-        Err(_) => false, // Transient open/parse error: do NOT permanently poison cache
+        Err(_) => false,
     }
 }
 

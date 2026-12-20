@@ -17,7 +17,7 @@ fn main() {
 
     // Generate vmlinux.h into OUT_DIR from host BTF if not explicitly provided.
     let vmlinux_out = out_dir.join("vmlinux.h");
-    if let Ok(custom) = env::var("TLS_XRAY_VMLINUX_H") {
+    if let Some(custom) = env::var("TLS_XRAY_VMLINUX_H").ok().filter(|v| !v.is_empty()) {
         std::fs::copy(&custom, &vmlinux_out)
             .unwrap_or_else(|e| panic!("failed to copy TLS_XRAY_VMLINUX_H ({custom}): {e}"));
     } else if Path::new("/sys/kernel/btf/vmlinux").exists() {

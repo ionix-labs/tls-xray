@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Zero-plaintext & Go uretprobe static gate
-        run: python3 scripts/verify_security_gates.py --static
+        run: python3 scripts/verify_security_gates.py --self-test --static
 
       - name: Validate Grafana dashboard JSON, Helm Chart & benchmark/Python script syntax
         run: |
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Zero-plaintext & Go uretprobe static gate (aarch64)
-        run: python3 scripts/verify_security_gates.py --static
+        run: python3 scripts/verify_security_gates.py --self-test --static
 
       - name: Install eBPF build toolchain
         run: |

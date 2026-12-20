@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::events::ProbeStats;
 use crate::model::{RiskLevel, TlsCryptoObservation};
+use crate::probe::discovery::uprobe_capacity_rejection_count;
 use crate::x509::Sc081Status;
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -217,6 +218,20 @@ pub fn render_prometheus_metrics(snap: &MetricsSnapshot) -> String {
         out,
         "tls_xray_ebpf_fail_closed_errors_total {}",
         s.fail_closed_errors
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP tls_xray_uprobe_capacity_rejections_total Total unique inodes skipped because the bounded uprobe link registry was full."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE tls_xray_uprobe_capacity_rejections_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "tls_xray_uprobe_capacity_rejections_total {}",
+        uprobe_capacity_rejection_count()
     );
 
     out

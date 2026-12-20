@@ -297,10 +297,15 @@ pub fn evaluate_risk(obs: &TlsCryptoObservation) -> (RiskLevel, Vec<String>) {
             "verified chain"
         };
 
+    let sc081_status = match obs.sc081.as_ref().map(|s| s.status) {
+        Some(Sc081Status::NotApplicableCa) => "SC-081v3 N/A (CA/non-leaf certificate)",
+        _ => "SC-081v3 47d compliance",
+    };
+
     (
         RiskLevel::QuantumSafe,
         vec![format!(
-            "TLS 1.3 with RFC 10024/ML-KEM key exchange, PQC certificate signature & public key, {cert_status}, and SC-081v3 47d compliance"
+            "TLS 1.3 with RFC 10024/ML-KEM key exchange, PQC certificate signature & public key, {cert_status}, and {sc081_status}"
         )],
     )
 }

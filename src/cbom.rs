@@ -320,6 +320,13 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
             });
         }
 
+        if !obs.offered_pqc_signature_algorithms.is_empty() {
+            props.push(CbomProperty {
+                name: "tls-xray:offered_pqc_signature_algorithms".to_string(),
+                value: obs.offered_pqc_signature_algorithms.join(","),
+            });
+        }
+
         if let Some(ref sc) = obs.sc081 {
             props.push(CbomProperty {
                 name: "tls-xray:sc081_status".to_string(),
@@ -424,8 +431,11 @@ pub fn write_bytes_atomic(target: &std::path::Path, data: &[u8]) -> anyhow::Resu
     use anyhow::Context;
 
     let tmp_path = atomic_tmp_path(target);
-    std::fs::write(&tmp_path, data)
-        .with_context(|| format!("write temporary file to {}", tmp_path.display()))?;
+    if let Err(err) = std::fs::write(&tmp_path, data) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("write temporary file to {}", tmp_path.display()));
+    }
     if let Err(err) = std::fs::rename(&tmp_path, target) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
@@ -533,6 +543,16 @@ fn register_aead_algorithm(
     } else {
         ("ae", "alg:aead")
     };
+    // Canonicalize the symmetric cipher primitive's own NIST quantum security level so
+    // deduplicated CBC algorithm components (e.g. AES-128-CBC / AES-256-CBC shared across
+    // SHA-1 and SHA-256/384 cipher suites) never depend on observation ordering.
+    // The weak SHA-1 MAC is represented separately by its `alg:hash:sha-1` component (level 0).
+    let canonical_quantum_level = match name {
+        "AES-128-CBC" | "AES-128-GCM" | "AES-128-CCM" | "AES-128-CCM-8" => 1,
+        "AES-256-CBC" | "AES-256-GCM" | "ChaCha20-Poly1305" => 5,
+        "3DES-EDE-CBC" => 0,
+        _ => quantum_level,
+    };
     let bom_ref = format!("{ref_prefix}:{}", sanitize_ref(name));
     algs.entry(bom_ref.clone()).or_insert_with(|| CbomComponent {
         component_type: "cryptographic-asset".to_string(),
@@ -548,7 +568,7 @@ fn register_aead_algorithm(
                 mode: mode.map(str::to_string),
                 crypto_functions: Some(vec!["encrypt".to_string(), "decrypt".to_string()]),
                 classical_security_level: Some(bits as u32),
-                nist_quantum_security_level: Some(quantum_level),
+                nist_quantum_security_level: Some(canonical_quantum_level),
             }),
             certificate_properties: None,
             related_crypto_material_properties: None,

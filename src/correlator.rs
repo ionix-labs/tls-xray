@@ -75,6 +75,11 @@ pub const DEFAULT_INCOMPLETE_TTL_NS: u64 = 60_000_000_000;  // 60 seconds
 pub const DEFAULT_COMPLETED_TTL_NS: u64 = 300_000_000_000;  // 300 seconds
 pub const MEMORY_BIO_WINDOW_NS: u64 = 500_000_000;          // ±500 ms
 pub const MAX_EARLY_QUIC_PACKETS: usize = 256;
+pub const MAX_EARLY_QUIC_PACKETS_PER_FLOW: usize = 4;
+pub const EARLY_QUIC_TTL_NS: u64 = 2_000_000_000;           // 2 seconds
+pub const MAX_ACTIVE_QUIC_FLOWS_PER_BASE: usize = 16;
+pub const MAX_QUIC_CIDS_PER_CONN: usize = 4;
+const MAX_ORPHAN_DRAIN_PASSES: usize = 4;
 const MAX_PENDING_ORPHANS: usize = 1_024;
 const MAX_CGROUP_META: usize = 4_096;
 const EVICTION_SWEEP_INTERVAL: u64 = 256;
@@ -102,6 +107,7 @@ struct ConnectionState {
     last_seen_ns: u64,
     handshake: TlsHandshakeTracker,
     quic_tracker: Option<QuicInitialTracker>,
+    quic_cids: Vec<(u64, Vec<u8>)>,
     certs: Vec<CapturedCert>,
     tls12_fallback_certs: Vec<ParsedCertificate>,
     cert_verify_ret: Option<i32>,
@@ -133,6 +139,7 @@ impl ConnectionState {
             last_seen_ns: ev.ts_ns,
             handshake: TlsHandshakeTracker::new(),
             quic_tracker: None,
+            quic_cids: Vec::new(),
             certs: Vec::new(),
             tls12_fallback_certs: Vec::new(),
             cert_verify_ret: None,
@@ -414,9 +421,9 @@ struct EarlyQuicPacket {
 #[derive(Debug)]
 pub struct Correlator {
     connections: HashMap<u64, ConnectionState>,
-    /// Latest authenticated QUIC connection key per base 5-tuple/socket flow key.
-    quic_active_flow: HashMap<u64, u64>,
-    /// Lookup from `(base_flow_key, cid)` (client DCID or client SCID) -> connection key.
+    /// Bounded most-recent-first active authenticated QUIC connection keys per base 5-tuple/socket key.
+    quic_active_flows: HashMap<u64, VecDeque<u64>>,
+    /// Bounded lookup from `(base_flow_key, cid)` (client DCID or client SCID) -> connection key.
     quic_cid_to_flow: HashMap<(u64, Vec<u8>), u64>,
     /// Bounded global FIFO cache for Server Initial packets arriving before Client Initial.
     early_quic_packets: VecDeque<EarlyQuicPacket>,
@@ -449,7 +456,7 @@ impl Correlator {
     pub fn with_limits(max_connections: usize, max_certs_per_conn: usize) -> Self {
         Self {
             connections: HashMap::new(),
-            quic_active_flow: HashMap::new(),
+            quic_active_flows: HashMap::new(),
             quic_cid_to_flow: HashMap::new(),
             early_quic_packets: VecDeque::new(),
             cgroup_meta: HashMap::new(),
@@ -518,6 +525,12 @@ impl Correlator {
         self.early_quic_packets.len()
     }
 
+    /// Number of currently indexed `(base_flow_key, cid)` entries in `quic_cid_to_flow`.
+    #[inline]
+    pub fn quic_cid_index_len(&self) -> usize {
+        self.quic_cid_to_flow.len()
+    }
+
     /// Total number of currently buffered Layer-2 orphan events across all PID buckets.
     #[inline]
     pub fn pending_orphan_count(&self) -> usize {
@@ -542,6 +555,118 @@ impl Correlator {
         self.evict_expired(effective_now);
     }
 
+    fn max_quic_cid_entries(&self) -> usize {
+        self.max_connections.saturating_mul(4).max(4)
+    }
+
+    fn touch_active_quic_flow(&mut self, base_key: u64, conn_key: u64) {
+        let list = self.quic_active_flows.entry(base_key).or_default();
+        if let Some(pos) = list.iter().position(|&k| k == conn_key) {
+            list.remove(pos);
+        }
+        list.push_front(conn_key);
+        while list.len() > MAX_ACTIVE_QUIC_FLOWS_PER_BASE {
+            list.pop_back();
+        }
+    }
+
+    fn clear_conn_quic_cids(&mut self, conn_key: u64) {
+        let old_cids = match self.connections.get_mut(&conn_key) {
+            Some(conn) => std::mem::take(&mut conn.quic_cids),
+            None => return,
+        };
+        for key in old_cids {
+            if self.quic_cid_to_flow.get(&key).copied() == Some(conn_key) {
+                self.quic_cid_to_flow.remove(&key);
+            }
+        }
+    }
+
+    fn register_quic_cid(&mut self, base_key: u64, cid: Vec<u8>, conn_key: u64) {
+        if cid.is_empty() {
+            return;
+        }
+        let cid_key = (base_key, cid);
+        let already_on_conn = self
+            .connections
+            .get(&conn_key)
+            .is_some_and(|c| c.quic_cids.contains(&cid_key));
+
+        if !already_on_conn {
+            if let Some(conn) = self.connections.get_mut(&conn_key) {
+                while conn.quic_cids.len() >= MAX_QUIC_CIDS_PER_CONN {
+                    let oldest = conn.quic_cids.remove(0);
+                    if self.quic_cid_to_flow.get(&oldest).copied() == Some(conn_key) {
+                        self.quic_cid_to_flow.remove(&oldest);
+                    }
+                }
+            }
+        }
+
+        let max_entries = self.max_quic_cid_entries();
+        if !self.quic_cid_to_flow.contains_key(&cid_key)
+            && self.quic_cid_to_flow.len() >= max_entries
+        {
+            self.prune_quic_indices();
+            if self.quic_cid_to_flow.len() >= max_entries {
+                return;
+            }
+        }
+
+        self.quic_cid_to_flow.insert(cid_key.clone(), conn_key);
+        if !already_on_conn {
+            if let Some(conn) = self.connections.get_mut(&conn_key) {
+                conn.quic_cids.push(cid_key);
+            }
+        }
+    }
+
+    fn push_early_quic_packet(
+        &mut self,
+        ts_ns: u64,
+        base_flow_key: u64,
+        is_tx: bool,
+        dcid: Vec<u8>,
+        payload: &[u8],
+    ) {
+        if payload.len() > MAX_PENDING_INITIAL_PACKET {
+            return;
+        }
+        // Expire stale early packets past the short 2s TTL before enforcing quotas.
+        self.early_quic_packets
+            .retain(|p| ts_ns.saturating_sub(p.ts_ns) <= EARLY_QUIC_TTL_NS);
+
+        // Per-flow quota: keep at most MAX_EARLY_QUIC_PACKETS_PER_FLOW slots per base_flow_key.
+        let mut flow_count = self
+            .early_quic_packets
+            .iter()
+            .filter(|p| p.base_flow_key == base_flow_key)
+            .count();
+        while flow_count >= MAX_EARLY_QUIC_PACKETS_PER_FLOW {
+            if let Some(pos) = self
+                .early_quic_packets
+                .iter()
+                .position(|p| p.base_flow_key == base_flow_key)
+            {
+                self.early_quic_packets.remove(pos);
+                flow_count -= 1;
+            } else {
+                break;
+            }
+        }
+
+        while self.early_quic_packets.len() >= MAX_EARLY_QUIC_PACKETS {
+            self.early_quic_packets.pop_front();
+        }
+        self.early_quic_packets.push_back(EarlyQuicPacket {
+            ts_ns,
+            base_flow_key,
+            is_tx,
+            dcid,
+            payload: payload.to_vec(),
+        });
+    }
+
     fn ingest_quic_ref(&mut self, ev: KernelEventRef<'_>) {
         let is_tx = ev.kind == EventKind::QuicTx;
         let base_key = if (ev.flags & FLAG_UDP_UNCONNECTED) == 0 && ev.sock_cookie != 0 {
@@ -554,34 +679,49 @@ impl Correlator {
             return;
         };
 
-        // P1-4: Authenticate Client Initial BEFORE allocating any ConnectionState.
+        // Authenticate Client Initial BEFORE allocating any ConnectionState.
         if let Some(dec) = try_authenticate_client_initial(ev.payload) {
             let cid_lookup = (base_key, dec.dcid.clone());
-            let conn_key = if let Some(&existing_key) = self.quic_cid_to_flow.get(&cid_lookup) {
-                if self.connections.contains_key(&existing_key) {
-                    existing_key
-                } else {
-                    base_key
+            let existing_by_dcid = self
+                .quic_cid_to_flow
+                .get(&cid_lookup)
+                .copied()
+                .filter(|k| self.connections.contains_key(k));
+
+            let retry_candidate = if existing_by_dcid.is_none() && !dec.token.is_empty() {
+                self.quic_active_flows.get(&base_key).and_then(|flows| {
+                    flows.iter().copied().find(|&active_key| {
+                        self.connections.get(&active_key).is_some_and(|c| {
+                            c.quic_tracker.as_ref().is_some_and(|t| {
+                                t.client_is_tx() == Some(is_tx)
+                                    && !t.retry_seen()
+                                    && t.largest_server_pn().is_none()
+                                    && t.client_scid() == Some(dec.scid.as_slice())
+                            }) && c.handshake.server_hello_count == 0
+                        })
+                    })
+                })
+            } else {
+                None
+            };
+
+            let conn_key = if let Some(existing_key) = existing_by_dcid {
+                existing_key
+            } else if let Some(retry_key) = retry_candidate {
+                retry_key
+            } else if self.connections.contains_key(&base_key)
+                || self
+                    .quic_active_flows
+                    .get(&base_key)
+                    .is_some_and(|flows| flows.iter().any(|k| self.connections.contains_key(k)))
+            {
+                // Distinct concurrent/subsequent QUIC connection on same 5-tuple -> CID-scoped state
+                let mut candidate = synthetic_quic_cid_flow_key(base_key, &dec.dcid);
+                while self.connections.contains_key(&candidate) {
+                    candidate = 0x8000_0000_0000_0000
+                        | (candidate.wrapping_add(1) & 0x7fff_ffff_ffff_ffff);
                 }
-            } else if let Some(&active_key) = self.quic_active_flow.get(&base_key) {
-                let is_retry = self.connections.get(&active_key).is_some_and(|c| {
-                    c.quic_tracker.as_ref().is_some_and(|t| {
-                        t.client_is_tx() == Some(is_tx) && t.largest_server_pn().is_none()
-                    }) && c.handshake.server_hello_count == 0
-                        && !dec.token.is_empty()
-                });
-                if is_retry {
-                    active_key
-                } else if self.connections.contains_key(&active_key) {
-                    // P1-3: Second new QUIC connection on same 5-tuple -> distinct CID-scoped state
-                    let mut candidate = synthetic_quic_cid_flow_key(base_key, &dec.dcid);
-                    if candidate == active_key {
-                        candidate ^= 1;
-                    }
-                    candidate
-                } else {
-                    base_key
-                }
+                candidate
             } else {
                 base_key
             };
@@ -612,40 +752,57 @@ impl Correlator {
                 conn.handshake.ingest_quic_rx(&out.server_crypto);
             }
 
-            self.quic_active_flow.insert(base_key, conn_key);
-            self.quic_cid_to_flow
-                .insert((base_key, dec.dcid.clone()), conn_key);
-            if !dec.scid.is_empty() {
-                self.quic_cid_to_flow
-                    .insert((base_key, dec.scid.clone()), conn_key);
+            if out.retry_reset {
+                self.clear_conn_quic_cids(conn_key);
+            }
+            if out.authenticated {
+                self.touch_active_quic_flow(base_key, conn_key);
+                self.register_quic_cid(base_key, dec.dcid.clone(), conn_key);
+                if !dec.scid.is_empty() {
+                    self.register_quic_cid(base_key, dec.scid.clone(), conn_key);
+                }
             }
 
-            // Replay any matching early Server Initial packets from the global bounded cache.
+            // Replay any matching early Server Initial packets; keep packets whose AEAD fails
+            // so concurrent 0B-SCID connections do not lose each other's early Server Initials.
             if !self.early_quic_packets.is_empty() {
-                let mut replayed = Vec::new();
+                let mut candidates = Vec::new();
                 let mut remaining = VecDeque::with_capacity(self.early_quic_packets.len());
                 while let Some(early) = self.early_quic_packets.pop_front() {
+                    if ev.ts_ns.saturating_sub(early.ts_ns) > EARLY_QUIC_TTL_NS {
+                        continue;
+                    }
                     let matches = early.base_flow_key == base_key
                         && early.is_tx != is_tx
                         && (dec.scid.is_empty() || early.dcid == dec.scid);
                     if matches {
-                        replayed.push(early);
+                        candidates.push(early);
                     } else {
                         remaining.push_back(early);
                     }
                 }
                 self.early_quic_packets = remaining;
 
+                let mut unauthenticated = Vec::new();
                 if let Some(conn) = self.connections.get_mut(&conn_key) {
-                    for early in replayed {
+                    for early in candidates {
                         let srv_out = conn
                             .quic_tracker
                             .get_or_insert_with(QuicInitialTracker::new)
                             .ingest(early.is_tx, &early.payload);
-                        if !srv_out.server_crypto.is_empty() {
-                            conn.handshake.ingest_quic_rx(&srv_out.server_crypto);
+                        if srv_out.authenticated {
+                            if !srv_out.server_crypto.is_empty() {
+                                conn.handshake.ingest_quic_rx(&srv_out.server_crypto);
+                            }
+                        } else {
+                            unauthenticated.push(early);
                         }
                     }
+                } else {
+                    unauthenticated = candidates;
+                }
+                for early in unauthenticated {
+                    self.early_quic_packets.push_back(early);
                 }
             }
 
@@ -655,34 +812,44 @@ impl Correlator {
             return;
         }
 
-        // Not a valid Client Initial: either a Server Initial for an existing authenticated flow,
-        // an early Server Initial racing ahead of Client Initial, or a forged/unauthenticated packet.
-        let matched_key = self
-            .quic_cid_to_flow
-            .get(&(base_key, peek.dcid.clone()))
-            .copied()
-            .filter(|k| self.connections.contains_key(k))
-            .or_else(|| {
-                self.quic_active_flow
-                    .get(&base_key)
-                    .copied()
-                    .filter(|k| self.connections.contains_key(k))
-            });
+        // Not a valid Client Initial: try AEAD decryption against exact CID match first,
+        // then recent active flows on `base_key` (handles 0B Client SCID concurrency).
+        // Only refresh TTL/metadata and consume the packet if AEAD authentication succeeds.
+        let mut candidate_keys: Vec<u64> = Vec::with_capacity(MAX_ACTIVE_QUIC_FLOWS_PER_BASE + 1);
+        if !peek.dcid.is_empty() {
+            if let Some(&k) = self.quic_cid_to_flow.get(&(base_key, peek.dcid.clone())) {
+                if self.connections.contains_key(&k) {
+                    candidate_keys.push(k);
+                }
+            }
+        }
+        if let Some(active_list) = self.quic_active_flows.get(&base_key) {
+            for &k in active_list {
+                if self.connections.contains_key(&k) && !candidate_keys.contains(&k) {
+                    candidate_keys.push(k);
+                }
+            }
+        }
 
-        if let Some(conn_key) = matched_key {
+        for conn_key in candidate_keys {
             let can_decrypt_server = self.connections.get(&conn_key).is_some_and(|c| {
                 c.quic_tracker
                     .as_ref()
                     .and_then(QuicInitialTracker::client_is_tx)
                     .is_some_and(|c_tx| c_tx != is_tx)
             });
-            if can_decrypt_server {
+            if !can_decrypt_server {
+                continue;
+            }
+            let out = {
+                let conn = self.connections.get_mut(&conn_key).expect("key checked");
+                conn.quic_tracker
+                    .get_or_insert_with(QuicInitialTracker::new)
+                    .ingest(is_tx, ev.payload)
+            };
+            if out.authenticated {
                 let conn = self.connections.get_mut(&conn_key).expect("key checked");
                 conn.update_meta_ref(&ev);
-                let out = conn
-                    .quic_tracker
-                    .get_or_insert_with(QuicInitialTracker::new)
-                    .ingest(is_tx, ev.payload);
                 if !out.server_crypto.is_empty() {
                     conn.handshake.ingest_quic_rx(&out.server_crypto);
                 }
@@ -693,20 +860,9 @@ impl Correlator {
             }
         }
 
-        // P1-4: Never allocate ConnectionState for unauthenticated/early packets;
-        // store in bounded global FIFO cache (256 slots).
-        if ev.payload.len() <= MAX_PENDING_INITIAL_PACKET {
-            while self.early_quic_packets.len() >= MAX_EARLY_QUIC_PACKETS {
-                self.early_quic_packets.pop_front();
-            }
-            self.early_quic_packets.push_back(EarlyQuicPacket {
-                ts_ns: ev.ts_ns,
-                base_flow_key: base_key,
-                is_tx,
-                dcid: peek.dcid,
-                payload: ev.payload.to_vec(),
-            });
-        }
+        // Never allocate ConnectionState for unauthenticated/early packets;
+        // store in bounded global + per-flow FIFO cache with short 2s TTL.
+        self.push_early_quic_packet(ev.ts_ns, base_key, is_tx, peek.dcid, ev.payload);
     }
 
     /// Primary zero-copy hot path: ingest a borrowed kernel RingBuf event without payload clones.
@@ -759,6 +915,7 @@ impl Correlator {
                 .or_insert_with(|| ConnectionState::from_event_ref(&ev, cookie))
         };
 
+        let mut cert_attached = false;
         match ev.kind {
             EventKind::TlsTx => {
                 let tls12_certs = conn.handshake.ingest_tx(ev.payload);
@@ -776,6 +933,7 @@ impl Correlator {
             EventKind::X509Der => {
                 if let Ok(parsed) = parse_x509_der(ev.payload) {
                     conn.add_cert(parsed, ev.cert_source, ev.cert_index, max_certs);
+                    cert_attached = true;
                 }
             }
             EventKind::X509Verify => {
@@ -783,8 +941,9 @@ impl Correlator {
             }
         }
 
-        // If Layer-1 handshake bytes just updated SNI/timestamps, try resolving buffered orphans for this PID.
-        if matches!(ev.kind, EventKind::TlsTx | EventKind::TlsRx)
+        // If Layer-1 handshake bytes or a cookie-bound leaf cert just arrived, resolve any
+        // buffered orphans for this PID (e.g. intermediate CA chaining to the new leaf).
+        if (matches!(ev.kind, EventKind::TlsTx | EventKind::TlsRx) || cert_attached)
             && self.pending_orphans_by_pid.contains_key(&pid)
         {
             self.drain_matching_orphans(pid, ts_ns);
@@ -993,45 +1152,57 @@ impl Correlator {
         let Some(mut bucket) = self.pending_orphans_by_pid.remove(&pid) else {
             return;
         };
-        let mut remaining = VecDeque::with_capacity(bucket.len());
         let max_certs = self.max_certs_per_conn;
 
-        while let Some(orphan) = bucket.pop_front() {
-            // Drop expired orphans (> 2x Memory BIO window).
-            if now_ns.saturating_sub(orphan.ts_ns) > MEMORY_BIO_WINDOW_NS.saturating_mul(2) {
-                self.pending_orphan_count = self.pending_orphan_count.saturating_sub(1);
-                continue;
-            }
-            let cert_ref = match &orphan.payload {
-                OrphanPayload::Cert { cert, .. } => Some(cert.as_ref()),
-                OrphanPayload::Verify { .. } => None,
-            };
-            if let Some(cookie) =
-                self.find_memory_bio_match(orphan.pid, orphan.ts_ns, orphan.ssl_ptr, cert_ref)
-            {
-                if let Some(conn) = self.connections.get_mut(&cookie) {
-                    if conn.ssl_ptr == 0 && orphan.ssl_ptr != 0 {
-                        conn.ssl_ptr = orphan.ssl_ptr;
-                    }
-                    match orphan.payload {
-                        OrphanPayload::Cert {
-                            cert,
-                            source,
-                            cert_index,
-                        } => conn.add_cert(*cert, source, cert_index, max_certs),
-                        OrphanPayload::Verify { verify_ret } => {
-                            conn.cert_verify_ret = Some(verify_ret);
-                        }
-                    }
+        // Bounded multi-pass fixed-point (cap 4 passes) so out-of-order chains
+        // (e.g. [Intermediate CA, Leaf Cert]) resolve cleanly once the leaf attaches.
+        for _pass in 0..MAX_ORPHAN_DRAIN_PASSES {
+            let mut remaining = VecDeque::with_capacity(bucket.len());
+            let mut matched_any = false;
+
+            while let Some(orphan) = bucket.pop_front() {
+                // Drop expired orphans (> 2x Memory BIO window).
+                if now_ns.saturating_sub(orphan.ts_ns) > MEMORY_BIO_WINDOW_NS.saturating_mul(2) {
                     self.pending_orphan_count = self.pending_orphan_count.saturating_sub(1);
                     continue;
                 }
+                let cert_ref = match &orphan.payload {
+                    OrphanPayload::Cert { cert, .. } => Some(cert.as_ref()),
+                    OrphanPayload::Verify { .. } => None,
+                };
+                if let Some(cookie) =
+                    self.find_memory_bio_match(orphan.pid, orphan.ts_ns, orphan.ssl_ptr, cert_ref)
+                {
+                    if let Some(conn) = self.connections.get_mut(&cookie) {
+                        if conn.ssl_ptr == 0 && orphan.ssl_ptr != 0 {
+                            conn.ssl_ptr = orphan.ssl_ptr;
+                        }
+                        match orphan.payload {
+                            OrphanPayload::Cert {
+                                cert,
+                                source,
+                                cert_index,
+                            } => conn.add_cert(*cert, source, cert_index, max_certs),
+                            OrphanPayload::Verify { verify_ret } => {
+                                conn.cert_verify_ret = Some(verify_ret);
+                            }
+                        }
+                        self.pending_orphan_count = self.pending_orphan_count.saturating_sub(1);
+                        matched_any = true;
+                        continue;
+                    }
+                }
+                remaining.push_back(orphan);
             }
-            remaining.push_back(orphan);
+
+            bucket = remaining;
+            if !matched_any || bucket.is_empty() {
+                break;
+            }
         }
 
-        if !remaining.is_empty() {
-            self.pending_orphans_by_pid.insert(pid, remaining);
+        if !bucket.is_empty() {
+            self.pending_orphans_by_pid.insert(pid, bucket);
         }
         if self.orphan_pid_order.len() > MAX_PENDING_ORPHANS.saturating_mul(2) {
             self.compact_orphan_pid_order();
@@ -1149,10 +1320,27 @@ impl Correlator {
     }
 
     fn prune_quic_indices(&mut self) {
-        self.quic_active_flow
-            .retain(|_, conn_key| self.connections.contains_key(conn_key));
+        let connections = &self.connections;
+        self.quic_active_flows.retain(|_, list| {
+            list.retain(|conn_key| connections.contains_key(conn_key));
+            !list.is_empty()
+        });
         self.quic_cid_to_flow
-            .retain(|_, conn_key| self.connections.contains_key(conn_key));
+            .retain(|_, conn_key| connections.contains_key(conn_key));
+
+        let max_entries = self.max_quic_cid_entries();
+        if self.quic_cid_to_flow.len() > max_entries {
+            let excess = self.quic_cid_to_flow.len() - max_entries;
+            let to_remove: Vec<(u64, Vec<u8>)> = self
+                .quic_cid_to_flow
+                .keys()
+                .take(excess)
+                .cloned()
+                .collect();
+            for key in to_remove {
+                self.quic_cid_to_flow.remove(&key);
+            }
+        }
     }
 
     fn ensure_capacity(&mut self, now_ns: u64) {
@@ -1211,6 +1399,6 @@ impl Correlator {
             self.compact_orphan_pid_order();
         }
         self.early_quic_packets
-            .retain(|p| now_ns.saturating_sub(p.ts_ns) <= inc_ttl);
+            .retain(|p| now_ns.saturating_sub(p.ts_ns) <= EARLY_QUIC_TTL_NS);
     }
 }

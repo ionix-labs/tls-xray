@@ -13,9 +13,13 @@ use chrono::{Duration, TimeZone, Utc};
 use clap::Parser;
 use serde_json::Value;
 
-use tls_xray::cbom::{atomic_tmp_path, build_cbom, export_cbom_json, write_cbom_atomic};
+use tls_xray::cbom::{
+    atomic_tmp_path, build_cbom, export_cbom_json, write_bytes_atomic, write_cbom_atomic,
+};
 use tls_xray::cli::Cli;
-use tls_xray::correlator::{Correlator, MAX_EARLY_QUIC_PACKETS};
+use tls_xray::correlator::{
+    Correlator, EARLY_QUIC_TTL_NS, MAX_EARLY_QUIC_PACKETS, MAX_EARLY_QUIC_PACKETS_PER_FLOW,
+};
 use tls_xray::events::{
     decode_ringbuf_event, decode_ringbuf_event_ref, truncated_ringbuf_event_count, CertSource,
     EventKind, KernelEvent, ProbeStats, RawEventHdr, AF_INET_VAL, CERT_SRC_PEER_D2I, EV_TLS_RX,
@@ -27,8 +31,9 @@ use tls_xray::model::{
 };
 use tls_xray::probe::cgroup::parse_proc_cgroup;
 use tls_xray::probe::discovery::{
-    is_tls_lib_filename, is_tls_lib_name, validate_elf_host_header, DiscoveryCache, ElfReadBudget,
-    UprobeLinkRegistry, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, MAX_ELF_TOTAL_READ_BYTES,
+    is_tls_lib_filename, is_tls_lib_name, process_discovery_candidates, validate_elf_host_header,
+    CandidateInspection, DiscoveryCache, DiscoveryCandidate, ElfReadBudget, UprobeLinkRegistry,
+    ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, MAX_ATTACHED_INODES, MAX_ELF_TOTAL_READ_BYTES,
 };
 use tls_xray::quic::{
     decode_packet_number, decrypt_initial_packet, derive_initial_keys, parse_initial_crypto_frames,
@@ -49,8 +54,9 @@ use tls_xray::x509::{
 };
 
 /// Validate a serialized CBOM JSON document against the official OWASP CycloneDX 1.6
-/// `bom-1.6.schema.json` + local `spdx.schema.json` + local `jsf-0.82.schema.json` (100% offline).
-fn validate_official_cyclonedx_16_cbom(root: &Value) {
+/// `bom-1.6.schema.json` + local `spdx.schema.json` + local `jsf-0.82.schema.json` (100% offline),
+/// with strict format validation enabled (`should_validate_formats(true)`).
+fn try_validate_official_cyclonedx_16_cbom(root: &Value) -> Result<(), Vec<String>> {
     static VALIDATOR: OnceLock<jsonschema::JSONSchema> = OnceLock::new();
     let validator = VALIDATOR.get_or_init(|| {
         let bom_schema: Value = serde_json::from_str(include_str!(
@@ -67,6 +73,7 @@ fn validate_official_cyclonedx_16_cbom(root: &Value) {
         .expect("parse official jsf-0.82.schema.json");
 
         jsonschema::JSONSchema::options()
+            .should_validate_formats(true)
             .with_document(
                 "http://cyclonedx.org/schema/spdx.schema.json".to_string(),
                 spdx_schema.clone(),
@@ -86,6 +93,13 @@ fn validate_official_cyclonedx_16_cbom(root: &Value) {
             .take(20)
             .map(|e| format!("{} (at {})", e, e.instance_path))
             .collect();
+        return Err(msgs);
+    }
+    Ok(())
+}
+
+fn validate_official_cyclonedx_16_cbom(root: &Value) {
+    if let Err(msgs) = try_validate_official_cyclonedx_16_cbom(root) {
         panic!(
             "CBOM failed official OWASP CycloneDX 1.6 schema validation:\n{}",
             msgs.join("\n")
@@ -4559,5 +4573,882 @@ fn test_p2_6_truncated_event_counter_and_cli_cbom_interval_validation() {
         Cli::try_parse_from(["tls-xray", "scan", "--cbom", "out.json", "--cbom-interval", "30s"])
             .is_ok(),
         "valid --cbom + --cbom-interval must succeed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 Regression Tests: P1-1, P1-3, P1-4, P2-1, P2-5, P2-7, P2-8, P2-9
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_r3_p1_1_quic_forged_retry_loop_cid_map_bounded() {
+    let ch_hs = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "retry-dos.example.com",
+            &["h3"],
+            &[0x1302],
+            &[TLS_VERSION_1_3],
+            &[0x11EC, 0x001D],
+            &[(0x11EC, 64)],
+            false,
+        ),
+    );
+    let crypto_frame = build_crypto_frame(0, &ch_hs);
+
+    let max_conns = 8usize;
+    let mut corr = Correlator::with_limits(max_conns, 10);
+
+    // Legitimate first Client Initial
+    let orig_dcid = [0x10u8; 8];
+    let orig_scid = [0x20u8; 8];
+    let pkt0 = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &orig_dcid,
+        &orig_dcid,
+        &orig_scid,
+        &[],
+        0,
+        2,
+        &crypto_frame,
+    );
+    corr.ingest(make_event(10_000, 0x9901, 5001, EventKind::QuicTx, pkt0));
+    assert_eq!(corr.active_count(), 1);
+
+    // Flood 300 forged Retry packets with random DCIDs + same SCID + non-empty token on same 5-tuple
+    for i in 1u32..=300 {
+        let mut fake_dcid = [0u8; 8];
+        fake_dcid[0..4].copy_from_slice(&i.to_be_bytes());
+        fake_dcid[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        let pkt = build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Client,
+            &fake_dcid,
+            &fake_dcid,
+            &orig_scid,
+            b"forged-retry-token",
+            i as u64,
+            2,
+            &crypto_frame,
+        );
+        corr.ingest(make_event(
+            10_000 + (i as u64) * 100,
+            0x9901,
+            5001,
+            EventKind::QuicTx,
+            pkt,
+        ));
+    }
+
+    // Hard memory invariants: both active connections and quic_cid_to_flow remain strictly bounded!
+    assert!(
+        corr.active_count() <= max_conns,
+        "active_count {} exceeded max_conns {}",
+        corr.active_count(),
+        max_conns
+    );
+    assert!(
+        corr.quic_cid_index_len() <= max_conns * 4,
+        "quic_cid_to_flow len {} exceeded hard cap {}",
+        corr.quic_cid_index_len(),
+        max_conns * 4
+    );
+
+    // Also verify single-tracker RFC 9000 §8.1 single-Retry enforcement directly
+    let mut tracker = QuicInitialTracker::new();
+    let init_pkt = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &orig_dcid,
+        &orig_dcid,
+        &orig_scid,
+        &[],
+        0,
+        2,
+        &crypto_frame,
+    );
+    let out0 = tracker.ingest(true, &init_pkt);
+    assert!(out0.authenticated);
+    assert!(!out0.retry_reset);
+    assert!(!tracker.retry_seen());
+
+    // 1st Retry (same SCID, non-empty token) succeeds once
+    let retry1 = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &[0x31u8; 8],
+        &[0x31u8; 8],
+        &orig_scid,
+        b"retry-tok-1",
+        1,
+        2,
+        &crypto_frame,
+    );
+    let out1 = tracker.ingest(true, &retry1);
+    assert!(out1.authenticated);
+    assert!(out1.retry_reset);
+    assert!(tracker.retry_seen());
+
+    // 2nd forged Retry on same connection is strictly rejected!
+    let retry2 = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &[0x32u8; 8],
+        &[0x32u8; 8],
+        &orig_scid,
+        b"retry-tok-2",
+        2,
+        2,
+        &crypto_frame,
+    );
+    let out2 = tracker.ingest(true, &retry2);
+    assert!(!out2.authenticated);
+    assert!(!out2.retry_reset);
+    assert_eq!(tracker.latest_client_initial_dcid(), Some([0x31u8; 8].as_slice()));
+}
+
+#[test]
+fn test_r3_p1_3_quic_early_server_initial_0b_scid_and_new_token() {
+    let make_ch = |sni: &str| {
+        build_crypto_frame(
+            0,
+            &wrap_handshake_msg(
+                0x01,
+                &build_client_hello_body(
+                    sni,
+                    &["h3"],
+                    &[0x1302],
+                    &[TLS_VERSION_1_3],
+                    &[0x11EC, 0x001D],
+                    &[(0x11EC, 64)],
+                    false,
+                ),
+            ),
+        )
+    };
+    let make_sh = |group: u16| {
+        build_crypto_frame(
+            0,
+            &wrap_handshake_msg(
+                0x02,
+                &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((group, 32))),
+            ),
+        )
+    };
+
+    // --- Scenario A: Early Server Initial for Conn 2 arrives while Conn 1 is active on same base_key ---
+    let mut corr = Correlator::new();
+    let c1_dcid = [0xA1u8; 8];
+    let c1_scid = [0xB1u8; 8];
+    let c2_dcid = [0xA2u8; 8];
+    let c2_scid = [0xB2u8; 8];
+
+    let c1_cli = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &c1_dcid,
+        &c1_dcid,
+        &c1_scid,
+        &[],
+        0,
+        2,
+        &make_ch("conn1.example.com"),
+    );
+    let c2_cli = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &c2_dcid,
+        &c2_dcid,
+        &c2_scid,
+        &[],
+        0,
+        2,
+        &make_ch("conn2.example.com"),
+    );
+    let c2_srv = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &c2_dcid,
+        &c2_scid,
+        &[0xC2u8; 8],
+        &[],
+        0,
+        2,
+        &make_sh(0x11EC),
+    );
+
+    corr.ingest(make_event(1_000_000, 0x8801, 6001, EventKind::QuicTx, c1_cli));
+    // Conn 2 Server Initial arrives EARLY before Conn 2 Client Initial!
+    corr.ingest(make_event(5_000_000, 0x8801, 6001, EventKind::QuicRx, c2_srv));
+
+    // Conn 1's last_seen_ns must NOT have been refreshed to 5_000_000 by Conn 2's unauthenticated Server Initial!
+    let obs_mid = corr.observations();
+    assert_eq!(obs_mid.len(), 1);
+    assert_eq!(obs_mid[0].sni.as_deref(), Some("conn1.example.com"));
+    assert_eq!(obs_mid[0].last_seen_ns, 1_000_000);
+    assert_eq!(corr.early_quic_cache_len(), 1);
+
+    // Now Conn 2 Client Initial arrives -> replays buffered early Server Initial cleanly!
+    corr.ingest(make_event(5_500_000, 0x8801, 6001, EventKind::QuicTx, c2_cli));
+    let obs_after = corr.observations();
+    assert_eq!(obs_after.len(), 2);
+    let o2 = obs_after
+        .iter()
+        .find(|o| o.sni.as_deref() == Some("conn2.example.com"))
+        .expect("conn2 present");
+    assert_eq!(o2.negotiated_group, Some(0x11EC));
+
+    // --- Scenario B: 0-byte Client SCID concurrent interleaving ---
+    let mut corr_0b = Correlator::new();
+    let z1_dcid = [0xD1u8; 8];
+    let z2_dcid = [0xD2u8; 8];
+
+    let z1_cli = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &z1_dcid,
+        &z1_dcid,
+        &[],
+        &[],
+        0,
+        2,
+        &make_ch("zero-scid-1.example.com"),
+    );
+    let z2_cli = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &z2_dcid,
+        &z2_dcid,
+        &[],
+        &[],
+        0,
+        2,
+        &make_ch("zero-scid-2.example.com"),
+    );
+    let z1_srv = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &z1_dcid,
+        &[],
+        &[0xE1u8; 8],
+        &[],
+        0,
+        2,
+        &make_sh(0x11EC),
+    );
+    let z2_srv = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &z2_dcid,
+        &[],
+        &[0xE2u8; 8],
+        &[],
+        0,
+        2,
+        &make_sh(0x001D),
+    );
+
+    // Interleaved: Client1, Client2, Server1 (older active flow!), Server2
+    corr_0b.ingest(make_event(10_000, 0x8802, 6002, EventKind::QuicTx, z1_cli));
+    corr_0b.ingest(make_event(20_000, 0x8802, 6002, EventKind::QuicTx, z2_cli));
+    corr_0b.ingest(make_event(30_000, 0x8802, 6002, EventKind::QuicRx, z1_srv));
+    corr_0b.ingest(make_event(40_000, 0x8802, 6002, EventKind::QuicRx, z2_srv));
+
+    let obs_0b = corr_0b.observations();
+    assert_eq!(obs_0b.len(), 2);
+    let oz1 = obs_0b
+        .iter()
+        .find(|o| o.sni.as_deref() == Some("zero-scid-1.example.com"))
+        .expect("z1 present");
+    let oz2 = obs_0b
+        .iter()
+        .find(|o| o.sni.as_deref() == Some("zero-scid-2.example.com"))
+        .expect("z2 present");
+    assert_eq!(oz1.negotiated_group, Some(0x11EC));
+    assert_eq!(oz2.negotiated_group, Some(0x001D));
+
+    // --- Scenario C: Concurrent NEW_TOKEN connection must NOT hijack Conn 1 as Retry ---
+    let mut corr_nt = Correlator::new();
+    let n1_dcid = [0xF1u8; 8];
+    let n1_scid = [0x11u8; 8];
+    let n2_dcid = [0xF2u8; 8];
+    let n2_scid = [0x22u8; 8]; // Distinct SCID!
+
+    let n1_cli = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &n1_dcid,
+        &n1_dcid,
+        &n1_scid,
+        &[],
+        0,
+        2,
+        &make_ch("first-conn.example.com"),
+    );
+    let n2_cli_new_token = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &n2_dcid,
+        &n2_dcid,
+        &n2_scid,
+        b"new-token-from-prev-session",
+        0,
+        2,
+        &make_ch("new-token-conn.example.com"),
+    );
+    let n1_srv = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &n1_dcid,
+        &n1_scid,
+        &[0x91u8; 8],
+        &[],
+        0,
+        2,
+        &make_sh(0x11EC),
+    );
+    let n2_srv = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &n2_dcid,
+        &n2_scid,
+        &[0x92u8; 8],
+        &[],
+        0,
+        2,
+        &make_sh(0x11EB),
+    );
+
+    corr_nt.ingest(make_event(10_000, 0x8803, 6003, EventKind::QuicTx, n1_cli));
+    corr_nt.ingest(make_event(
+        20_000,
+        0x8803,
+        6003,
+        EventKind::QuicTx,
+        n2_cli_new_token,
+    ));
+    corr_nt.ingest(make_event(30_000, 0x8803, 6003, EventKind::QuicRx, n1_srv));
+    corr_nt.ingest(make_event(40_000, 0x8803, 6003, EventKind::QuicRx, n2_srv));
+
+    let obs_nt = corr_nt.observations();
+    assert_eq!(obs_nt.len(), 2, "NEW_TOKEN flow must stay separate from Conn 1");
+    let on1 = obs_nt
+        .iter()
+        .find(|o| o.sni.as_deref() == Some("first-conn.example.com"))
+        .expect("conn1 preserved");
+    let on2 = obs_nt
+        .iter()
+        .find(|o| o.sni.as_deref() == Some("new-token-conn.example.com"))
+        .expect("new_token conn preserved");
+    assert_eq!(on1.negotiated_group, Some(0x11EC));
+    assert_eq!(on2.negotiated_group, Some(0x11EB));
+}
+
+#[test]
+fn test_r3_p2_1_early_quic_per_flow_quota_and_short_ttl() {
+    let mut corr = Correlator::new();
+    let dummy_srv = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &[0x77u8; 8],
+        &[0x88u8; 8],
+        &[0x99u8; 8],
+        &[],
+        0,
+        2,
+        &[0x01, 0x00],
+    );
+
+    // Send 10 early Server Initials on flow A (sock_cookie 0x7001) and 2 on flow B (0x7002)
+    for i in 0..10u64 {
+        corr.ingest(make_event(
+            1_000_000 + i * 1_000,
+            0x7001,
+            7001,
+            EventKind::QuicRx,
+            dummy_srv.clone(),
+        ));
+    }
+    for i in 0..2u64 {
+        corr.ingest(make_event(
+            1_020_000 + i * 1_000,
+            0x7002,
+            7002,
+            EventKind::QuicRx,
+            dummy_srv.clone(),
+        ));
+    }
+
+    assert_eq!(
+        corr.early_quic_cache_len(),
+        MAX_EARLY_QUIC_PACKETS_PER_FLOW + 2,
+        "per-flow quota must cap flow A to {MAX_EARLY_QUIC_PACKETS_PER_FLOW} slots"
+    );
+
+    // Advance beyond EARLY_QUIC_TTL_NS (2s) -> all early packets evicted
+    corr.evict_expired_at(1_021_000 + EARLY_QUIC_TTL_NS + 1);
+    assert_eq!(corr.early_quic_cache_len(), 0);
+}
+
+#[test]
+fn test_r3_p1_4_and_p2_7_uprobe_registry_capacity_gate_and_evict_before_attach() {
+    // 1. Test full 256-inode capacity cap prevents repeated ELF inspection storms across rescans
+    let mut reg = UprobeLinkRegistry::<u32>::new(MAX_ATTACHED_INODES, 3);
+    let mut cache = DiscoveryCache::new();
+    let mut all_cands = Vec::new();
+    let mut live_set = HashSet::new();
+
+    for i in 0..(MAX_ATTACHED_INODES + 20) as u64 {
+        let key = (1u64, 10_000 + i);
+        live_set.insert(key);
+        all_cands.push(DiscoveryCandidate {
+            path: PathBuf::from(format!("/opt/libssl-{i}.so")),
+            fallback_path: None,
+            dev: key.0,
+            ino: key.1,
+            check_go: false,
+            is_system: false,
+        });
+    }
+
+    let mut elf_parse_calls = 0usize;
+    let attached = process_discovery_candidates(
+        &all_cands,
+        None,
+        &mut reg,
+        &mut cache,
+        false,
+        |cand| {
+            elf_parse_calls += 1;
+            CandidateInspection::Target((cand.dev, cand.ino, cand.path.clone(), cand.is_system))
+        },
+        |registry, &(dev, ino, ref path, is_sys)| {
+            registry.insert((dev, ino), path.clone(), is_sys, vec![1u32])
+        },
+    );
+    assert_eq!(attached, MAX_ATTACHED_INODES);
+    assert_eq!(reg.len(), MAX_ATTACHED_INODES);
+    assert_eq!(
+        elf_parse_calls, MAX_ATTACHED_INODES,
+        "ELF parser must NOT be called for the 20 overflowing inodes once registry hits 256"
+    );
+    assert_eq!(cache.capacity_rejections(), 20);
+
+    // Simulate repeated 3s rescans while full -> ZERO additional ELF parses, ZERO duplicate rejection inflation
+    for _round in 0..3 {
+        let parses_before = elf_parse_calls;
+        let rej_before = cache.capacity_rejections();
+        let newly = process_discovery_candidates(
+            &all_cands,
+            Some(&live_set),
+            &mut reg,
+            &mut cache,
+            false,
+            |cand| {
+                elf_parse_calls += 1;
+                CandidateInspection::Target((cand.dev, cand.ino, cand.path.clone(), cand.is_system))
+            },
+            |registry, &(dev, ino, ref path, is_sys)| {
+                registry.insert((dev, ino), path.clone(), is_sys, vec![1u32])
+            },
+        );
+        assert_eq!(newly, 0);
+        assert_eq!(
+            elf_parse_calls, parses_before,
+            "full registry must incur 0 ELF parses on subsequent 3s rescans"
+        );
+        assert_eq!(cache.capacity_rejections(), rej_before);
+    }
+
+    // Verify dead overflow inodes are pruned from `capacity_rejected_inodes` on every scan round
+    // even while the registry remains continuously full at 256/256.
+    assert_eq!(cache.capacity_rejected_inodes.len(), 20);
+    for exited in 0..5u64 {
+        let exited_key = (1u64, 10_000 + (MAX_ATTACHED_INODES as u64) + exited);
+        live_set.remove(&exited_key);
+    }
+    let live_cands: Vec<DiscoveryCandidate> = all_cands
+        .iter()
+        .filter(|c| live_set.contains(&(c.dev, c.ino)))
+        .cloned()
+        .collect();
+    let parses_before_prune = elf_parse_calls;
+    let newly_after_prune = process_discovery_candidates(
+        &live_cands,
+        Some(&live_set),
+        &mut reg,
+        &mut cache,
+        false,
+        |cand| {
+            elf_parse_calls += 1;
+            CandidateInspection::Target((cand.dev, cand.ino, cand.path.clone(), cand.is_system))
+        },
+        |registry, &(dev, ino, ref path, is_sys)| {
+            registry.insert((dev, ino), path.clone(), is_sys, vec![1u32])
+        },
+    );
+    assert_eq!(newly_after_prune, 0);
+    assert_eq!(elf_parse_calls, parses_before_prune);
+    assert_eq!(
+        cache.capacity_rejected_inodes.len(),
+        15,
+        "exited overflow inodes must be pruned from capacity_rejected_inodes every scan round"
+    );
+
+    // 2. P2-7: Drop 2 stale inodes from live_set for 3 rounds; on round 3, eviction MUST run
+    //    BEFORE attachment so 2 previously deferred overflow inodes attach in THAT SAME ROUND!
+    live_set.remove(&(1, 10_000));
+    live_set.remove(&(1, 10_001));
+    let active_cands: Vec<DiscoveryCandidate> = all_cands
+        .into_iter()
+        .filter(|c| live_set.contains(&(c.dev, c.ino)))
+        .collect();
+
+    for miss_round in 1..=3 {
+        let newly = process_discovery_candidates(
+            &active_cands,
+            Some(&live_set),
+            &mut reg,
+            &mut cache,
+            false,
+            |cand| {
+                elf_parse_calls += 1;
+                CandidateInspection::Target((cand.dev, cand.ino, cand.path.clone(), cand.is_system))
+            },
+            |registry, &(dev, ino, ref path, is_sys)| {
+                registry.insert((dev, ino), path.clone(), is_sys, vec![1u32])
+            },
+        );
+        if miss_round < 3 {
+            assert_eq!(newly, 0);
+        } else {
+            assert_eq!(
+                newly, 2,
+                "eviction must free slots BEFORE attach loop in the same round (no 3s lag)"
+            );
+            assert_eq!(reg.len(), MAX_ATTACHED_INODES);
+            assert!(!reg.contains(&(1, 10_000)));
+            assert!(!reg.contains(&(1, 10_001)));
+        }
+    }
+}
+
+#[test]
+fn test_r3_p2_5_cbom_offered_pqc_signature_algorithms_and_schema() {
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let leaf = synthetic_cert(
+        now - Duration::days(1),
+        now + Duration::days(30),
+        false,
+        "2.16.840.1.101.3.4.3.18", // ML-DSA-65
+    );
+    let mut obs = TlsCryptoObservation {
+        sock_cookie: 0x5555,
+        transport: Transport::Tcp,
+        pid: 9001,
+        comm: "openssl".to_string(),
+        cgroup_id: 1,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+        src_port: 40000,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))),
+        dst_port: 443,
+        first_seen_ns: 1_000,
+        last_seen_ns: 2_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("mldsa.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x11EC],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![0x0403, 0x0905, 0x0906],
+        offered_pqc_signature_algorithms: vec!["ML-DSA-65".to_string(), "ML-DSA-87".to_string()],
+        negotiated_group: Some(0x11EC),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: Some(leaf),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        sc081: None,
+        risk_level: RiskLevel::QuantumSafe,
+        risk_reasons: vec![],
+    };
+    obs.recompute_risk();
+
+    let json = export_cbom_json(&[obs]).expect("export CBOM");
+    let root: Value = serde_json::from_str(&json).expect("parse CBOM");
+    validate_official_cyclonedx_16_cbom(&root);
+
+    let proto = root["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["cryptoProperties"]["assetType"] == "protocol")
+        .expect("protocol component");
+    let props = proto["properties"].as_array().unwrap();
+    let pqc_sigs = props
+        .iter()
+        .find(|p| p["name"] == "tls-xray:offered_pqc_signature_algorithms")
+        .expect("tls-xray:offered_pqc_signature_algorithms property must be present");
+    assert_eq!(pqc_sigs["value"], "ML-DSA-65,ML-DSA-87");
+}
+
+#[test]
+fn test_r3_p2_8_orphan_multipass_fixed_point_and_cookie_x509_drain() {
+    // Build a real 3-cert chain: Root CA -> Intermediate CA -> Leaf ("chain.example.com")
+    let mut root_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    root_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Test Root CA R3");
+    root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let root_kp = rcgen::KeyPair::generate().unwrap();
+    let root_cert = root_params.self_signed(&root_kp).unwrap();
+
+    let mut inter_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    inter_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Test Intermediate CA R3");
+    inter_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let inter_kp = rcgen::KeyPair::generate().unwrap();
+    let inter_cert = inter_params
+        .signed_by(&inter_kp, &root_cert, &root_kp)
+        .unwrap();
+    let inter_der = inter_cert.der().as_ref().to_vec();
+
+    let mut leaf_params =
+        rcgen::CertificateParams::new(vec!["chain.example.com".to_string()]).unwrap();
+    leaf_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "chain.example.com");
+    let leaf_kp = rcgen::KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_kp, &inter_cert, &inter_kp)
+        .unwrap();
+    let leaf_der = leaf_cert.der().as_ref().to_vec();
+
+    let ch = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "chain.example.com",
+                &["h2"],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 64)],
+                false,
+            ),
+        ),
+    );
+
+    // Case 1: Out-of-order orphan [Intermediate CA, Leaf Cert] before L1 ClientHello -> resolved in one drain
+    let mut corr1 = Correlator::new();
+    let mut ev_inter = make_event(100_000, 0, 8100, EventKind::X509Der, inter_der.clone());
+    ev_inter.ssl_ptr = 0;
+    ev_inter.cert_source = CertSource::GoX509;
+    let mut ev_leaf = make_event(101_000, 0, 8100, EventKind::X509Der, leaf_der.clone());
+    ev_leaf.ssl_ptr = 0;
+    ev_leaf.cert_source = CertSource::GoX509;
+
+    corr1.ingest(ev_inter);
+    corr1.ingest(ev_leaf);
+    assert_eq!(corr1.pending_orphan_count(), 2);
+
+    corr1.ingest(make_event(102_000, 0xAAAA, 8100, EventKind::TlsTx, ch.clone()));
+    assert_eq!(
+        corr1.pending_orphan_count(),
+        0,
+        "multi-pass drain must resolve both leaf and intermediate CA in one call"
+    );
+    let obs1 = corr1.observations();
+    assert_eq!(obs1.len(), 1);
+    assert_eq!(obs1[0].chain_len, 2);
+
+    // Case 2: Orphan Intermediate CA buffered after ClientHello, then cookie-bound X509Der Leaf arrives
+    let mut corr2 = Correlator::new();
+    corr2.ingest(make_event(200_000, 0xBBBB, 8200, EventKind::TlsTx, ch));
+    let mut ev_inter2 = make_event(201_000, 0, 8200, EventKind::X509Der, inter_der);
+    ev_inter2.ssl_ptr = 0;
+    ev_inter2.cert_source = CertSource::GoX509;
+    corr2.ingest(ev_inter2);
+    assert_eq!(corr2.pending_orphan_count(), 1);
+
+    // Cookie-bound X509Der leaf arrives -> must trigger drain_matching_orphans and pull in intermediate CA!
+    corr2.ingest(make_event(202_000, 0xBBBB, 8200, EventKind::X509Der, leaf_der));
+    assert_eq!(
+        corr2.pending_orphan_count(),
+        0,
+        "cookie-bound X509Der arrival must drain chained orphan intermediate CA"
+    );
+    let obs2 = corr2.observations();
+    assert_eq!(obs2.len(), 1);
+    assert_eq!(obs2[0].chain_len, 2);
+}
+
+#[test]
+fn test_r3_p2_9_atomic_write_cleanup_ca_risk_reason_cbc_order_and_schema_negative() {
+    // 1. write_bytes_atomic cleans up tmp file on failure (writing to nonexistent directory fails cleanly)
+    let bad_target = std::env::temp_dir()
+        .join("tls_xray_nonexistent_dir_r3_p2_9")
+        .join("out.json");
+    assert!(write_bytes_atomic(&bad_target, b"{}").is_err());
+    assert!(!atomic_tmp_path(&bad_target).exists());
+
+    // 2. evaluate_risk with NotApplicableCa must NOT claim "SC-081v3 47d compliance"
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let ca_cert = synthetic_cert(
+        now - Duration::days(1),
+        now + Duration::days(3650),
+        true,
+        "2.16.840.1.101.3.4.3.18",
+    );
+    let sc_ca = tls_xray::x509::evaluate_sc081_leaf(&ca_cert, CertSource::PeerD2i, false, now);
+    assert_eq!(sc_ca.status, Sc081Status::NotApplicableCa);
+    let ca_obs = TlsCryptoObservation {
+        sock_cookie: 0x6101,
+        transport: Transport::Tcp,
+        pid: 1,
+        comm: "test".to_string(),
+        cgroup_id: 0,
+        container_id: None,
+        pod_uid: None,
+        src_ip: None,
+        src_port: 1234,
+        dst_ip: None,
+        dst_port: 443,
+        first_seen_ns: 1,
+        last_seen_ns: 2,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("ca.example.com".to_string()),
+        alpn: vec![],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x11EC],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EC),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: Some(ca_cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        sc081: Some(sc_ca),
+        risk_level: RiskLevel::QuantumSafe,
+        risk_reasons: vec![],
+    };
+    let (lvl, reasons) = evaluate_risk(&ca_obs);
+    assert_eq!(lvl, RiskLevel::QuantumSafe);
+    assert!(
+        !reasons[0].contains("47d compliance"),
+        "NotApplicableCa must not say '47d compliance': {}",
+        reasons[0]
+    );
+    assert!(reasons[0].contains("SC-081v3 N/A"));
+
+    // 3. CBOM CBC algorithm quantum level is order-independent (0xC013 vs 0xC027)
+    let make_cbc_obs = |cookie: u64, cs: u16| TlsCryptoObservation {
+        sock_cookie: cookie,
+        transport: Transport::Tcp,
+        pid: 10,
+        comm: "test".to_string(),
+        cgroup_id: 0,
+        container_id: None,
+        pod_uid: None,
+        src_ip: None,
+        src_port: 1000,
+        dst_ip: None,
+        dst_port: 443,
+        first_seen_ns: cookie,
+        last_seen_ns: cookie,
+        tls_version: Some(TLS_VERSION_1_2),
+        sni: Some(format!("cbc-{cookie}.example.com")),
+        alpn: vec![],
+        cipher_suite: Some(cs),
+        offered_groups: vec![0x001D],
+        key_share_groups: vec![],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x001D),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: None,
+        cert_source: None,
+        chain_len: 0,
+        cert_verify_ret: None,
+        sc081: None,
+        risk_level: RiskLevel::Critical,
+        risk_reasons: vec![],
+    };
+    let obs_sha1 = make_cbc_obs(1, 0xC013);
+    let obs_sha256 = make_cbc_obs(2, 0xC027);
+
+    let cbom_ab = build_cbom(&[obs_sha1.clone(), obs_sha256.clone()]);
+    let cbom_ba = build_cbom(&[obs_sha256, obs_sha1]);
+    let find_qlevel = |doc: &tls_xray::cbom::CbomDocument, bref: &str| {
+        doc.components
+            .iter()
+            .find(|c| c.bom_ref == bref)
+            .and_then(|c| c.crypto_properties.algorithm_properties.as_ref())
+            .and_then(|a| a.nist_quantum_security_level)
+    };
+    assert_eq!(find_qlevel(&cbom_ab, "alg:cipher:aes-128-cbc"), Some(1));
+    assert_eq!(find_qlevel(&cbom_ba, "alg:cipher:aes-128-cbc"), Some(1));
+    assert_eq!(find_qlevel(&cbom_ab, "alg:hash:sha-1"), Some(0));
+    assert_eq!(find_qlevel(&cbom_ba, "alg:hash:sha-1"), Some(0));
+
+    // 4. Official OWASP CycloneDX 1.6 Schema negative rejection tests (with format validation enabled)
+    let valid_json = export_cbom_json(&[ca_obs]).expect("export valid CBOM");
+    let valid_root: Value = serde_json::from_str(&valid_json).unwrap();
+    validate_official_cyclonedx_16_cbom(&valid_root);
+
+    // 4a. Invalid bomFormat
+    let mut bad_format = valid_root.clone();
+    bad_format["bomFormat"] = serde_json::json!("NotCycloneDX");
+    assert!(
+        try_validate_official_cyclonedx_16_cbom(&bad_format).is_err(),
+        "schema must reject invalid bomFormat"
+    );
+
+    // 4b. Invalid algorithmProperties.primitive enum
+    let mut bad_prim = valid_root.clone();
+    let alg = bad_prim["components"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|c| c["cryptoProperties"]["assetType"] == "algorithm")
+        .unwrap();
+    alg["cryptoProperties"]["algorithmProperties"]["primitive"] =
+        serde_json::json!("not-a-valid-primitive");
+    assert!(
+        try_validate_official_cyclonedx_16_cbom(&bad_prim).is_err(),
+        "schema must reject invalid algorithmProperties.primitive"
+    );
+
+    // 4c. Disallowed extra property under cryptoProperties (additionalProperties: false)
+    let mut bad_extra = valid_root.clone();
+    bad_extra["components"][0]["cryptoProperties"]["bogusExtraField"] = serde_json::json!(true);
+    assert!(
+        try_validate_official_cyclonedx_16_cbom(&bad_extra).is_err(),
+        "schema must reject disallowed additionalProperties in cryptoProperties"
+    );
+
+    // 4d. Invalid date-time format in metadata.timestamp (exercises should_validate_formats(true))
+    let mut bad_ts = valid_root;
+    bad_ts["metadata"]["timestamp"] = serde_json::json!("not-an-rfc3339-timestamp");
+    assert!(
+        try_validate_official_cyclonedx_16_cbom(&bad_ts).is_err(),
+        "schema with should_validate_formats(true) must reject invalid date-time timestamp"
     );
 }

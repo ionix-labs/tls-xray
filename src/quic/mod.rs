@@ -794,6 +794,8 @@ impl QuicCryptoBuffer {
 pub struct QuicIngestOutput {
     pub client_crypto: Vec<u8>,
     pub server_crypto: Vec<u8>,
+    /// True when at least one Initial packet in this datagram passed AES-128-GCM AEAD authentication.
+    pub authenticated: bool,
     /// True when a QUIC Retry (non-empty token, before Server Initial) reset the CRYPTO buffers.
     pub retry_reset: bool,
 }
@@ -804,6 +806,8 @@ pub struct QuicIngestOutput {
 pub struct QuicInitialTracker {
     client_is_tx: Option<bool>,
     latest_client_initial_dcid: Option<Vec<u8>>,
+    client_scid: Option<Vec<u8>>,
+    retry_seen: bool,
     largest_client_pn: Option<u64>,
     largest_server_pn: Option<u64>,
     client_crypto: QuicCryptoBuffer,
@@ -825,6 +829,16 @@ impl QuicInitialTracker {
     #[inline]
     pub fn latest_client_initial_dcid(&self) -> Option<&[u8]> {
         self.latest_client_initial_dcid.as_deref()
+    }
+
+    #[inline]
+    pub fn client_scid(&self) -> Option<&[u8]> {
+        self.client_scid.as_deref()
+    }
+
+    #[inline]
+    pub fn retry_seen(&self) -> bool {
+        self.retry_seen
     }
 
     #[inline]
@@ -871,7 +885,9 @@ impl QuicInitialTracker {
                 if let Ok(dec) = decrypt_initial_packet(pkt, QuicRole::Client, None, None) {
                     self.client_is_tx = Some(is_tx);
                     self.latest_client_initial_dcid = Some(dec.dcid.clone());
+                    self.client_scid = Some(dec.scid.clone());
                     self.largest_client_pn = Some(dec.packet_number);
+                    out.authenticated = true;
                     self.push_crypto_frames(true, &dec.payload, out);
 
                     // Replay any early opposite-direction Server Initial buffered before Client Initial.
@@ -908,9 +924,14 @@ impl QuicInitialTracker {
                     let dcid_changed =
                         self.latest_client_initial_dcid.as_deref() != Some(dec.dcid.as_slice());
                     if dcid_changed {
-                        // QUIC Retry (RFC 9000 §8.1): non-empty Retry token before Server Initial.
-                        // Reset CRYPTO buffers so variable-length post-Retry ClientHello parses cleanly.
-                        if !dec.token.is_empty() && self.largest_server_pn.is_none() {
+                        // QUIC Retry (RFC 9000 §8.1 & §17.2.5): at most one Retry per connection,
+                        // non-empty Retry token, before Server Initial, and matching Client SCID.
+                        let valid_retry = !self.retry_seen
+                            && !dec.token.is_empty()
+                            && self.largest_server_pn.is_none()
+                            && self.client_scid.as_deref() == Some(dec.scid.as_slice());
+                        if valid_retry {
+                            self.retry_seen = true;
                             self.latest_client_initial_dcid = Some(dec.dcid.clone());
                             self.largest_client_pn = Some(dec.packet_number);
                             self.largest_server_pn = None;
@@ -919,12 +940,14 @@ impl QuicInitialTracker {
                             out.client_crypto.clear();
                             out.server_crypto.clear();
                             out.retry_reset = true;
+                            out.authenticated = true;
                         } else {
-                            // Non-Retry DCID change belongs to a distinct connection handled by Correlator;
-                            // ignore here so we never corrupt the existing connection's CRYPTO stream.
+                            // Non-Retry DCID change (or forged repeat Retry / NEW_TOKEN flow)
+                            // belongs to a distinct connection or is invalid; ignore cleanly.
                             return;
                         }
                     } else {
+                        out.authenticated = true;
                         self.largest_client_pn = Some(
                             self.largest_client_pn
                                 .map_or(dec.packet_number, |prev| prev.max(dec.packet_number)),
@@ -959,6 +982,7 @@ impl QuicInitialTracker {
         });
 
         if let Ok(dec) = dec_res {
+            out.authenticated = true;
             self.largest_server_pn = Some(
                 self.largest_server_pn
                     .map_or(dec.packet_number, |prev| prev.max(dec.packet_number)),

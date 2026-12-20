@@ -516,6 +516,8 @@ pub const fn lookup_cipher_suite(id: u16) -> Option<CipherSuiteInfo> {
         }),
 
         // Legacy / Weak Suites (SHA-1 MAC / 3DES / RC4)
+        // Note: `nist_quantum_level` reflects the symmetric cipher primitive itself (AES-128=1,
+        // AES-256=5, 3DES=0); SHA-1 weakness is captured by `is_weak: true` and `alg:hash:sha-1` (0).
         0xC013 => Some(CipherSuiteInfo {
             id,
             name: "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
@@ -523,7 +525,7 @@ pub const fn lookup_cipher_suite(id: u16) -> Option<CipherSuiteInfo> {
             mode: Some("cbc"),
             hash: "SHA-1",
             symmetric_bits: 128,
-            nist_quantum_level: 0,
+            nist_quantum_level: 1,
             is_tls13: false,
             is_weak: true,
         }),
@@ -534,7 +536,7 @@ pub const fn lookup_cipher_suite(id: u16) -> Option<CipherSuiteInfo> {
             mode: Some("cbc"),
             hash: "SHA-1",
             symmetric_bits: 256,
-            nist_quantum_level: 0,
+            nist_quantum_level: 5,
             is_tls13: false,
             is_weak: true,
         }),
@@ -545,7 +547,7 @@ pub const fn lookup_cipher_suite(id: u16) -> Option<CipherSuiteInfo> {
             mode: Some("cbc"),
             hash: "SHA-1",
             symmetric_bits: 128,
-            nist_quantum_level: 0,
+            nist_quantum_level: 1,
             is_tls13: false,
             is_weak: true,
         }),
@@ -556,7 +558,7 @@ pub const fn lookup_cipher_suite(id: u16) -> Option<CipherSuiteInfo> {
             mode: Some("cbc"),
             hash: "SHA-1",
             symmetric_bits: 256,
-            nist_quantum_level: 0,
+            nist_quantum_level: 5,
             is_tls13: false,
             is_weak: true,
         }),

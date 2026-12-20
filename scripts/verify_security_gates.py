@@ -3,11 +3,13 @@
 Objective zero-plaintext, Go uretprobe-ban, BPF ELF section, and release version-parity gates.
 
 Used identically by `.github/workflows/ci.yml` (x86_64 + aarch64) and `.github/workflows/release.yml`:
-  - `--static`:      Lexer-safe comment stripping over ALL `bpf/` and `src/` files (preserves string
-                     literals containing `//`, defeats same-line `/* ... */` bypasses).
-  - `--bpf-elf`:     Extracts the exact compiled BPF ELF embedded in `tls_xray.skel.rs` (or an explicit
-                     `--bpf-obj`) and inspects sections & symbols with `readelf -SW` / `readelf -sW`.
+  - `--static`:      Lexer-safe comment stripping (with C backslash-newline splicing and `##`
+                     token-pasting checks) over ALL `bpf/` and `src/` files.
+  - `--bpf-elf`:     Extracts ALL compiled BPF ELFs embedded in `tls_xray.skel.rs` under
+                     `CARGO_TARGET_DIR` (default: `target/`) or an explicit `--bpf-obj`, and
+                     inspects sections, symbols, and raw strings via `readelf -SW` / `readelf -sW`.
   - `--version-tag`: Verifies Git tag == `Cargo.toml` version == `Chart.yaml` version & appVersion.
+  - `--self-test`:   Runs built-in positive/negative adversarial regression checks.
 """
 
 from __future__ import annotations
@@ -21,8 +23,28 @@ import sys
 import tempfile
 
 
+FORBIDDEN_SSL_API_RE = re.compile(r"\b(SSL_(?:read|write|peek)(?:_ex|_early_data)?)\b")
+GO_URET_SEC_C_RE = re.compile(
+    r'SEC\s*\(\s*"(uretprobe[^"]*)"\s*\)([^{;]+)',
+    re.DOTALL,
+)
+GO_BPF_URETPROBE_C_RE = re.compile(
+    r"\bBPF_URETPROBE\s*\(\s*([A-Za-z0-9_]+)",
+    re.DOTALL,
+)
+RS_ATTACH_UPROBE_RE = re.compile(r"\.\s*(attach_uprobe(?:_with_opts)?)\s*\(")
+
+
+def fold_c_line_continuations(src: str) -> str:
+    """Apply C translation phase 2: splice backslash-newline continuations."""
+    return re.sub(r"\\\r?\n", "", src)
+
+
 def strip_c_rust_comments(src: str, is_rust: bool) -> str:
     """State-machine comment stripper that preserves string/raw-string/char literals."""
+    if not is_rust:
+        src = fold_c_line_continuations(src)
+
     out: list[str] = []
     i = 0
     n = len(src)
@@ -122,58 +144,213 @@ def strip_c_rust_comments(src: str, is_rust: bool) -> str:
     return "".join(out)
 
 
+def _is_go_identifier(text: str) -> bool:
+    low = text.lower()
+    if any(k in low for k in ("go_", "golang", "crypto/x509", "on_go")):
+        return True
+    for ident in re.findall(r"\b[a-z_][a-z0-9_]*\b", low):
+        if ident.startswith("go") and ident not in ("goto", "good"):
+            if ident == "go" or ident.startswith("go_") or ident.startswith("golang"):
+                return True
+    return False
+
+
+def _extract_balanced_parens(code: str, open_paren_idx: int) -> str | None:
+    """Return text inside matching parentheses starting at `open_paren_idx`."""
+    depth = 0
+    i = open_paren_idx
+    n = len(code)
+    in_str = False
+    while i < n:
+        ch = code[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return code[open_paren_idx + 1 : i]
+        i += 1
+    return None
+
+
+def _split_first_arg(arg_list: str) -> str:
+    """Return the first top-level comma-separated argument from a Rust call argument list."""
+    depth_paren = 0
+    depth_brace = 0
+    depth_bracket = 0
+    in_str = False
+    i = 0
+    n = len(arg_list)
+    while i < n:
+        ch = arg_list[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren -= 1
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace -= 1
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket -= 1
+        elif ch == "," and depth_paren == 0 and depth_brace == 0 and depth_bracket == 0:
+            return arg_list[:i].strip()
+        i += 1
+    return arg_list.strip()
+
+
+def _extract_rust_receiver(code: str, dot_idx: int) -> str:
+    """Extract the receiver expression immediately preceding `.attach_uprobe(...)`."""
+    i = dot_idx - 1
+    while i >= 0 and code[i] not in ";{}=":
+        i -= 1
+    return code[i + 1 : dot_idx]
+
+
+def _receiver_targets_go_probe(receiver: str) -> bool:
+    idents = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", receiver)
+    for ident in idents:
+        low = ident.lower()
+        if low.startswith("on_go") or low.startswith("go_") or "golang" in low or "go_x509" in low:
+            return True
+    return False
+
+
+def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
+    errors: list[str] = []
+    code = strip_c_rust_comments(raw_text, is_rust=False)
+    # Also scan with C preprocessor token-pasting (`##`) collapsed to defeat `SSL_##read` bypasses.
+    pasted = re.sub(r"\s*##\s*", "", code)
+
+    seen_ssl: set[str] = set()
+    for view in (code, pasted):
+        for m in FORBIDDEN_SSL_API_RE.finditer(view):
+            sym = m.group(1)
+            if sym not in seen_ssl:
+                seen_ssl.add(sym)
+                errors.append(f"{rel_label}: forbidden '{sym}' reference in BPF code")
+
+    for m in GO_URET_SEC_C_RE.finditer(code):
+        sec, decl = m.group(1), m.group(2)
+        if _is_go_identifier(sec) or _is_go_identifier(decl):
+            errors.append(
+                f"{rel_label}: forbidden Go uretprobe in SEC(\"{sec}\") declaration"
+            )
+
+    for m in GO_BPF_URETPROBE_C_RE.finditer(code):
+        fn = m.group(1)
+        if _is_go_identifier(fn):
+            errors.append(
+                f"{rel_label}: forbidden Go BPF_URETPROBE('{fn}')"
+            )
+
+    return errors
+
+
+def scan_rust_source(rel_label: str, raw_text: str) -> list[str]:
+    errors: list[str] = []
+    code = strip_c_rust_comments(raw_text, is_rust=True)
+
+    for m in FORBIDDEN_SSL_API_RE.finditer(code):
+        errors.append(f"{rel_label}: forbidden '{m.group(1)}' reference in Rust source")
+
+    for m in RS_ATTACH_UPROBE_RE.finditer(code):
+        method = m.group(1)
+        receiver = _extract_rust_receiver(code, m.start())
+        if not _receiver_targets_go_probe(receiver):
+            continue
+        open_paren = m.end() - 1
+        arg_list = _extract_balanced_parens(code, open_paren)
+        if arg_list is None:
+            errors.append(f"{rel_label}: unclosed '{method}(' call on Go probe")
+            continue
+
+        if method == "attach_uprobe":
+            first_arg = _split_first_arg(arg_list)
+            if first_arg != "false":
+                errors.append(
+                    f"{rel_label}: Go probe `{method}` must pass literal `false` as retprobe flag (found `{first_arg}`)"
+                )
+        else:
+            # Fail closed on attach_uprobe_with_opts unless literal `retprobe: false` is explicit
+            # and no `retprobe: <non-false>` appears.
+            retprobe_vals = re.findall(r"\bretprobe\s*:\s*([^,}\s]+)", arg_list)
+            if not retprobe_vals or any(v != "false" for v in retprobe_vals):
+                errors.append(
+                    f"{rel_label}: Go probe `{method}` must explicitly set literal `retprobe: false`"
+                )
+
+    return errors
+
+
 def run_static_gate(repo_root: pathlib.Path) -> list[str]:
     errors: list[str] = []
 
+    bpf_dir = repo_root / "bpf"
+    src_dir = repo_root / "src"
     bpf_files = sorted(
-        p for p in (repo_root / "bpf").rglob("*") if p.is_file() and p.suffix in (".c", ".h")
-    )
+        p for p in bpf_dir.rglob("*") if p.is_file() and p.suffix in (".c", ".h")
+    ) if bpf_dir.is_dir() else []
     src_files = sorted(
-        p for p in (repo_root / "src").rglob("*.rs") if p.is_file()
-    )
+        p for p in src_dir.rglob("*.rs") if p.is_file()
+    ) if src_dir.is_dir() else []
 
     if not bpf_files or not src_files:
         errors.append("Static gate misconfigured: expected bpf/* and src/**/*.rs files")
         return errors
 
-    ssl_rw_re = re.compile(r"\b(SSL_read|SSL_write)\b")
-    go_uret_c_re = re.compile(
-        r'SEC\(\s*"(uretprobe[^"]*)"\s*\)\s*(?:static\s+)?int\s+'
-        r'(?:(?:BPF_KRETPROBE|BPF_PROG)\s*\(\s*)?([A-Za-z0-9_]+)',
-        re.DOTALL,
-    )
-    go_attach_rs_re = re.compile(
-        r"(?:on_)?go[A-Za-z0-9_]*\s*\.\s*attach_uprobe\s*\(\s*true\b",
-        re.DOTALL,
-    )
-    go_attach_opts_rs_re = re.compile(
-        r"(?:on_)?go[A-Za-z0-9_]*\s*\.\s*attach_uprobe_with_opts\s*\([^;]*\bretprobe\s*:\s*true\b",
-        re.DOTALL,
-    )
-
     for p in bpf_files:
-        code = strip_c_rust_comments(p.read_text(encoding="utf-8"), is_rust=False)
-        for m in ssl_rw_re.finditer(code):
-            errors.append(f"{p.relative_to(repo_root)}: forbidden '{m.group(1)}' reference in BPF code")
-        for m in go_uret_c_re.finditer(code):
-            sec, fn = m.group(1).lower(), m.group(2).lower()
-            if any(k in sec or k in fn for k in ("go_", "golang", "crypto/x509")) or fn.startswith("go"):
-                errors.append(
-                    f"{p.relative_to(repo_root)}: forbidden Go uretprobe '{m.group(2)}' in SEC(\"{m.group(1)}\")"
-                )
+        errors.extend(scan_c_source(str(p.relative_to(repo_root)), p.read_text(encoding="utf-8")))
 
     for p in src_files:
-        code = strip_c_rust_comments(p.read_text(encoding="utf-8"), is_rust=True)
-        for m in ssl_rw_re.finditer(code):
-            errors.append(f"{p.relative_to(repo_root)}: forbidden '{m.group(1)}' reference in Rust source")
-        for _ in go_attach_rs_re.finditer(code):
-            errors.append(f"{p.relative_to(repo_root)}: forbidden attach_uprobe(true, ...) on Go probe")
-        for _ in go_attach_opts_rs_re.finditer(code):
-            errors.append(
-                f"{p.relative_to(repo_root)}: forbidden attach_uprobe_with_opts(retprobe: true) on Go probe"
-            )
+        errors.extend(scan_rust_source(str(p.relative_to(repo_root)), p.read_text(encoding="utf-8")))
 
     return errors
+
+
+def resolve_cargo_target_dir(
+    repo_root: pathlib.Path, env: dict[str, str] | None = None
+) -> pathlib.Path:
+    env_map = os.environ if env is None else env
+    override = env_map.get("CARGO_TARGET_DIR", "").strip()
+    if override:
+        p = pathlib.Path(override)
+        return p if p.is_absolute() else (repo_root / p)
+    return repo_root / "target"
+
+
+def discover_bpf_skel_candidates(
+    repo_root: pathlib.Path, env: dict[str, str] | None = None
+) -> list[pathlib.Path]:
+    target_dir = resolve_cargo_target_dir(repo_root, env=env)
+    if not target_dir.is_dir():
+        return []
+    return sorted(
+        (p for p in target_dir.rglob("tls_xray.skel.rs") if p.is_file()),
+        key=lambda p: str(p),
+    )
 
 
 def extract_bpf_elf_from_skel(skel_path: pathlib.Path, out_path: pathlib.Path) -> None:
@@ -188,94 +365,121 @@ def extract_bpf_elf_from_skel(skel_path: pathlib.Path, out_path: pathlib.Path) -
     out_path.write_bytes(raw)
 
 
+def inspect_single_bpf_elf(elf_path: pathlib.Path, label: str) -> tuple[list[str], int]:
+    errors: list[str] = []
+
+    sec_out = subprocess.check_output(
+        ["readelf", "-SW", str(elf_path)], text=True, stderr=subprocess.DEVNULL
+    )
+    sym_out = subprocess.check_output(
+        ["readelf", "-sW", str(elf_path)], text=True, stderr=subprocess.DEVNULL
+    )
+
+    sections: dict[str, str] = {}
+    for line in sec_out.splitlines():
+        m = re.match(r"^\s*\[\s*(\d+)\]\s+(\S+)", line)
+        if m:
+            sections[m.group(1)] = m.group(2)
+
+    if not sections:
+        errors.append(f"BPF ELF gate ({label}): failed to parse ELF sections from {elf_path}")
+        return errors, 0
+
+    for idx, name in sections.items():
+        low = name.lower()
+        if any(tok in low for tok in ("ssl_read", "ssl_write", "ssl_peek")):
+            errors.append(
+                f"BPF ELF ({label}) section [{idx}] '{name}' references forbidden SSL plaintext API"
+            )
+        if low.startswith("uretprobe") and any(k in low for k in ("go_", "golang", "crypto/x509")):
+            errors.append(
+                f"BPF ELF ({label}) section [{idx}] '{name}' is a forbidden Go uretprobe"
+            )
+
+    saw_go_uprobe = False
+    for line in sym_out.splitlines():
+        parts = line.split()
+        if len(parts) < 8 or not parts[0].endswith(":"):
+            continue
+        sym_type = parts[3]
+        ndx = parts[6]
+        sym_name = parts[7]
+        sec_name = sections.get(ndx, "")
+
+        if any(tok in sym_name for tok in ("SSL_read", "SSL_write", "SSL_peek")):
+            errors.append(
+                f"BPF ELF ({label}) symbol '{sym_name}' (section '{sec_name}') references forbidden SSL plaintext API"
+            )
+
+        low_sym = sym_name.lower()
+        is_go_sym = low_sym.startswith("on_go") or "go_x509" in low_sym or "golang" in low_sym
+        if is_go_sym and sym_type == "FUNC":
+            if sec_name.lower().startswith("uretprobe"):
+                errors.append(
+                    f"BPF ELF ({label}) Go function '{sym_name}' is illegally placed in uretprobe section '{sec_name}'"
+                )
+            elif sec_name == "uprobe":
+                saw_go_uprobe = True
+
+    if not saw_go_uprobe:
+        errors.append(
+            f"BPF ELF gate ({label}): expected Go entry-only uprobe `on_go_x509_parse_cert` in section `uprobe`"
+        )
+
+    raw_elf = elf_path.read_bytes()
+    for forbidden in (b"SSL_read", b"SSL_write", b"SSL_peek"):
+        if forbidden in raw_elf:
+            errors.append(
+                f"BPF ELF ({label}) binary contains forbidden string '{forbidden.decode()}'"
+            )
+
+    return errors, len(sections)
+
+
 def run_bpf_elf_gate(repo_root: pathlib.Path, explicit_obj: str | None) -> list[str]:
     errors: list[str] = []
-    tmp_path: pathlib.Path | None = None
 
-    try:
-        if explicit_obj:
-            elf_path = pathlib.Path(explicit_obj)
-        else:
-            candidates = sorted(
-                (repo_root / "target").rglob("tls_xray.skel.rs"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
+    if explicit_obj:
+        elf_path = pathlib.Path(explicit_obj)
+        errs, sec_cnt = inspect_single_bpf_elf(elf_path, str(elf_path))
+        errors.extend(errs)
+        if not errs:
+            print(
+                f"BPF ELF gate passed for {elf_path} ({sec_cnt} sections inspected, "
+                f"on_go_x509_parse_cert verified in 'uprobe' section, zero SSL_read/SSL_write/SSL_peek)."
             )
-            if not candidates:
-                return ["BPF ELF gate: no compiled tls_xray.skel.rs found under target/ (run cargo build first)"]
+        return errors
+
+    target_dir = resolve_cargo_target_dir(repo_root)
+    candidates = discover_bpf_skel_candidates(repo_root)
+    if not candidates:
+        return [
+            f"BPF ELF gate: no compiled tls_xray.skel.rs found under {target_dir} (run cargo build first)"
+        ]
+
+    total_sections = 0
+    for skel_path in candidates:
+        tmp_path: pathlib.Path | None = None
+        try:
             fd, tmp_name = tempfile.mkstemp(prefix="tls_xray_gate_", suffix=".bpf.o")
             os.close(fd)
             tmp_path = pathlib.Path(tmp_name)
-            extract_bpf_elf_from_skel(candidates[0], tmp_path)
-            elf_path = tmp_path
+            extract_bpf_elf_from_skel(skel_path, tmp_path)
+            errs, sec_cnt = inspect_single_bpf_elf(tmp_path, str(skel_path))
+            total_sections += sec_cnt
+            errors.extend(errs)
+        except Exception as exc:
+            errors.append(f"BPF ELF gate ({skel_path}): {exc}")
+        finally:
+            if tmp_path and tmp_path.exists():
+                tmp_path.unlink()
 
-        sec_out = subprocess.check_output(
-            ["readelf", "-SW", str(elf_path)], text=True, stderr=subprocess.DEVNULL
+    if not errors:
+        print(
+            f"BPF ELF gate passed across {len(candidates)} skeleton(s) under {target_dir} "
+            f"({total_sections} total sections inspected, on_go_x509_parse_cert verified in 'uprobe', "
+            f"zero SSL_read/SSL_write/SSL_peek)."
         )
-        sym_out = subprocess.check_output(
-            ["readelf", "-sW", str(elf_path)], text=True, stderr=subprocess.DEVNULL
-        )
-
-        # Parse section index -> section name
-        sections: dict[str, str] = {}
-        for line in sec_out.splitlines():
-            m = re.match(r"^\s*\[\s*(\d+)\]\s+(\S+)", line)
-            if m:
-                sections[m.group(1)] = m.group(2)
-
-        if not sections:
-            errors.append(f"BPF ELF gate: failed to parse ELF sections from {elf_path}")
-            return errors
-
-        # Check all sections for forbidden names
-        for idx, name in sections.items():
-            low = name.lower()
-            if "ssl_read" in low or "ssl_write" in low:
-                errors.append(f"BPF ELF section [{idx}] '{name}' references forbidden SSL_read/SSL_write")
-            if low.startswith("uretprobe") and any(k in low for k in ("go_", "golang", "crypto/x509")):
-                errors.append(f"BPF ELF section [{idx}] '{name}' is a forbidden Go uretprobe")
-
-        # Parse symbol table and verify Go probes are NEVER in uretprobe sections & zero SSL_read/SSL_write
-        saw_go_uprobe = False
-        for line in sym_out.splitlines():
-            parts = line.split()
-            if len(parts) < 8 or not parts[0].endswith(":"):
-                continue
-            sym_type = parts[3]
-            ndx = parts[6]
-            sym_name = parts[7]
-            sec_name = sections.get(ndx, "")
-
-            if "SSL_read" in sym_name or "SSL_write" in sym_name:
-                errors.append(f"BPF ELF symbol '{sym_name}' (section '{sec_name}') references forbidden SSL_read/SSL_write")
-
-            low_sym = sym_name.lower()
-            is_go_sym = low_sym.startswith("on_go") or "go_x509" in low_sym or "golang" in low_sym
-            if is_go_sym and sym_type == "FUNC":
-                if sec_name.lower().startswith("uretprobe"):
-                    errors.append(
-                        f"BPF ELF Go function '{sym_name}' is illegally placed in uretprobe section '{sec_name}'"
-                    )
-                elif sec_name == "uprobe":
-                    saw_go_uprobe = True
-
-        if not saw_go_uprobe:
-            errors.append("BPF ELF gate: expected Go entry-only uprobe `on_go_x509_parse_cert` in section `uprobe`")
-
-        # Raw byte scan of the ELF string tables/sections for accidental SSL_read/SSL_write
-        raw_elf = elf_path.read_bytes()
-        for forbidden in (b"SSL_read", b"SSL_write"):
-            if forbidden in raw_elf:
-                errors.append(f"BPF ELF binary contains forbidden string '{forbidden.decode()}'")
-
-        if not errors:
-            print(
-                f"BPF ELF gate passed ({len(sections)} sections inspected, "
-                f"on_go_x509_parse_cert verified in 'uprobe' section, zero SSL_read/SSL_write)."
-            )
-    finally:
-        if tmp_path and tmp_path.exists():
-            tmp_path.unlink()
 
     return errors
 
@@ -306,16 +510,193 @@ def run_version_parity_gate(repo_root: pathlib.Path, git_tag: str) -> list[str]:
     return errors
 
 
+def run_self_test() -> list[str]:
+    errors: list[str] = []
+
+    def expect_reject(name: str, errs: list[str]) -> None:
+        if not errs:
+            errors.append(f"self-test FAILED: expected rejection for `{name}`")
+
+    def expect_pass(name: str, errs: list[str]) -> None:
+        if errs:
+            errors.append(f"self-test FAILED: unexpected rejection for `{name}`: {errs}")
+
+    # 1. Plaintext OpenSSL API variants (C & Rust)
+    for api in (
+        "SSL_read",
+        "SSL_write",
+        "SSL_read_ex",
+        "SSL_write_ex",
+        "SSL_peek",
+        "SSL_peek_ex",
+        "SSL_read_early_data",
+        "SSL_write_early_data",
+    ):
+        expect_reject(f"C {api}", scan_c_source("test.c", f'SEC("uprobe/{api}") int hook(void) {{ return 0; }}'))
+        expect_reject(f"Rust {api}", scan_rust_source("test.rs", f'const SYM: &str = "{api}";'))
+
+    # 2. C backslash-newline continuation & preprocessor token-pasting bypass attempts
+    expect_reject("C line continuation SSL_\\nread", scan_c_source("cont.c", "int f() { return SSL_\\\nread(0); }"))
+    expect_reject("C CRLF continuation SSL_\\r\\nwrite_ex", scan_c_source("cont2.c", "int f() { return SSL_\\\r\nwrite_ex(0); }"))
+    expect_reject("C token paste SSL_##read", scan_c_source("paste1.c", "#define H(x) SSL_##read\n"))
+    expect_reject("C token paste SSL_ ## write", scan_c_source("paste2.c", "#define H(x) SSL_ ## write\n"))
+    expect_reject("C token paste SSL_##peek", scan_c_source("paste3.c", "#define H(x) SSL_##peek\n"))
+
+    # 3. Legitimate comments mentioning SSL_read / SSL_write must still pass
+    expect_pass(
+        "C/Rust comments only",
+        scan_c_source("doc.c", "// Zero hooks on SSL_read / SSL_write / SSL_peek_ex\n/* SSL_read_early_data */\nint ok() { return 0; }")
+        + scan_rust_source("doc.rs", "// Never hook SSL_read_ex or SSL_peek\nfn ok() {}"),
+    )
+
+    # 4. Go uretprobe C variants (BPF_URETPROBE, static __noinline, SEC("uretprobe/..."))
+    expect_reject(
+        "C BPF_URETPROBE(on_go_x509)",
+        scan_c_source("go1.c", "int BPF_URETPROBE(on_go_x509_parse_cert, int ret) { return 0; }"),
+    )
+    expect_reject(
+        "C static __noinline SEC(uretprobe)",
+        scan_c_source(
+            "go2.c",
+            'SEC("uretprobe/crypto/x509.ParseCertificate")\nstatic __noinline int BPF_KRETPROBE(on_go_parse, int ret) { return 0; }',
+        ),
+    )
+    expect_pass(
+        "C valid Go entry uprobe",
+        scan_c_source("go_ok.c", 'SEC("uprobe")\nint on_go_x509_parse_cert(struct pt_regs *ctx) { return 0; }'),
+    )
+    expect_pass(
+        "C valid OpenSSL uretprobe",
+        scan_c_source("ssl_ok.c", 'SEC("uretprobe")\nint BPF_KRETPROBE(on_d2i_x509_exit, void *ret) { return 0; }'),
+    )
+
+    # 5. Rust multi-line / single-line / variable Go attach_uprobe variants
+    expect_reject(
+        "Rust single-line attach_uprobe(true)",
+        scan_rust_source("r1.rs", "progs.on_go_x509_parse_cert.attach_uprobe(true, -1, p, off);"),
+    )
+    expect_reject(
+        "Rust multi-line attach_uprobe(true)",
+        scan_rust_source(
+            "r2.rs",
+            "let _ = progs\n    .on_go_x509_parse_cert\n    .attach_uprobe(true, -1, p, go_off as usize);",
+        ),
+    )
+    expect_reject(
+        "Rust variable retprobe flag on Go",
+        scan_rust_source(
+            "r3.rs",
+            "let is_ret = true;\nlet _ = progs\n    .on_go_x509_parse_cert\n    .attach_uprobe(is_ret, -1, p, go_off as usize);",
+        ),
+    )
+    expect_reject(
+        "Rust attach_uprobe_with_opts retprobe: true",
+        scan_rust_source(
+            "r4.rs",
+            "progs.on_go_x509_parse_cert.attach_uprobe_with_opts(-1, p, off, UprobeOpts { retprobe: true, ..Default::default() });",
+        ),
+    )
+    expect_reject(
+        "Rust attach_uprobe_with_opts variable opts",
+        scan_rust_source(
+            "r5.rs",
+            "progs.on_go_x509_parse_cert.attach_uprobe_with_opts(-1, p, off, custom_opts);",
+        ),
+    )
+    expect_pass(
+        "Rust valid multi-line Go attach_uprobe(false)",
+        scan_rust_source(
+            "r_ok.rs",
+            "if let Ok(l) = progs\n    .on_go_x509_parse_cert\n    .attach_uprobe(false, -1, p, go_off as usize)\n{}",
+        ),
+    )
+    expect_pass(
+        "Rust valid OpenSSL attach_uprobe(true)",
+        scan_rust_source("r_ssl.rs", "progs.on_d2i_x509_exit.attach_uprobe(true, -1, p, off);"),
+    )
+
+    # 6. CARGO_TARGET_DIR resolution & multi-skeleton discovery
+    with tempfile.TemporaryDirectory(prefix="tls_xray_selftest_") as tmpdir:
+        tmp_root = pathlib.Path(tmpdir)
+        custom_target = tmp_root / "custom-target"
+        skel_a = custom_target / "debug/build/tls-xray-aaa/out/tls_xray.skel.rs"
+        skel_b = custom_target / "release/build/tls-xray-bbb/out/tls_xray.skel.rs"
+        skel_a.parent.mkdir(parents=True, exist_ok=True)
+        skel_b.parent.mkdir(parents=True, exist_ok=True)
+        skel_a.write_text("const DATA: &[u8] = &[];", encoding="utf-8")
+        skel_b.write_text("const DATA: &[u8] = &[];", encoding="utf-8")
+
+        found = discover_bpf_skel_candidates(tmp_root, env={"CARGO_TARGET_DIR": str(custom_target)})
+        if len(found) != 2 or skel_a not in found or skel_b not in found:
+            errors.append(
+                f"self-test FAILED: expected 2 skels under CARGO_TARGET_DIR, got {found}"
+            )
+
+        found_rel = discover_bpf_skel_candidates(tmp_root, env={"CARGO_TARGET_DIR": "custom-target"})
+        if len(found_rel) != 2:
+            errors.append(
+                f"self-test FAILED: relative CARGO_TARGET_DIR resolution failed, got {found_rel}"
+            )
+
+    # 7. No-argument invocation must fail closed (non-zero exit)
+    proc = subprocess.run(
+        [sys.executable, str(pathlib.Path(__file__).resolve())],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        errors.append("self-test FAILED: no-argument invocation exited 0 (fail-open)")
+
+    if not errors:
+        print(
+            "Security gate self-test passed (SSL_read/write/peek/_ex/_early_data, C line continuation, "
+            "C ## token pasting, BPF_URETPROBE, static __noinline, Rust multi-line/var Go uprobe, "
+            "CARGO_TARGET_DIR multi-skel discovery, and fail-closed no-arg exit)."
+        )
+    return errors
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="tls-xray static, BPF ELF, and version parity security gates")
-    parser.add_argument("--static", action="store_true", help="Run lexer-safe static zero-plaintext & Go uretprobe gate")
-    parser.add_argument("--bpf-elf", action="store_true", help="Inspect compiled BPF ELF sections/symbols via readelf")
-    parser.add_argument("--bpf-obj", default=None, help="Optional explicit .bpf.o path (default: extract from tls_xray.skel.rs)")
-    parser.add_argument("--version-tag", default=None, help="Verify Git tag matches Cargo.toml and Helm Chart.yaml")
+    parser = argparse.ArgumentParser(
+        description="tls-xray static, BPF ELF, version parity, and self-test security gates"
+    )
+    parser.add_argument(
+        "--static",
+        action="store_true",
+        help="Run lexer-safe static zero-plaintext & Go uretprobe gate",
+    )
+    parser.add_argument(
+        "--bpf-elf",
+        action="store_true",
+        help="Inspect compiled BPF ELF sections/symbols via readelf",
+    )
+    parser.add_argument(
+        "--bpf-obj",
+        default=None,
+        help="Optional explicit .bpf.o path (default: extract all tls_xray.skel.rs under CARGO_TARGET_DIR)",
+    )
+    parser.add_argument(
+        "--version-tag",
+        default=None,
+        help="Verify Git tag matches Cargo.toml and Helm Chart.yaml",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in adversarial positive/negative regression self-tests",
+    )
     args = parser.parse_args()
+
+    if not (args.static or args.bpf_elf or args.version_tag or args.self_test):
+        parser.error(
+            "at least one gate flag (--static, --bpf-elf, --version-tag, or --self-test) is required"
+        )
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     errors: list[str] = []
+
+    if args.self_test:
+        errors.extend(run_self_test())
 
     if args.static:
         errs = run_static_gate(repo_root)

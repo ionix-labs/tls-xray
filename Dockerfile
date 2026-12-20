@@ -20,7 +20,9 @@ CMD ["--help"]
 # Stage 1: Build CO-RE eBPF + Rust binary from source (supports linux/amd64 and linux/arm64).
 FROM rust:1-bookworm AS builder
 ARG TARGETARCH
+ARG TLS_XRAY_VMLINUX_H=""
 ENV PATH="/usr/sbin:${PATH}"
+ENV TLS_XRAY_VMLINUX_H="${TLS_XRAY_VMLINUX_H}"
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bpftool \
         clang \

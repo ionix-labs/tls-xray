@@ -7,6 +7,10 @@ metadata:
     app.kubernetes.io/name: tls-xray
     app.kubernetes.io/component: ebpf-crypto-sensor
 spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: tls-xray
@@ -59,7 +63,8 @@ spec:
               drop:
                 - ALL
               add:
-                # Layer-1 eBPF fentry/fexit + RingBuf + SK_STORAGE (no CAP_NET_ADMIN / CAP_SYS_ADMIN)
+                # Layer-1 eBPF fentry/fexit + RingBuf + SK_STORAGE + bpf_spin_lock (no CAP_NET_ADMIN / CAP_SYS_ADMIN)
+                # Requires x86_64 Linux >= 5.15 (or RHEL 9.4+ / EL9 with tracing bpf_spin_lock backport) or aarch64 >= 5.18
                 - BPF
                 - PERFMON
                 # Layer-2 cross-UID container /proc/[pid]/root OpenSSL & Go uprobe discovery
@@ -94,3 +99,21 @@ kind: ServiceAccount
 metadata:
   name: tls-xray
   namespace: observability
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tls-xray
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: tls-xray
+    app.kubernetes.io/component: ebpf-crypto-sensor
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: tls-xray
+  ports:
+    - name: metrics
+      port: 9464
+      targetPort: metrics
+      protocol: TCP
