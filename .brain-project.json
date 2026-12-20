@@ -1,0 +1,35 @@
+{
+  "schema": "personal-brain-project-v1",
+  "name": "tls-xray",
+  "requirement": "零明文抓取的云原生运行时 TLS、SC-081 短证书与后量子密码(PQC) eBPF 只读可观测引擎（libbpf-rs + CO-RE C + Rust，聚焦引擎 A 单二进制探针与 CycloneDX CBOM）",
+  "domains": [
+    "common"
+  ],
+  "layers": [
+    "architecture",
+    "backend",
+    "devops",
+    "testing"
+  ],
+  "langs": [
+    "rust"
+  ],
+  "archetype": "general",
+  "allocated_skills": [
+    "skeptical-gate",
+    "resource-ledger"
+  ],
+  "allocated_domain_docs": [
+    "knowledge/domains/web-app/backend/zero-trust-and-service-ops.md",
+    "knowledge/domains/quant/anti-illusion-and-overfit.md",
+    "knowledge/domains/web3/onchain-arbitrage-verification.md",
+    "knowledge/domains/common/ai-skeptical-collaboration.md"
+  ],
+  "allocated_mistakes": [
+    "MISTAKE-010",
+    "MISTAKE-011",
+    "MISTAKE-004"
+  ],
+  "brain_root_hint": "<BRAIN_ROOT>",
+  "created_at_cst": "2026-12-20 08:52 +0800"
+}
