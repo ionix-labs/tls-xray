@@ -1,0 +1,13 @@
+.git/
+.github/
+.agents/
+.claude/
+target/
+scratch/
+reports/
+dist/
+bench/
+deploy/
+docs/
+scripts/
+*.tar.gz

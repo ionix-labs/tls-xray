@@ -1,0 +1,102 @@
+image:
+  repository: ghcr.io/tls-xray/tls-xray
+  # Defaults to "v<Chart.AppVersion>" when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# Required for Layer-2 cross-container /proc/[pid]/root OpenSSL & Go uprobe discovery.
+hostPID: true
+
+priorityClassName: ""
+
+podAnnotations: {}
+podLabels: {}
+
+nodeSelector:
+  kubernetes.io/os: linux
+
+tolerations: []
+affinity: {}
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+
+securityContext:
+  runAsUser: 0
+  privileged: false
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+    add:
+      # Layer-1 eBPF fentry/fexit + RingBuf + SK_STORAGE (no CAP_NET_ADMIN / CAP_SYS_ADMIN)
+      - BPF
+      - PERFMON
+      # Layer-2 cross-UID container /proc/[pid]/root OpenSSL & Go uprobe discovery
+      - SYS_PTRACE
+      - DAC_READ_SEARCH
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+metrics:
+  enabled: true
+  bindAddress: "0.0.0.0"
+  port: 9464
+  scrapeAnnotations: true
+
+serviceMonitor:
+  enabled: false
+  namespace: ""
+  interval: 30s
+  scrapeTimeout: 10s
+  additionalLabels: {}
+
+cbom:
+  enabled: true
+  path: /var/run/tls-xray/cbom.json
+  interval: 60s
+  emptyDirSizeLimit: 16Mi
+
+quic:
+  enabled: true
+
+uprobes:
+  enabled: true
+
+# Optional additional library/binary paths passed as repeatable --lib flags.
+extraLibs: []
+
+# Optional extra CLI arguments appended to `tls-xray scan`.
+extraArgs: []
+
+btfHostPath: /sys/kernel/btf/vmlinux
+
+livenessProbe:
+  initialDelaySeconds: 5
+  periodSeconds: 15
+  timeoutSeconds: 2
+  failureThreshold: 3
+
+readinessProbe:
+  initialDelaySeconds: 3
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3

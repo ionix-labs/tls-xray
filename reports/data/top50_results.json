@@ -1,0 +1,2765 @@
+{
+  "metadata": {
+    "started_utc": "2026-12-20T12:29:40Z",
+    "updated_utc": "2026-12-20T12:30:35Z",
+    "total_targets": 50,
+    "completed": 50,
+    "kernel_sysname": "Linux",
+    "kernel_release": "5.14.0-763.el9.x86_64",
+    "arch": "x86_64",
+    "podman_version": "podman version 5.8.5",
+    "tls_xray_version": "tls-xray 0.3.0"
+  },
+  "images": [
+    {
+      "slug": "ubuntu-22-04",
+      "image": "docker.io/library/ubuntu:22.04",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "no_tls_client",
+      "digest": "sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591",
+      "image_size_mb": 77.0,
+      "stack_info": "unknown",
+      "observation": null,
+      "note": "rc=0 TOOL=NONE",
+      "elapsed_s": 11.88
+    },
+    {
+      "slug": "ubuntu-24-04",
+      "image": "docker.io/library/ubuntu:24.04",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "no_tls_client",
+      "digest": "sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a",
+      "image_size_mb": 77.0,
+      "stack_info": "unknown",
+      "observation": null,
+      "note": "rc=0 TOOL=NONE",
+      "elapsed_s": 11.82
+    },
+    {
+      "slug": "ubuntu-25-04",
+      "image": "docker.io/library/ubuntu:25.04",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "no_tls_client",
+      "digest": "sha256:34e8533bf27ac50f60bec267f6ce18c9aeb9556574e1ec1a8ce89926d32ea8f3",
+      "image_size_mb": 75.7,
+      "stack_info": "unknown",
+      "observation": null,
+      "note": "rc=0 TOOL=NONE",
+      "elapsed_s": 11.43
+    },
+    {
+      "slug": "debian-12-slim",
+      "image": "docker.io/library/debian:12-slim",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "no_tls_client",
+      "digest": "sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b",
+      "image_size_mb": 74.3,
+      "stack_info": "unknown",
+      "observation": null,
+      "note": "rc=0 TOOL=NONE",
+      "elapsed_s": 6.34
+    },
+    {
+      "slug": "debian-13-slim",
+      "image": "docker.io/library/debian:13-slim",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "no_tls_client",
+      "digest": "sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea",
+      "image_size_mb": 77.8,
+      "stack_info": "unknown",
+      "observation": null,
+      "note": "rc=0 TOOL=NONE",
+      "elapsed_s": 11.39
+    },
+    {
+      "slug": "alpine-3-19",
+      "image": "docker.io/library/alpine:3.19",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "scanned",
+      "digest": "sha256:b58899f069c47216f6002a6850143dc6fae0d35eb8b0df9300bbe6327b9c2171",
+      "image_size_mb": 7.3,
+      "stack_info": "apk (apk-tools 2.14.4, compiled for x86_64.)",
+      "observation": {
+        "container_id": "2dc065c701b6",
+        "comm": "apk",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "dl-cdn.alpinelinux.org",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 TOOL=apk",
+      "elapsed_s": 7.82
+    },
+    {
+      "slug": "alpine-3-20",
+      "image": "docker.io/library/alpine:3.20",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "scanned",
+      "digest": "sha256:c64c687cbea9300178b30c95835354e34c4e4febc4badfe27102879de0483b5e",
+      "image_size_mb": 7.7,
+      "stack_info": "apk (apk-tools 2.14.4, compiled for x86_64.)",
+      "observation": {
+        "container_id": "a34595909ecc",
+        "comm": "apk",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "dl-cdn.alpinelinux.org",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 TOOL=apk",
+      "elapsed_s": 8.57
+    },
+    {
+      "slug": "alpine-3-21",
+      "image": "docker.io/library/alpine:3.21",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "scanned",
+      "digest": "sha256:2d8a11041a92082ba21e364dec73559ce44f1de69b60fa68315f6d3774e59117",
+      "image_size_mb": 7.7,
+      "stack_info": "apk (apk-tools 2.14.13, compiled for x86_64.)",
+      "observation": {
+        "container_id": "020e501064ef",
+        "comm": "apk",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "dl-cdn.alpinelinux.org",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 TOOL=apk",
+      "elapsed_s": 8.15
+    },
+    {
+      "slug": "alpine-edge",
+      "image": "docker.io/library/alpine:edge",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "scanned",
+      "digest": "sha256:568297b25f9e6906a07566e1758d7dcece54caecfc143fc3c2a7f454df4e646f",
+      "image_size_mb": 8.3,
+      "stack_info": "apk (apk-tools 3.0.11-r0, compiled for x86_64.)",
+      "observation": {
+        "container_id": "56f20f085556",
+        "comm": "apk",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "dl-cdn.alpinelinux.org",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": "dl-cdn.alpinelinux.org",
+        "leaf_cert_alg": "RSA-2048",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 90,
+        "sc081_status": {
+          "FutureReadinessWarning": {
+            "exceeds_limit_days": 47
+          }
+        }
+      },
+      "note": "rc=0 TOOL=apk",
+      "elapsed_s": 8.57
+    },
+    {
+      "slug": "fedora-41",
+      "image": "docker.io/library/fedora:41",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "status": "scanned",
+      "digest": "sha256:68bb1ba893be0c05991b2df55bc6571862bab7526fd6053b1ebacd53a2a75366",
+      "image_size_mb": 158.9,
+      "stack_info": "curl 8.9.1 (x86_64-redhat-linux-gnu) libcurl/8.9.1 OpenSSL/3.2.6 zlib/1.3.1.zlib-ng brotli/1.1.0 libidn2/2.3.8 libpsl/0.21.5 libssh/0.11.3/openssl/zlib nghttp2/1.62.1 OpenLDAP/2.6.10;",
+      "observation": {
+        "container_id": "a4ba67161b68",
+        "comm": "curl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 TOOL=curl HTTP=200",
+      "elapsed_s": 16.81,
+      "probe_scope": "base_image_cli"
+    },
+    {
+      "slug": "rockylinux-9",
+      "image": "docker.io/library/rockylinux:9",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "status": "scanned",
+      "digest": "sha256:99ce36ba9fd0abe9237a7afe2f7f5f2d9dc2ec400197f568b2848bf183ba616f",
+      "image_size_mb": 178.2,
+      "stack_info": "OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026); Python 3.9.25 / OpenSSL 3.5.9 29 Sep 2026; curl 7.76.1 (x86_64-redhat-linux-gnu) libcurl/7.76.1 OpenSSL/3.5.9 zlib/1.2.11 nghttp2/1.43.0;",
+      "observation": {
+        "container_id": "80744c8bfe3f",
+        "comm": "curl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 TOOL=curl HTTP=200",
+      "elapsed_s": 18.82,
+      "probe_scope": "base_image_cli"
+    },
+    {
+      "slug": "amazonlinux-2023",
+      "image": "docker.io/library/amazonlinux:2023",
+      "category": "Base OS",
+      "probe_mode": "outbound_auto",
+      "status": "scanned",
+      "digest": "sha256:2c31e8c003651b82e6aefae0b7cc4cd745d4bf63f6ee4dda5e5e6c083294fb6e",
+      "image_size_mb": 148.5,
+      "stack_info": "Python 3.9.25 / OpenSSL 3.5.8 25 Aug 2026; curl 8.21.0 (x86_64-amazon-linux-gnu) libcurl/8.21.0 OpenSSL/3.5.8 zlib/1.2.11 libidn2/2.3.2 libpsl/0.21.5 nghttp2/1.59.0 mit-krb5/1.21.3;",
+      "observation": {
+        "container_id": "cc65d1404eac",
+        "comm": "curl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": "cloudflare.com",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 91,
+        "sc081_status": {
+          "FutureReadinessWarning": {
+            "exceeds_limit_days": 47
+          }
+        }
+      },
+      "note": "rc=0 TOOL=curl HTTP=200",
+      "elapsed_s": 15.92,
+      "probe_scope": "base_image_cli"
+    },
+    {
+      "slug": "golang-1-22-alpine",
+      "image": "docker.io/library/golang:1.22-alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_go",
+      "status": "scanned",
+      "digest": "sha256:6d405dfc5fdf3a45df1529cf060b920041f52ce523487e0f36f02765af294a51",
+      "image_size_mb": 230.6,
+      "stack_info": "go version go1.22.12 linux/amd64;",
+      "observation": {
+        "container_id": "0a33ea64bfe6",
+        "comm": "gp",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          29,
+          23,
+          24,
+          25
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "secp384r1",
+          "secp521r1"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 34.11,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "golang-1-23-alpine",
+      "image": "docker.io/library/golang:1.23-alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_go",
+      "status": "scanned",
+      "digest": "sha256:a7ecaac5efda22510d8c903bdc6b19026543f1eac3317d47363680df22161bd8",
+      "image_size_mb": 245.7,
+      "stack_info": "go version go1.23.12 linux/amd64;",
+      "observation": {
+        "container_id": "171141c14903",
+        "comm": "gp",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          25497,
+          29,
+          23,
+          24,
+          25
+        ],
+        "offered_names": [
+          "X25519Kyber768Draft00",
+          "X25519",
+          "secp256r1",
+          "secp384r1",
+          "secp521r1"
+        ],
+        "key_share_groups": [
+          25497,
+          29
+        ],
+        "key_share_names": [
+          "X25519Kyber768Draft00",
+          "X25519"
+        ],
+        "negotiated_group": 25497,
+        "negotiated_name": "X25519Kyber768Draft00",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": true,
+        "pqc_status": "PQC_DRAFT",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 36.51,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "golang-1-24-alpine",
+      "image": "docker.io/library/golang:1.24-alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_go",
+      "status": "scanned",
+      "digest": "sha256:757779acac4af1b349a20f357c7296097b4a0b89da4ad0e370b339060077282a",
+      "image_size_mb": 261.8,
+      "stack_info": "go version go1.24.13 linux/amd64;",
+      "observation": {
+        "container_id": "e2795b1f50bc",
+        "comm": "gp",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          24,
+          25
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "secp384r1",
+          "secp521r1"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 22.7,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "golang-latest-alpine",
+      "image": "docker.io/library/golang:alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_go",
+      "status": "scanned",
+      "digest": "sha256:bb0124fdd77229d64a02467c0767f5b4f5909e3a16698c50044e5c9c972eddc5",
+      "image_size_mb": 254.5,
+      "stack_info": "go version go1.27.5 linux/amd64;",
+      "observation": {
+        "container_id": "fd5efc58746b",
+        "comm": "gp",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          4587,
+          4589,
+          24,
+          25,
+          29,
+          23
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "SecP256r1MLKEM768",
+          "SecP384r1MLKEM1024",
+          "secp384r1",
+          "secp521r1",
+          "X25519",
+          "secp256r1"
+        ],
+        "key_share_groups": [
+          4588,
+          24
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "secp384r1"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 37.28,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "node-20-alpine",
+      "image": "docker.io/library/node:20-alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_node",
+      "status": "scanned",
+      "digest": "sha256:afdf98210b07b586eb71fa22ba2e432e058e4cd1304d31ed60888755b8c865fb",
+      "image_size_mb": 131.8,
+      "stack_info": "node v20.20.2 openssl 3.0.19;",
+      "observation": {
+        "container_id": "21e7b2fcf0b8",
+        "comm": "node",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 14.89,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "node-22-alpine",
+      "image": "docker.io/library/node:22-alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_node",
+      "status": "scanned",
+      "digest": "sha256:b68355f52e69a1401b0dfa53f8655f4fe906cf92729e6a5a4b25966de109c975",
+      "image_size_mb": 162.8,
+      "stack_info": "node v22.24.0 openssl 3.5.10;",
+      "observation": {
+        "container_id": "6fe7cd601c97",
+        "comm": "node",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 6.13,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "node-24-alpine",
+      "image": "docker.io/library/node:24-alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_node",
+      "status": "scanned",
+      "digest": "sha256:315dfd2667ee8871f17e3ff68ceb3712a85c42f50356853103d1d341e7b5fb70",
+      "image_size_mb": 166.6,
+      "stack_info": "node v24.24.0 openssl 3.5.10;",
+      "observation": {
+        "container_id": "39e5bf4f6b1b",
+        "comm": "MainThread",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 17.6,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "python-3-11-slim",
+      "image": "docker.io/library/python:3.11-slim",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_python",
+      "status": "scanned",
+      "digest": "sha256:0601b079dbe4641570f9a6f8094aa12f927dca72f81bf7419fb32fd40184dbcb",
+      "image_size_mb": 123.8,
+      "stack_info": "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026); Python 3.11.18 / OpenSSL 3.5.10 1 Dec 2026;",
+      "observation": {
+        "container_id": "a33c227b1412",
+        "comm": "python3",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 14.63,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "python-3-12-slim",
+      "image": "docker.io/library/python:3.12-slim",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_python",
+      "status": "scanned",
+      "digest": "sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd",
+      "image_size_mb": 118.0,
+      "stack_info": "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026); Python 3.12.16 / OpenSSL 3.5.10 1 Dec 2026;",
+      "observation": {
+        "container_id": "8c784a276059",
+        "comm": "python3",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 14.5,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "python-3-13-slim",
+      "image": "docker.io/library/python:3.13-slim",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_python",
+      "status": "scanned",
+      "digest": "sha256:493c6c74ffc9a9c235ac232846b1fef2820e08dcdf3ac3218b31a9ca074ff66d",
+      "image_size_mb": 117.0,
+      "stack_info": "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026); Python 3.13.18 / OpenSSL 3.5.10 1 Dec 2026;",
+      "observation": {
+        "container_id": "bfa0ffafb5fa",
+        "comm": "python3",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 14.34,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "python-3-13-alpine",
+      "image": "docker.io/library/python:3.13-alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_python",
+      "status": "scanned",
+      "digest": "sha256:8f4d8ec8d5b2dfa4e337d6d8daf296a1f71203635ba2a1986873e3f617ec8391",
+      "image_size_mb": 45.8,
+      "stack_info": "Python 3.13.18 / OpenSSL 3.5.10 1 Dec 2026;",
+      "observation": {
+        "container_id": "0d5f69005896",
+        "comm": "python3",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 9.5,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "temurin-17-jre",
+      "image": "docker.io/library/eclipse-temurin:17-jre",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_java",
+      "probe_scope": "component_runtime",
+      "status": "scanned",
+      "digest": "sha256:5c37b05de9a9177596fcd28dd6ab5d6e68ae5fa5e7f19b0f31b3d3dec9839c6c",
+      "image_size_mb": 295.1,
+      "stack_info": "openjdk version \"17.0.21.1\" 2026-11-17 OpenJDK Runtime Environment Temurin-17.0.21.1+2 (build 17.0.21.1+2)",
+      "observation": {
+        "container_id": "ff8634c6954c",
+        "comm": "keytool",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          29,
+          23,
+          24,
+          25,
+          30,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "secp384r1",
+          "secp521r1",
+          "X448",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29,
+          23
+        ],
+        "key_share_names": [
+          "X25519",
+          "secp256r1"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 TOOL=jsse-keytool HTTP=200",
+      "elapsed_s": 26.51
+    },
+    {
+      "slug": "temurin-21-jre",
+      "image": "docker.io/library/eclipse-temurin:21-jre",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_java",
+      "probe_scope": "component_runtime",
+      "status": "scanned",
+      "digest": "sha256:aefbdc418c9bc16e06e91394d74dfd3bb2084a59b9e6c0f4e2a87beff5d5cc0e",
+      "image_size_mb": 317.8,
+      "stack_info": "openjdk version \"21.0.13.1\" 2026-11-17 LTS OpenJDK Runtime Environment Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS)",
+      "observation": {
+        "container_id": "78bccbe163f6",
+        "comm": "keytool",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          29,
+          23,
+          24,
+          25,
+          30,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "secp384r1",
+          "secp521r1",
+          "X448",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29,
+          23
+        ],
+        "key_share_names": [
+          "X25519",
+          "secp256r1"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 TOOL=jsse-keytool HTTP=200",
+      "elapsed_s": 28.6
+    },
+    {
+      "slug": "ruby-3-4-alpine",
+      "image": "docker.io/library/ruby:3.4-alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_ruby",
+      "status": "scanned",
+      "digest": "sha256:d6607124c4ac724e7ee161576f539ac9c704395a50917a2cd2b4e413c15f8db1",
+      "image_size_mb": 76.3,
+      "stack_info": "Ruby 3.4.13 / OpenSSL 3.5.10 1 Dec 2026;",
+      "observation": {
+        "container_id": "3355f44582bd",
+        "comm": "ruby",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 13.51,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "php-8-4-cli-alpine",
+      "image": "docker.io/library/php:8.4-cli-alpine",
+      "category": "Language Runtime",
+      "probe_mode": "outbound_php",
+      "status": "scanned",
+      "digest": "sha256:6e5bd1f1a3e53becac3e2ed3c268dcfa58d2b490d31385d9bab463872ede46ef",
+      "image_size_mb": 107.5,
+      "stack_info": "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026); PHP 8.4.29 / OpenSSL 3.5.10 1 Dec 2026; curl 8.24.0 (x86_64-alpine-linux-musl) libcurl/8.24.0 OpenSSL/3.5.10 zlib/1.4 brotli/1.2.1 zstd/1.6.0 c-ares/1.34.9 ",
+      "observation": {
+        "container_id": "c52ec47233f1",
+        "comm": "php",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 13.1,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "nginx-1-25-alpine",
+      "image": "docker.io/library/nginx:1.25-alpine",
+      "category": "Web Server / Proxy",
+      "probe_mode": "inbound_nginx",
+      "probe_scope": "component_runtime",
+      "status": "scanned",
+      "digest": "sha256:721fa00bc549df26b3e67cc558ff176112d4ba69847537766f3c28e171d180e7",
+      "image_size_mb": 47.8,
+      "stack_info": "nginx/1.25.5 (OpenSSL 3.1.4)",
+      "observation": {
+        "container_id": null,
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": true,
+        "pqc_downgrade": true,
+        "draft_pqc": false,
+        "pqc_status": "PQC_DOWNGRADE",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": "localhost",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 31,
+        "sc081_status": "Compliant47d"
+      },
+      "note": "exception: Command '['openssl', 's_client', '-groups', 'X25519MLKEM768:X25519', '-servername', 'localhost', '-connect', '127.0.0.1:18443']' timed out after 8 seconds",
+      "elapsed_s": 18.32
+    },
+    {
+      "slug": "nginx-1-27-alpine",
+      "image": "docker.io/library/nginx:1.27-alpine",
+      "category": "Web Server / Proxy",
+      "probe_mode": "inbound_nginx",
+      "probe_scope": "component_runtime",
+      "status": "scanned",
+      "digest": "sha256:62223d644fa234c3a1cc785ee14242ec47a77364226f1c811d2f669f96dc2ac8",
+      "image_size_mb": 47.4,
+      "stack_info": "nginx/1.27.5 (OpenSSL 3.3.3)",
+      "observation": {
+        "container_id": null,
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": true,
+        "pqc_downgrade": true,
+        "draft_pqc": false,
+        "pqc_status": "PQC_DOWNGRADE",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": "localhost",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 31,
+        "sc081_status": "Compliant47d"
+      },
+      "note": "exception: Command '['openssl', 's_client', '-groups', 'X25519MLKEM768:X25519', '-servername', 'localhost', '-connect', '127.0.0.1:18443']' timed out after 8 seconds",
+      "elapsed_s": 18.39
+    },
+    {
+      "slug": "nginx-latest",
+      "image": "docker.io/library/nginx:latest",
+      "category": "Web Server / Proxy",
+      "probe_mode": "inbound_nginx",
+      "probe_scope": "component_runtime",
+      "status": "scanned",
+      "digest": "sha256:144b24fd704def7924df78fac0fc838b95c576bdf332d36884b285eca2a010ad",
+      "image_size_mb": 159.5,
+      "stack_info": "nginx/1.31.11 (OpenSSL 3.5.7)",
+      "observation": {
+        "container_id": null,
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588
+        ],
+        "key_share_names": [
+          "X25519MLKEM768"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": "localhost",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 31,
+        "sc081_status": "Compliant47d"
+      },
+      "note": "exception: Command '['openssl', 's_client', '-groups', 'X25519MLKEM768:X25519', '-servername', 'localhost', '-connect', '127.0.0.1:18443']' timed out after 8 seconds",
+      "elapsed_s": 25.55
+    },
+    {
+      "slug": "caddy-2-alpine",
+      "image": "docker.io/library/caddy:2-alpine",
+      "category": "Web Server / Proxy",
+      "probe_mode": "inbound_caddy",
+      "probe_scope": "component_runtime",
+      "status": "scanned",
+      "digest": "sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424",
+      "image_size_mb": 62.8,
+      "stack_info": "Caddy v2.11.9 (Go crypto/tls)",
+      "observation": {
+        "container_id": null,
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588
+        ],
+        "key_share_names": [
+          "X25519MLKEM768"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": "localhost",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 31,
+        "sc081_status": "Compliant47d"
+      },
+      "note": "exception: Command '['openssl', 's_client', '-groups', 'X25519MLKEM768:X25519', '-servername', 'localhost', '-connect', '127.0.0.1:18443']' timed out after 8 seconds",
+      "elapsed_s": 18.16
+    },
+    {
+      "slug": "haproxy-3-0-alpine",
+      "image": "docker.io/library/haproxy:3.0-alpine",
+      "category": "Web Server / Proxy",
+      "probe_mode": "inbound_haproxy",
+      "status": "scanned",
+      "digest": "sha256:8fd590ab527c60aee751aab665298a3b6ee94283154e12b6a88d8e8eb2a840e2",
+      "image_size_mb": 30.0,
+      "stack_info": "HAProxy version 3.0.33-ef7812a 2026/12/17 - https://haproxy.org/ Built with OpenSSL version : OpenSSL 3.5.10 1 Dec 2026 ;",
+      "observation": {
+        "container_id": "f4e34d27176a",
+        "comm": "haproxy",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588
+        ],
+        "key_share_names": [
+          "X25519MLKEM768"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "INBOUND_OK",
+      "elapsed_s": 8.81,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "haproxy-latest-alpine",
+      "image": "docker.io/library/haproxy:alpine",
+      "category": "Web Server / Proxy",
+      "probe_mode": "inbound_haproxy",
+      "status": "scanned",
+      "digest": "sha256:528c432f2e74769cb1cff02e8fbe71af562c34ab32ad5a5d9cdb3ec47c3533aa",
+      "image_size_mb": 43.7,
+      "stack_info": "HAProxy version 3.5.1-22fed85 2026/12/17 - https://haproxy.org/ Built with SSL library version : OpenSSL 3.5.10 1 Dec 2026 ;",
+      "observation": {
+        "container_id": "c6eeea4ba9c0",
+        "comm": "haproxy",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588
+        ],
+        "key_share_names": [
+          "X25519MLKEM768"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "INBOUND_OK",
+      "elapsed_s": 9.59,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "httpd-2-4-alpine",
+      "image": "docker.io/library/httpd:2.4-alpine",
+      "category": "Web Server / Proxy",
+      "probe_mode": "inbound_httpd",
+      "probe_scope": "component_runtime",
+      "status": "scanned",
+      "digest": "sha256:53f4a610db4925afda1d4a41fd34e528961ca1584c86d03539c833984446b964",
+      "image_size_mb": 66.9,
+      "stack_info": "Apache/2.4.72 (Unix) (OpenSSL)",
+      "observation": {
+        "container_id": null,
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588
+        ],
+        "key_share_names": [
+          "X25519MLKEM768"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": "localhost",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 31,
+        "sc081_status": "Compliant47d"
+      },
+      "note": "exception: Command '['openssl', 's_client', '-groups', 'X25519MLKEM768:X25519', '-servername', 'localhost', '-connect', '127.0.0.1:18443']' timed out after 8 seconds",
+      "elapsed_s": 20.28
+    },
+    {
+      "slug": "openresty-alpine",
+      "image": "docker.io/openresty/openresty:alpine",
+      "category": "Web Server / Proxy",
+      "probe_mode": "inbound_openresty",
+      "status": "scanned",
+      "digest": "sha256:40bf6cdb20f654a1c94478c9119dfe0ffa93f7e7f67cc7628cc5dc6e8b39dbd4",
+      "image_size_mb": 155.7,
+      "stack_info": "nginx version: openresty/1.31.9.1 built with OpenSSL 3.5.10 1 Dec 2026 ;",
+      "observation": {
+        "container_id": "d945621e856a",
+        "comm": "openresty",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588
+        ],
+        "key_share_names": [
+          "X25519MLKEM768"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "INBOUND_OK",
+      "elapsed_s": 18.93,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "envoy-v1-33",
+      "image": "docker.io/envoyproxy/envoy:v1.33-latest",
+      "category": "Web Server / Proxy",
+      "probe_mode": "inbound_envoy",
+      "probe_scope": "component_runtime",
+      "status": "scanned",
+      "digest": "sha256:412756b68fdc694dd2bea90fa6b64a654b5ca6cbb8cc6a324c669eace5052496",
+      "image_size_mb": 163.7,
+      "stack_info": "Envoy 1.33.14 (BoringSSL)",
+      "observation": {
+        "container_id": null,
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": true,
+        "pqc_downgrade": true,
+        "draft_pqc": false,
+        "pqc_status": "PQC_DOWNGRADE",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": "localhost",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 31,
+        "sc081_status": "Compliant47d"
+      },
+      "note": "exception: Command '['openssl', 's_client', '-groups', 'X25519MLKEM768:X25519', '-servername', 'localhost', '-connect', '127.0.0.1:18443']' timed out after 8 seconds",
+      "elapsed_s": 24.42
+    },
+    {
+      "slug": "postgres-16-alpine",
+      "image": "docker.io/library/postgres:16-alpine",
+      "category": "Database / Broker",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "scanned",
+      "digest": "sha256:a21b89cba8b1d2fde2c32d6bf5b50d540ab370ac05e93dfc63ad36a8893341ae",
+      "image_size_mb": 295.4,
+      "stack_info": "apk (apk-tools 3.0.12-r0, compiled for x86_64.)",
+      "observation": {
+        "container_id": "49f64206c7f5",
+        "comm": "apk",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "dl-cdn.alpinelinux.org",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "Critical",
+        "leaf_cert_cn": "ACCVRAIZ1",
+        "leaf_cert_alg": "RSA-4096",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": null,
+        "sc081_days": 7181,
+        "sc081_status": "NotApplicableCa"
+      },
+      "note": "rc=0 TOOL=apk",
+      "elapsed_s": 29.27
+    },
+    {
+      "slug": "postgres-17-alpine",
+      "image": "docker.io/library/postgres:17-alpine",
+      "category": "Database / Broker",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "scanned",
+      "digest": "sha256:a14efa697bb582f59212a4f2005ba9429e8d5d1211c0473420c5355b81413006",
+      "image_size_mb": 298.2,
+      "stack_info": "apk (apk-tools 3.0.12-r0, compiled for x86_64.)",
+      "observation": {
+        "container_id": "5c64dc2018a8",
+        "comm": "apk",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "dl-cdn.alpinelinux.org",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "Critical",
+        "leaf_cert_cn": "ACCVRAIZ1",
+        "leaf_cert_alg": "RSA-4096",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": null,
+        "sc081_days": 7181,
+        "sc081_status": "NotApplicableCa"
+      },
+      "note": "rc=0 TOOL=apk",
+      "elapsed_s": 29.24
+    },
+    {
+      "slug": "redis-7-alpine",
+      "image": "docker.io/library/redis:7-alpine",
+      "category": "Database / Broker",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "scanned",
+      "digest": "sha256:e4ee3e03ce8f75471f40937a7c6b2b0e500390b6812fcdf5cb32c01295ded446",
+      "image_size_mb": 38.5,
+      "stack_info": "apk (apk-tools 2.14.13, compiled for x86_64.)",
+      "observation": {
+        "container_id": "bc0987e4fc2c",
+        "comm": "apk",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "dl-cdn.alpinelinux.org",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": "dl-cdn.alpinelinux.org",
+        "leaf_cert_alg": "RSA-2048",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 90,
+        "sc081_status": {
+          "FutureReadinessWarning": {
+            "exceeds_limit_days": 47
+          }
+        }
+      },
+      "note": "rc=0 TOOL=apk",
+      "elapsed_s": 11.16
+    },
+    {
+      "slug": "mariadb-11",
+      "image": "docker.io/library/mariadb:11",
+      "category": "Database / Broker",
+      "probe_mode": "outbound_auto",
+      "status": "scanned",
+      "digest": "sha256:8ae188b3e7aef0a748fdaa35dbb6274e3c5ebbc0b21a33aca97077f8d52143a5",
+      "image_size_mb": 320.1,
+      "stack_info": "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024);",
+      "observation": {
+        "container_id": "e364c05f155f",
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": "cloudflare.com",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "LocalI2d",
+        "cert_verify_ret": null,
+        "sc081_days": 91,
+        "sc081_status": {
+          "FutureReadinessWarning": {
+            "exceeds_limit_days": 47
+          }
+        }
+      },
+      "note": "rc=0 TOOL=openssl HTTP/1.1 200 OK",
+      "elapsed_s": 25.47,
+      "probe_scope": "base_image_cli"
+    },
+    {
+      "slug": "mongo-8",
+      "image": "docker.io/library/mongo:8",
+      "category": "Database / Broker",
+      "probe_mode": "outbound_auto",
+      "status": "scanned",
+      "digest": "sha256:9c9c765309278f6e3f9eb5ed537b072c96da0731bcd32d2b8525f5f6bf8680d0",
+      "image_size_mb": 806.0,
+      "stack_info": "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024);",
+      "observation": {
+        "container_id": "37e54f2d316c",
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 TOOL=openssl HTTP/1.1 200 OK",
+      "elapsed_s": 61.57,
+      "probe_scope": "base_image_cli"
+    },
+    {
+      "slug": "rabbitmq-4-alpine",
+      "image": "docker.io/library/rabbitmq:4-alpine",
+      "category": "Database / Broker",
+      "probe_mode": "outbound_erlang",
+      "status": "scanned",
+      "digest": "sha256:cc812525e662c68f142fe53766206191c78a0c19de646d126b18a37dd9cb9d6a",
+      "image_size_mb": 170.3,
+      "stack_info": "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026); OTP 29;",
+      "observation": {
+        "container_id": "d0f863ef8a5b",
+        "comm": "erts_sched_1",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          30,
+          25,
+          24,
+          23,
+          33,
+          32,
+          31
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "secp256r1",
+          "0x0021",
+          "0x0020",
+          "0x001F"
+        ],
+        "key_share_groups": [
+          4588
+        ],
+        "key_share_names": [
+          "X25519MLKEM768"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 22.91,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "memcached-alpine",
+      "image": "docker.io/library/memcached:alpine",
+      "category": "Database / Broker",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "scanned",
+      "digest": "sha256:b1b75797dad91ff5b3b95b65e84886451a3433ddb28897ea7538dcb23d3919d0",
+      "image_size_mb": 12.9,
+      "stack_info": "apk (apk-tools 3.0.12-r0, compiled for x86_64.)",
+      "observation": {
+        "container_id": "badc8b96c902",
+        "comm": "apk",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "dl-cdn.alpinelinux.org",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "Critical",
+        "leaf_cert_cn": "ACCVRAIZ1",
+        "leaf_cert_alg": "RSA-4096",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": null,
+        "sc081_days": 7181,
+        "sc081_status": "NotApplicableCa"
+      },
+      "note": "rc=0 TOOL=apk",
+      "elapsed_s": 7.77
+    },
+    {
+      "slug": "curl-latest",
+      "image": "docker.io/curlimages/curl:latest",
+      "category": "Infra / CLI",
+      "probe_mode": "outbound_curl",
+      "status": "scanned",
+      "digest": "sha256:dfbd2ed6ce77105eeb4d1311db1b852c8263bc77d14f69bc1324002f1bbfee3a",
+      "image_size_mb": 23.5,
+      "stack_info": "curl 8.24.0 (x86_64-pc-linux-musl) libcurl/8.24.0 OpenSSL/3.5.10 zlib/1.4 brotli/1.2.1 zstd/1.6.0 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 nghttp2/1.71.0 mit-krb5/1.22.3;",
+      "observation": {
+        "container_id": "089d47dfa9d9",
+        "comm": "curl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": "cloudflare.com",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 91,
+        "sc081_status": {
+          "FutureReadinessWarning": {
+            "exceeds_limit_days": 47
+          }
+        }
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 7.01,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "curl-8-10-1",
+      "image": "docker.io/curlimages/curl:8.10.1",
+      "category": "Infra / CLI",
+      "probe_mode": "outbound_curl",
+      "status": "scanned",
+      "digest": "sha256:fcff5cf7a4b895da7bd2933c914938db2b05d2113fa0d6c55b6d29930408f661",
+      "image_size_mb": 21.0,
+      "stack_info": "curl 8.10.1 (x86_64-pc-linux-musl) libcurl/8.10.1 OpenSSL/3.3.2 zlib/1.3.1 brotli/1.1.0 zstd/1.5.6 libidn2/2.3.7 libpsl/0.21.5 libssh2/1.11.0 nghttp2/1.62.1;",
+      "observation": {
+        "container_id": "db55d8ef65f3",
+        "comm": "curl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          29,
+          23,
+          30,
+          25,
+          24,
+          256,
+          257,
+          258,
+          259,
+          260
+        ],
+        "offered_names": [
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp521r1",
+          "secp384r1",
+          "0x0100",
+          "0x0101",
+          "0x0102",
+          "0x0103",
+          "0x0104"
+        ],
+        "key_share_groups": [
+          29
+        ],
+        "key_share_names": [
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": "cloudflare.com",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 91,
+        "sc081_status": {
+          "FutureReadinessWarning": {
+            "exceeds_limit_days": 47
+          }
+        }
+      },
+      "note": "rc=0 HTTP=200",
+      "elapsed_s": 6.74,
+      "probe_scope": "component_runtime"
+    },
+    {
+      "slug": "alpine-git",
+      "image": "docker.io/alpine/git:latest",
+      "category": "Infra / CLI",
+      "probe_mode": "outbound_auto",
+      "status": "scanned",
+      "digest": "sha256:54b33ed3a455c4905b9855e77c43cf235a2874d8839622b575123ebdb1610a0d",
+      "image_size_mb": 98.1,
+      "stack_info": "git version 2.56.1",
+      "observation": {
+        "container_id": "c5b3b67502da",
+        "comm": "git-remote-http",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "github.com",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": true,
+        "draft_pqc": false,
+        "pqc_status": "PQC_DOWNGRADE",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": "github.com",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 90,
+        "sc081_status": {
+          "FutureReadinessWarning": {
+            "exceeds_limit_days": 47
+          }
+        }
+      },
+      "note": "rc=0 TOOL=git HTTP=200",
+      "elapsed_s": 13.63,
+      "probe_scope": "base_image_cli"
+    },
+    {
+      "slug": "rust-latest-slim",
+      "image": "docker.io/library/rust:slim",
+      "category": "Infra / CLI",
+      "probe_mode": "outbound_auto",
+      "status": "scanned",
+      "digest": "sha256:997d77b94b731f0a9fb2ece9f9f7619dd524f7239b141e6d5d6b39ef1b218a1b",
+      "image_size_mb": 891.7,
+      "stack_info": "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026);",
+      "observation": {
+        "container_id": "402bc6960085",
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": null,
+        "leaf_cert_alg": null,
+        "leaf_cert_source": null,
+        "cert_verify_ret": null,
+        "sc081_days": null,
+        "sc081_status": null
+      },
+      "note": "rc=0 TOOL=openssl HTTP/1.1 200 OK",
+      "elapsed_s": 66.1,
+      "probe_scope": "base_image_cli"
+    },
+    {
+      "slug": "perl-5-40-slim",
+      "image": "docker.io/library/perl:5.40-slim",
+      "category": "Infra / CLI",
+      "probe_mode": "outbound_auto",
+      "status": "scanned",
+      "digest": "sha256:f39178ac9623c05413f8ade17c673c4f84b64b2595fdd532582300f8d44fe8bb",
+      "image_size_mb": 193.0,
+      "stack_info": "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026); curl 8.14.1 (x86_64-pc-linux-gnu) libcurl/8.14.1 OpenSSL/3.5.10 zlib/1.3.1 brotli/1.1.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.2 libssh2/1.11.1 nghttp2/1.64.0",
+      "observation": {
+        "container_id": "1390a3707297",
+        "comm": "curl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "cloudflare.com",
+        "cipher_suite": 4866,
+        "offered_groups": [
+          4588,
+          29,
+          23,
+          30,
+          24,
+          25,
+          256,
+          257
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519",
+          "secp256r1",
+          "X448",
+          "secp384r1",
+          "secp521r1",
+          "0x0100",
+          "0x0101"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 4588,
+        "negotiated_name": "X25519MLKEM768",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "PQC_HYBRID_STD",
+        "risk_level": "MediumHybridPartial",
+        "leaf_cert_cn": "cloudflare.com",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 91,
+        "sc081_status": {
+          "FutureReadinessWarning": {
+            "exceeds_limit_days": 47
+          }
+        }
+      },
+      "note": "rc=0 TOOL=curl HTTP=200",
+      "elapsed_s": 17.01,
+      "probe_scope": "base_image_cli"
+    },
+    {
+      "slug": "traefik-v3",
+      "image": "docker.io/library/traefik:v3.3",
+      "category": "Infra / CLI",
+      "probe_mode": "inbound_traefik",
+      "probe_scope": "component_runtime",
+      "status": "scanned",
+      "digest": "sha256:8884ac1939c29f829857dd35229aec4d070a9bd8551c56aee9b81e9df137512e",
+      "image_size_mb": 214.5,
+      "stack_info": "Traefik 3.3.7 (go1.23.8)",
+      "observation": {
+        "container_id": null,
+        "comm": "openssl",
+        "transport": "tcp",
+        "tls_version": 772,
+        "sni": "localhost",
+        "cipher_suite": 4865,
+        "offered_groups": [
+          4588,
+          29
+        ],
+        "offered_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "key_share_groups": [
+          4588,
+          29
+        ],
+        "key_share_names": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": true,
+        "pqc_downgrade": true,
+        "draft_pqc": false,
+        "pqc_status": "PQC_DOWNGRADE",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": "localhost",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": 1,
+        "sc081_days": 31,
+        "sc081_status": "Compliant47d"
+      },
+      "note": "exception: Command '['openssl', 's_client', '-groups', 'X25519MLKEM768:X25519', '-servername', 'localhost', '-connect', '127.0.0.1:18443']' timed out after 8 seconds",
+      "elapsed_s": 24.8
+    },
+    {
+      "slug": "busybox-latest",
+      "image": "docker.io/library/busybox:latest",
+      "category": "Infra / CLI",
+      "probe_mode": "outbound_auto",
+      "probe_scope": "base_image_cli",
+      "status": "scanned",
+      "digest": "sha256:60b3536cdae28c42a469bc8291dbedbf721fee7507b4ddb0f6e1b8a79e88e339",
+      "image_size_mb": 4.5,
+      "stack_info": "BusyBox v1.38.0 (2026-05-13 02:21:49 UTC) multi-call binary.",
+      "observation": {
+        "container_id": "c39a5f863b24",
+        "comm": "wget",
+        "transport": "tcp",
+        "tls_version": 771,
+        "sni": "cloudflare.com",
+        "cipher_suite": 49195,
+        "offered_groups": [
+          23,
+          29
+        ],
+        "offered_names": [
+          "secp256r1",
+          "X25519"
+        ],
+        "key_share_groups": [],
+        "key_share_names": [],
+        "negotiated_group": 29,
+        "negotiated_name": "X25519",
+        "hrr_triggered": false,
+        "pqc_downgrade": false,
+        "draft_pqc": false,
+        "pqc_status": "CLASSICAL_ONLY",
+        "risk_level": "HighPqcVulnerable",
+        "leaf_cert_cn": "cloudflare.com",
+        "leaf_cert_alg": "ECDSA-P-256",
+        "leaf_cert_source": "PeerD2i",
+        "cert_verify_ret": null,
+        "sc081_days": 91,
+        "sc081_status": {
+          "FutureReadinessWarning": {
+            "exceeds_limit_days": 47
+          }
+        }
+      },
+      "note": "rc=0 TOOL=wget HTTP=200 wget: note: TLS certificate validation not implemented",
+      "elapsed_s": 6.98
+    }
+  ]
+}

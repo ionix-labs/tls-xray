@@ -1,0 +1,4563 @@
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration as StdDuration;
+
+use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::{Aes128, Block};
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes128Gcm, Nonce};
+use chrono::{Duration, TimeZone, Utc};
+use clap::Parser;
+use serde_json::Value;
+
+use tls_xray::cbom::{atomic_tmp_path, build_cbom, export_cbom_json, write_cbom_atomic};
+use tls_xray::cli::Cli;
+use tls_xray::correlator::{Correlator, MAX_EARLY_QUIC_PACKETS};
+use tls_xray::events::{
+    decode_ringbuf_event, decode_ringbuf_event_ref, truncated_ringbuf_event_count, CertSource,
+    EventKind, KernelEvent, ProbeStats, RawEventHdr, AF_INET_VAL, CERT_SRC_PEER_D2I, EV_TLS_RX,
+    EV_TLS_TX, EV_X509_DER, EV_X509_VFY, FLAG_UDP_UNCONNECTED,
+};
+use tls_xray::metrics::{render_prometheus_metrics, MetricsServer, MetricsSnapshot};
+use tls_xray::model::{
+    classify_risk_level_ref, evaluate_risk, RiskLevel, TlsCryptoObservation, Transport,
+};
+use tls_xray::probe::cgroup::parse_proc_cgroup;
+use tls_xray::probe::discovery::{
+    is_tls_lib_filename, is_tls_lib_name, validate_elf_host_header, DiscoveryCache, ElfReadBudget,
+    UprobeLinkRegistry, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, MAX_ELF_TOTAL_READ_BYTES,
+};
+use tls_xray::quic::{
+    decode_packet_number, decrypt_initial_packet, derive_initial_keys, parse_initial_crypto_frames,
+    QuicCryptoBuffer, QuicError, QuicInitialTracker, QuicRole, QuicVersion,
+    MAX_QUIC_CRYPTO_SEGMENTS,
+};
+use tls_xray::tls::parser::{
+    parse_tls12_certificate, parse_tls12_server_key_exchange, TlsParseError, MAX_CERT_DER_LEN,
+};
+use tls_xray::tls::{
+    analyze_pqc_downgrade, is_grease, is_pqc_signature_scheme, lookup_named_group,
+    lookup_signature_scheme, signature_scheme_display, HandshakeEvent, NamedGroupKind,
+    TlsStreamReassembler, HRR_MAGIC_RANDOM, TLS_VERSION_1_2, TLS_VERSION_1_3,
+};
+use tls_xray::x509::{
+    evaluate_sc081, lookup_algorithm_oid, parse_x509_der, ParsedCertificate, Sc081Status,
+    SC081_LIMIT_100D_SECS, SC081_LIMIT_200D_SECS, SC081_LIMIT_47D_SECS,
+};
+
+/// Validate a serialized CBOM JSON document against the official OWASP CycloneDX 1.6
+/// `bom-1.6.schema.json` + local `spdx.schema.json` + local `jsf-0.82.schema.json` (100% offline).
+fn validate_official_cyclonedx_16_cbom(root: &Value) {
+    static VALIDATOR: OnceLock<jsonschema::JSONSchema> = OnceLock::new();
+    let validator = VALIDATOR.get_or_init(|| {
+        let bom_schema: Value = serde_json::from_str(include_str!(
+            "fixtures/cyclonedx-1.6/bom-1.6.schema.json"
+        ))
+        .expect("parse official bom-1.6.schema.json");
+        let spdx_schema: Value = serde_json::from_str(include_str!(
+            "fixtures/cyclonedx-1.6/spdx.schema.json"
+        ))
+        .expect("parse official spdx.schema.json");
+        let jsf_schema: Value = serde_json::from_str(include_str!(
+            "fixtures/cyclonedx-1.6/jsf-0.82.schema.json"
+        ))
+        .expect("parse official jsf-0.82.schema.json");
+
+        jsonschema::JSONSchema::options()
+            .with_document(
+                "http://cyclonedx.org/schema/spdx.schema.json".to_string(),
+                spdx_schema.clone(),
+            )
+            .with_document("spdx.schema.json".to_string(), spdx_schema)
+            .with_document(
+                "http://cyclonedx.org/schema/jsf-0.82.schema.json".to_string(),
+                jsf_schema.clone(),
+            )
+            .with_document("jsf-0.82.schema.json".to_string(), jsf_schema)
+            .compile(&bom_schema)
+            .expect("compile official OWASP CycloneDX 1.6 bom-1.6.schema.json")
+    });
+
+    if let Err(errors) = validator.validate(root) {
+        let msgs: Vec<String> = errors
+            .take(20)
+            .map(|e| format!("{} (at {})", e, e.instance_path))
+            .collect();
+        panic!(
+            "CBOM failed official OWASP CycloneDX 1.6 schema validation:\n{}",
+            msgs.join("\n")
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire-format builders for deterministic protocol tests
+// ---------------------------------------------------------------------------
+
+fn wrap_tls_record(content_type: u8, version: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(content_type);
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn wrap_handshake_msg(msg_type: u8, body: &[u8]) -> Vec<u8> {
+    let len = body.len();
+    let mut out = Vec::with_capacity(4 + len);
+    out.push(msg_type);
+    out.push(((len >> 16) & 0xff) as u8);
+    out.push(((len >> 8) & 0xff) as u8);
+    out.push((len & 0xff) as u8);
+    out.extend_from_slice(body);
+    out
+}
+
+fn build_ext(ext_type: u16, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + data.len());
+    out.extend_from_slice(&ext_type.to_be_bytes());
+    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+fn build_sni_ext(host: &str) -> Vec<u8> {
+    let mut entry = Vec::new();
+    entry.push(0x00); // host_name
+    entry.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    entry.extend_from_slice(host.as_bytes());
+    let mut list = Vec::new();
+    list.extend_from_slice(&(entry.len() as u16).to_be_bytes());
+    list.extend_from_slice(&entry);
+    build_ext(0x0000, &list)
+}
+
+fn build_alpn_ext(protos: &[&str]) -> Vec<u8> {
+    let mut entries = Vec::new();
+    for p in protos {
+        entries.push(p.len() as u8);
+        entries.extend_from_slice(p.as_bytes());
+    }
+    let mut list = Vec::new();
+    list.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    list.extend_from_slice(&entries);
+    build_ext(0x0010, &list)
+}
+
+fn build_supported_groups_ext(groups: &[u16]) -> Vec<u8> {
+    let mut list = Vec::new();
+    list.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
+    for g in groups {
+        list.extend_from_slice(&g.to_be_bytes());
+    }
+    build_ext(0x000A, &list)
+}
+
+fn build_client_supported_versions_ext(versions: &[u16]) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.push((versions.len() * 2) as u8);
+    for v in versions {
+        data.extend_from_slice(&v.to_be_bytes());
+    }
+    build_ext(0x002B, &data)
+}
+
+fn build_client_key_share_ext(shares: &[(u16, usize)]) -> Vec<u8> {
+    let mut entries = Vec::new();
+    for &(group, key_len) in shares {
+        entries.extend_from_slice(&group.to_be_bytes());
+        entries.extend_from_slice(&(key_len as u16).to_be_bytes());
+        entries.extend(std::iter::repeat_n(0x42u8, key_len));
+    }
+    let mut data = Vec::new();
+    data.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    data.extend_from_slice(&entries);
+    build_ext(0x0033, &data)
+}
+
+fn build_client_hello_body(
+    sni: &str,
+    alpn: &[&str],
+    cipher_suites: &[u16],
+    versions: &[u16],
+    groups: &[u16],
+    shares: &[(u16, usize)],
+    include_grease_ext: bool,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&0x0303u16.to_be_bytes()); // legacy_version = TLS 1.2
+    body.extend_from_slice(&[0x11u8; 32]); // client random
+    body.push(32); // session_id len
+    body.extend_from_slice(&[0x22u8; 32]);
+
+    body.extend_from_slice(&((cipher_suites.len() * 2) as u16).to_be_bytes());
+    for cs in cipher_suites {
+        body.extend_from_slice(&cs.to_be_bytes());
+    }
+    body.push(1); // compression methods len
+    body.push(0); // null compression
+
+    let mut exts = Vec::new();
+    if include_grease_ext {
+        exts.extend_from_slice(&build_ext(0x0A0A, &[0x00]));
+    }
+    exts.extend_from_slice(&build_sni_ext(sni));
+    if !alpn.is_empty() {
+        exts.extend_from_slice(&build_alpn_ext(alpn));
+    }
+    exts.extend_from_slice(&build_supported_groups_ext(groups));
+    exts.extend_from_slice(&build_client_supported_versions_ext(versions));
+    exts.extend_from_slice(&build_client_key_share_ext(shares));
+    if include_grease_ext {
+        exts.extend_from_slice(&build_ext(0xFAFA, &[]));
+    }
+
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    body
+}
+
+fn build_server_hello_body(
+    is_hrr: bool,
+    cipher_suite: u16,
+    supported_version: Option<u16>,
+    key_share: Option<(u16, usize)>,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&0x0303u16.to_be_bytes()); // legacy_version
+    if is_hrr {
+        body.extend_from_slice(&HRR_MAGIC_RANDOM);
+    } else {
+        body.extend_from_slice(&[0x33u8; 32]);
+    }
+    body.push(32);
+    body.extend_from_slice(&[0x22u8; 32]);
+    body.extend_from_slice(&cipher_suite.to_be_bytes());
+    body.push(0x00); // compression
+
+    let mut exts = Vec::new();
+    if let Some(ver) = supported_version {
+        exts.extend_from_slice(&build_ext(0x002B, &ver.to_be_bytes()));
+    }
+    if let Some((group, key_len)) = key_share {
+        if is_hrr {
+            // RFC 8446 §4.2.8: HRR key_share is strictly 2 bytes!
+            exts.extend_from_slice(&build_ext(0x0033, &group.to_be_bytes()));
+        } else {
+            let mut ks = Vec::with_capacity(4 + key_len);
+            ks.extend_from_slice(&group.to_be_bytes());
+            ks.extend_from_slice(&(key_len as u16).to_be_bytes());
+            ks.extend(std::iter::repeat_n(0x55u8, key_len));
+            exts.extend_from_slice(&build_ext(0x0033, &ks));
+        }
+    }
+
+    if !exts.is_empty() {
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+    }
+    body
+}
+
+fn make_event(
+    ts_ns: u64,
+    sock_cookie: u64,
+    pid: u32,
+    kind: EventKind,
+    payload: Vec<u8>,
+) -> KernelEvent {
+    KernelEvent {
+        ts_ns,
+        sock_cookie,
+        cgroup_id: 4242,
+        ssl_ptr: 0x7f00_1234,
+        kind,
+        pid,
+        tid: pid,
+        verify_ret: 0,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        src_port: 54321,
+        dst_port: 443,
+        cert_source: CertSource::PeerD2i,
+        cert_index: 0,
+        flags: 0,
+        comm: "openssl".to_string(),
+        payload,
+    }
+}
+
+fn generate_test_cert_der(
+    cn: &str,
+    san_dns: &[&str],
+    san_ips: &[IpAddr],
+    is_ca: bool,
+) -> Vec<u8> {
+    let mut params = rcgen::CertificateParams::new(
+        san_dns.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+    )
+    .expect("valid cert params");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    for &ip in san_ips {
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(ip));
+    }
+    if is_ca {
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    }
+    let key_pair = rcgen::KeyPair::generate().expect("generate ECDSA keypair");
+    let cert = params.self_signed(&key_pair).expect("self-sign cert");
+    cert.der().as_ref().to_vec()
+}
+
+fn synthetic_cert(
+    not_before: chrono::DateTime<Utc>,
+    not_after: chrono::DateTime<Utc>,
+    is_ca: bool,
+    sig_oid: &str,
+) -> ParsedCertificate {
+    let meta = lookup_algorithm_oid(sig_oid).expect("known OID");
+    ParsedCertificate {
+        sha256_fingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string(),
+        subject_dn: "CN=pqc.example.com".to_string(),
+        subject_cn: Some("pqc.example.com".to_string()),
+        issuer_dn: "CN=Test PQC CA".to_string(),
+        issuer_cn: Some("Test PQC CA".to_string()),
+        san_dns: vec!["pqc.example.com".to_string()],
+        san_ips: vec![],
+        not_before,
+        not_after,
+        is_ca,
+        sig_alg_oid: sig_oid.to_string(),
+        sig_alg_name: meta.name.to_string(),
+        sig_alg_is_pqc: meta.is_pqc,
+        sig_alg_is_weak: meta.is_weak,
+        sig_alg_quantum_level: meta.nist_quantum_level,
+        pubkey_oid: sig_oid.to_string(),
+        pubkey_alg_name: meta.name.to_string(),
+        pubkey_bits: meta.default_bits,
+        pubkey_is_pqc: meta.is_pqc,
+        pubkey_is_weak: false,
+        pubkey_quantum_level: meta.nist_quantum_level,
+        der_len: 2048,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fragmented >1500B X25519MLKEM768 ClientHello + ServerHello across split chunks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_fragmented_mlkem_client_hello_and_server_hello() {
+    // Realistic X25519MLKEM768 share (32 + 1184 = 1216 bytes) + X25519 (32 bytes) -> >1500B total
+    let ch_body = build_client_hello_body(
+        "cloudflare.com",
+        &["h2", "http/1.1"],
+        &[0x0A0A, 0x1302, 0x1301, 0xFAFA],
+        &[0x2A2A, TLS_VERSION_1_3, TLS_VERSION_1_2],
+        &[0x1A1A, 0x11EC, 0x001D, 0x0017],
+        &[(0x3A3A, 1), (0x11EC, 1216), (0x001D, 32)],
+        true,
+    );
+    let ch_hs = wrap_handshake_msg(0x01, &ch_body);
+    assert!(ch_hs.len() > 1400, "ML-KEM ClientHello must exceed 1400B");
+
+    // Split the single handshake message across TWO TLS records (simulating record-level fragmentation)
+    let split_pt = 900;
+    let mut wire_tx = Vec::new();
+    wire_tx.extend_from_slice(&wrap_tls_record(0x16, 0x0301, &ch_hs[..split_pt]));
+    wire_tx.extend_from_slice(&wrap_tls_record(0x16, 0x0303, &ch_hs[split_pt..]));
+    assert!(wire_tx.len() > 1410);
+
+    // Build ServerHello with X25519MLKEM768 server share (32 + 1088 = 1120 bytes)
+    let sh_body = build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120)));
+    let sh_hs = wrap_handshake_msg(0x02, &sh_body);
+    let wire_rx = wrap_tls_record(0x16, 0x0303, &sh_hs);
+
+    // Feed TX in awkward chunks that split right through the 5-byte record header and 4-byte HS header!
+    let mut correlator = Correlator::new();
+    let tx_cuts = [2usize, 5, 7, 400, 903, 907, wire_tx.len()];
+    let mut prev = 0;
+    for (idx, &end) in tx_cuts.iter().enumerate() {
+        let chunk = wire_tx[prev..end].to_vec();
+        correlator.ingest(make_event(
+            1_000_000 + (idx as u64) * 1000,
+            0x2001,
+            1234,
+            EventKind::TlsTx,
+            chunk,
+        ));
+        prev = end;
+    }
+
+    // Feed RX split right across the 5-byte record header (3 bytes + rest)
+    correlator.ingest(make_event(
+        1_020_000,
+        0x2001,
+        1234,
+        EventKind::TlsRx,
+        wire_rx[..3].to_vec(),
+    ));
+    correlator.ingest(make_event(
+        1_021_000,
+        0x2001,
+        1234,
+        EventKind::TlsRx,
+        wire_rx[3..].to_vec(),
+    ));
+
+    let obs = correlator.observations();
+    assert_eq!(obs.len(), 1);
+    let o = &obs[0];
+    assert_eq!(o.sni.as_deref(), Some("cloudflare.com"));
+    assert_eq!(o.alpn, vec!["h2", "http/1.1"]);
+    assert_eq!(o.tls_version, Some(TLS_VERSION_1_3));
+    assert_eq!(o.cipher_suite, Some(0x1302));
+    assert_eq!(o.offered_groups, vec![0x11EC, 0x001D, 0x0017]);
+    assert_eq!(o.key_share_groups, vec![0x11EC, 0x001D]);
+    assert_eq!(o.negotiated_group, Some(0x11EC));
+    assert!(!o.hrr_triggered);
+    assert!(!o.pqc_downgrade);
+    assert!(!o.draft_pqc);
+    // No PQC cert attached yet -> MediumHybridPartial
+    assert_eq!(o.risk_level, RiskLevel::MediumHybridPartial);
+}
+
+// ---------------------------------------------------------------------------
+// 2. HelloRetryRequest (HRR) flow with 2-byte key_share and ChangeCipherSpec
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_hello_retry_request_flow() {
+    let ch1 = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "hrr.example.com",
+                &["h2"],
+                &[0x1302, 0x1301],
+                &[TLS_VERSION_1_3],
+                &[0x11EC, 0x001D],
+                &[(0x001D, 32)], // Client only guessed X25519 initially
+                false,
+            ),
+        ),
+    );
+
+    // Server replies with HRR requesting 0x11EC (2-byte key_share!) + CCS (0x14)
+    let mut rx_hrr = wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x02,
+            &build_server_hello_body(true, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 0))),
+        ),
+    );
+    rx_hrr.extend_from_slice(&wrap_tls_record(0x14, 0x0303, &[0x01]));
+
+    // Client sends CCS + ClientHello #2 with 0x11EC key_share
+    let mut tx_ch2 = wrap_tls_record(0x14, 0x0303, &[0x01]);
+    tx_ch2.extend_from_slice(&wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "hrr.example.com",
+                &["h2"],
+                &[0x1302, 0x1301],
+                &[TLS_VERSION_1_3],
+                &[0x11EC, 0x001D],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    ));
+
+    // Server sends final ServerHello #2 with 0x11EC key_share
+    let rx_sh2 = wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x02,
+            &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
+        ),
+    );
+
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(10_000, 0x3001, 2000, EventKind::TlsTx, ch1));
+    corr.ingest(make_event(20_000, 0x3001, 2000, EventKind::TlsRx, rx_hrr));
+    corr.ingest(make_event(30_000, 0x3001, 2000, EventKind::TlsTx, tx_ch2));
+    corr.ingest(make_event(40_000, 0x3001, 2000, EventKind::TlsRx, rx_sh2));
+
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    let o = &obs[0];
+    assert!(o.hrr_triggered);
+    assert_eq!(o.hrr_requested_group, Some(0x11EC));
+    assert_eq!(o.negotiated_group, Some(0x11EC));
+    assert_eq!(o.tls_version, Some(TLS_VERSION_1_3));
+    assert!(!o.pqc_downgrade);
+    assert!(o.key_share_groups.contains(&0x001D));
+    assert!(o.key_share_groups.contains(&0x11EC));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Silent PQC downgrade detection + TLS 1.2 ServerKeyExchange & Certificate fallback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pqc_silent_downgrade_tls13_and_tls12_fallback() {
+    // Case A: TLS 1.3 silent downgrade (client offers 0x11EC, server picks 0x001D X25519)
+    let ch = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "legacy-origin.example.com",
+                &["http/1.1"],
+                &[0x1301, 0xC02F],
+                &[TLS_VERSION_1_3, TLS_VERSION_1_2],
+                &[0x11EC, 0x001D],
+                &[(0x11EC, 1216), (0x001D, 32)],
+                false,
+            ),
+        ),
+    );
+    let sh = wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x02,
+            &build_server_hello_body(false, 0x1301, Some(TLS_VERSION_1_3), Some((0x001D, 32))),
+        ),
+    );
+
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(100_000, 0x4001, 3000, EventKind::TlsTx, ch.clone()));
+    corr.ingest(make_event(110_000, 0x4001, 3000, EventKind::TlsRx, sh));
+
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert!(obs[0].pqc_downgrade);
+    assert_eq!(obs[0].negotiated_group, Some(0x001D));
+    assert_eq!(obs[0].risk_level, RiskLevel::HighPqcVulnerable);
+
+    // Case B: TLS 1.2 multi-message record (ServerHello + Certificate + ServerKeyExchange packed in ONE 0x16 record)
+    let cert_der = generate_test_cert_der("tls12.example.com", &["tls12.example.com"], &[], false);
+    let sh12 = wrap_handshake_msg(0x02, &build_server_hello_body(false, 0xC02F, None, None));
+
+    // TLS 1.2 Certificate message body: list_len(3) + cert_len(3) + der
+    let cert_entry_len = cert_der.len();
+    let list_len = 3 + cert_entry_len;
+    let mut cert_body = Vec::with_capacity(6 + cert_entry_len);
+    cert_body.extend_from_slice(&[
+        ((list_len >> 16) & 0xff) as u8,
+        ((list_len >> 8) & 0xff) as u8,
+        (list_len & 0xff) as u8,
+    ]);
+    cert_body.extend_from_slice(&[
+        ((cert_entry_len >> 16) & 0xff) as u8,
+        ((cert_entry_len >> 8) & 0xff) as u8,
+        (cert_entry_len & 0xff) as u8,
+    ]);
+    cert_body.extend_from_slice(&cert_der);
+    let cert_hs = wrap_handshake_msg(0x0B, &cert_body);
+
+    // TLS 1.2 ServerKeyExchange: curve_type=0x03 (named_curve), named_curve=0x0017 (secp256r1), pubkey(1+65)
+    let mut ske_body = vec![0x03, 0x00, 0x17, 65];
+    ske_body.extend(std::iter::repeat_n(0x04u8, 65));
+    let ske_hs = wrap_handshake_msg(0x0C, &ske_body);
+
+    let mut combined_hs = Vec::new();
+    combined_hs.extend_from_slice(&sh12);
+    combined_hs.extend_from_slice(&cert_hs);
+    combined_hs.extend_from_slice(&ske_hs);
+    let combined_rec = wrap_tls_record(0x16, 0x0303, &combined_hs);
+
+    let mut corr12 = Correlator::new();
+    corr12.ingest(make_event(200_000, 0x4002, 3001, EventKind::TlsTx, ch));
+    corr12.ingest(make_event(210_000, 0x4002, 3001, EventKind::TlsRx, combined_rec));
+
+    let obs12 = corr12.observations();
+    assert_eq!(obs12.len(), 1);
+    let o12 = &obs12[0];
+    assert_eq!(o12.tls_version, Some(TLS_VERSION_1_2));
+    assert_eq!(o12.negotiated_group, Some(0x0017)); // secp256r1 from ServerKeyExchange
+    assert!(o12.pqc_downgrade);
+    assert_eq!(o12.chain_len, 1);
+    assert_eq!(
+        o12.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("tls12.example.com")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. GREASE filter + legacy draft PQC 0x6399 detection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_grease_and_draft_pqc_0x6399() {
+    for hi in 0u16..=15 {
+        let g = (hi << 12) | 0x0A00 | (hi << 4) | 0x000A;
+        assert!(is_grease(g), "0x{g:04X} must be detected as GREASE");
+    }
+    assert!(!is_grease(0x11EC));
+    assert!(!is_grease(0x6399));
+    assert!(!is_grease(0x0A1A)); // mismatched nibbles
+
+    let info = lookup_named_group(0x6399).expect("0x6399 registered");
+    assert_eq!(info.kind, NamedGroupKind::DraftPqc);
+    assert_eq!(info.name, "X25519Kyber768Draft00");
+
+    let analysis = analyze_pqc_downgrade(
+        Some(TLS_VERSION_1_3),
+        &[0x6399, 0x001D],
+        &[0x6399],
+        Some(0x6399),
+    );
+    assert!(analysis.draft_pqc);
+    assert!(!analysis.pqc_downgrade);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Malformed / truncated / adversarial fuzzing verifying zero panics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_adversarial_and_truncated_inputs_zero_panics() {
+    let ch_wire = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "fuzz.example.com",
+                &["h2"],
+                &[0x1301],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 1216)],
+                true,
+            ),
+        ),
+    );
+
+    // Every possible truncation prefix must never panic
+    for cut in 0..=ch_wire.len() {
+        let mut r = TlsStreamReassembler::new();
+        let _ = r.push(&ch_wire[..cut]);
+    }
+
+    // 0x17 Application Data triggers immediate fail-closed
+    let mut r = TlsStreamReassembler::new();
+    let appdata = wrap_tls_record(0x17, 0x0303, b"GET /secret HTTP/1.1\r\n");
+    let evs = r.push(&appdata);
+    assert!(evs.is_empty());
+    assert!(r.is_closed());
+
+    // Deterministic xorshift64 fuzzing across 500 malformed streams & DER blobs
+    let mut seed: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+    for case in 0..500u64 {
+        let len = ((seed % 257) + 1) as usize;
+        let mut buf = Vec::with_capacity(len);
+        for _ in 0..len {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            buf.push((seed & 0xff) as u8);
+        }
+
+        // Prefix with TLS-like header on half the cases to penetrate deeper into handshake parsing
+        if case % 2 == 0 && buf.len() >= 9 {
+            buf[0] = 0x16;
+            buf[1] = 0x03;
+            buf[2] = 0x03;
+            let rlen = (buf.len() - 5) as u16;
+            buf[3] = (rlen >> 8) as u8;
+            buf[4] = (rlen & 0xff) as u8;
+            buf[5] = match case % 4 {
+                0 => 0x01,
+                1 => 0x02,
+                2 => 0x0B,
+                _ => 0x0C,
+            };
+        }
+
+        let mut reasm = TlsStreamReassembler::new();
+        let _ = reasm.push(&buf);
+        let _ = parse_x509_der(&buf);
+    }
+
+    // Also test oversized handshake length (0xFFFFFF) doesn't OOM or panic
+    let bogus = wrap_tls_record(0x16, 0x0303, &[0x01, 0xFF, 0xFF, 0xFF, 0x03, 0x03]);
+    let mut reasm = TlsStreamReassembler::new();
+    let evs: Vec<HandshakeEvent> = reasm.push(&bogus);
+    assert!(evs.is_empty());
+    assert!(reasm.is_closed());
+}
+
+// ---------------------------------------------------------------------------
+// 6. SC-081v3 exact boundaries (200d / 100d / 47d), CA & VerifyStore exemption,
+//    real rcgen DER parsing, and ML-DSA / SLH-DSA OID recognition
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_sc081_exact_boundaries_and_exemptions() {
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+
+    // 200-day milestone (issued 2026-04-01 >= 2026-03-15):
+    // Inclusive seconds = (not_after - not_before) + 1
+    let nb_2026 = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+    let exact_200d = synthetic_cert(
+        nb_2026,
+        nb_2026 + Duration::seconds(SC081_LIMIT_200D_SECS - 1),
+        false,
+        "1.2.840.10045.4.3.2",
+    );
+    let res = evaluate_sc081(&exact_200d, CertSource::PeerD2i, 0, now);
+    assert_eq!(res.inclusive_secs, Some(17_280_000));
+    assert_eq!(res.validity_days_ceil, Some(200));
+    assert_eq!(
+        res.status,
+        Sc081Status::FutureReadinessWarning {
+            exceeds_limit_days: 100
+        }
+    );
+
+    let over_200d = synthetic_cert(
+        nb_2026,
+        nb_2026 + Duration::seconds(SC081_LIMIT_200D_SECS), // inclusive = 17,280,001s
+        false,
+        "1.2.840.10045.4.3.2",
+    );
+    let res_over = evaluate_sc081(&over_200d, CertSource::PeerD2i, 0, now);
+    assert_eq!(res_over.inclusive_secs, Some(17_280_001));
+    assert_eq!(res_over.validity_days_ceil, Some(201));
+    assert_eq!(
+        res_over.status,
+        Sc081Status::ActiveViolation {
+            active_limit_days: 200
+        }
+    );
+
+    // 100-day milestone (issued 2027-04-01 >= 2027-03-15):
+    let nb_2027 = Utc.with_ymd_and_hms(2027, 4, 1, 0, 0, 0).unwrap();
+    let now_2027 = Utc.with_ymd_and_hms(2027, 4, 15, 0, 0, 0).unwrap();
+    let exact_100d = synthetic_cert(
+        nb_2027,
+        nb_2027 + Duration::seconds(SC081_LIMIT_100D_SECS - 1),
+        false,
+        "1.2.840.10045.4.3.2",
+    );
+    let res100 = evaluate_sc081(&exact_100d, CertSource::PeerD2i, 0, now_2027);
+    assert_eq!(res100.validity_days_ceil, Some(100));
+    assert_eq!(
+        res100.status,
+        Sc081Status::FutureReadinessWarning {
+            exceeds_limit_days: 47
+        }
+    );
+
+    let over_100d = synthetic_cert(
+        nb_2027,
+        nb_2027 + Duration::seconds(SC081_LIMIT_100D_SECS),
+        false,
+        "1.2.840.10045.4.3.2",
+    );
+    let res100_over = evaluate_sc081(&over_100d, CertSource::PeerD2i, 0, now_2027);
+    assert_eq!(res100_over.validity_days_ceil, Some(101));
+    assert_eq!(
+        res100_over.status,
+        Sc081Status::ActiveViolation {
+            active_limit_days: 100
+        }
+    );
+
+    // 47-day milestone (issued 2029-04-01 >= 2029-03-15):
+    let nb_2029 = Utc.with_ymd_and_hms(2029, 4, 1, 0, 0, 0).unwrap();
+    let now_2029 = Utc.with_ymd_and_hms(2029, 4, 10, 0, 0, 0).unwrap();
+    let exact_47d = synthetic_cert(
+        nb_2029,
+        nb_2029 + Duration::seconds(SC081_LIMIT_47D_SECS - 1),
+        false,
+        "2.16.840.1.101.3.4.3.18", // ML-DSA-65
+    );
+    let res47 = evaluate_sc081(&exact_47d, CertSource::PeerD2i, 0, now_2029);
+    assert_eq!(res47.inclusive_secs, Some(4_060_800));
+    assert_eq!(res47.validity_days_ceil, Some(47));
+    assert_eq!(res47.status, Sc081Status::Compliant47d);
+
+    let over_47d = synthetic_cert(
+        nb_2029,
+        nb_2029 + Duration::seconds(SC081_LIMIT_47D_SECS),
+        false,
+        "2.16.840.1.101.3.4.3.18",
+    );
+    let res47_over = evaluate_sc081(&over_47d, CertSource::PeerD2i, 0, now_2029);
+    assert_eq!(res47_over.inclusive_secs, Some(4_060_801));
+    assert_eq!(res47_over.validity_days_ceil, Some(48));
+    assert_eq!(
+        res47_over.status,
+        Sc081Status::ActiveViolation {
+            active_limit_days: 47
+        }
+    );
+
+    // CA exemption (`is_ca = true`) and VerifyStore exemption
+    let ca_cert = synthetic_cert(nb_2029, nb_2029 + Duration::days(3650), true, "1.2.840.10045.4.3.2");
+    assert_eq!(
+        evaluate_sc081(&ca_cert, CertSource::PeerD2i, 0, now_2029).status,
+        Sc081Status::NotApplicableCa
+    );
+    assert_eq!(
+        evaluate_sc081(&over_47d, CertSource::VerifyStore, 0, now_2029).status,
+        Sc081Status::NotApplicableCa
+    );
+
+    // Invalid dates (`not_after < not_before`)
+    let bad_dates = synthetic_cert(nb_2029, nb_2029 - Duration::seconds(10), false, "1.2.840.10045.4.3.2");
+    assert_eq!(
+        evaluate_sc081(&bad_dates, CertSource::PeerD2i, 0, now_2029).status,
+        Sc081Status::InvalidDates
+    );
+}
+
+#[test]
+fn test_rcgen_real_x509_der_and_mldsa_oids() {
+    let der = generate_test_cert_der(
+        "api.tls-xray.io",
+        &["api.tls-xray.io", "*.edge.tls-xray.io"],
+        &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))],
+        false,
+    );
+    let parsed = parse_x509_der(&der).expect("parse rcgen X.509 DER");
+    assert_eq!(parsed.subject_cn.as_deref(), Some("api.tls-xray.io"));
+    assert_eq!(parsed.sha256_fingerprint.len(), 64);
+    assert!(!parsed.is_ca);
+    assert!(parsed.matches_hostname("api.tls-xray.io"));
+    assert!(parsed.matches_hostname("us.edge.tls-xray.io"));
+    assert!(!parsed.matches_hostname("a.b.edge.tls-xray.io"));
+    assert!(parsed.matches_hostname("192.0.2.10"));
+
+    let ca_der = generate_test_cert_der("Root Test CA", &[], &[], true);
+    let ca_parsed = parse_x509_der(&ca_der).expect("parse CA DER");
+    assert!(ca_parsed.is_ca);
+
+    // NIST FIPS 204 ML-DSA & FIPS 205 SLH-DSA OID recognition
+    let mldsa44 = lookup_algorithm_oid("2.16.840.1.101.3.4.3.17").unwrap();
+    assert_eq!(mldsa44.name, "ML-DSA-44");
+    assert_eq!(mldsa44.nist_quantum_level, 2);
+    assert!(mldsa44.is_pqc);
+
+    let mldsa65 = lookup_algorithm_oid("2.16.840.1.101.3.4.3.18").unwrap();
+    assert_eq!(mldsa65.name, "ML-DSA-65");
+    assert_eq!(mldsa65.nist_quantum_level, 3);
+
+    let mldsa87 = lookup_algorithm_oid("2.16.840.1.101.3.4.3.19").unwrap();
+    assert_eq!(mldsa87.name, "ML-DSA-87");
+    assert_eq!(mldsa87.nist_quantum_level, 5);
+
+    for suffix in 20..=31 {
+        let oid = format!("2.16.840.1.101.3.4.3.{suffix}");
+        let meta = lookup_algorithm_oid(&oid).expect("SLH-DSA OID registered");
+        assert!(meta.is_pqc);
+        assert!(meta.name.starts_with("SLH-DSA-"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Memory BIO (`sock_cookie == 0`) correlator matching by (pid, ±500ms, SNI ↔ SAN)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_memory_bio_fallback_matching_by_pid_window_and_sni() {
+    let mut corr = Correlator::new();
+    let pid = 7777;
+    let base_ts = 10_000_000_000u64;
+
+    // Two concurrent TLS connections in the same process within 10ms
+    let ch_alpha = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "alpha.example.com",
+                &["h2"],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    );
+    let ch_beta = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "api.beta.example.com",
+                &["h2"],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    );
+
+    corr.ingest(make_event(base_ts, 0xA001, pid, EventKind::TlsTx, ch_alpha));
+    corr.ingest(make_event(base_ts + 10_000_000, 0xA002, pid, EventKind::TlsTx, ch_beta));
+
+    // Orphan Memory BIO X509Der (`sock_cookie == 0`) for `*.beta.example.com` within 100ms
+    let beta_der = generate_test_cert_der("beta", &["*.beta.example.com"], &[], false);
+    let mut orphan_ev = make_event(base_ts + 100_000_000, 0, pid, EventKind::X509Der, beta_der);
+    orphan_ev.ssl_ptr = 0; // force pure (pid, ±500ms, SNI ↔ SAN) match
+    corr.ingest(orphan_ev);
+
+    // Another orphan outside ±500ms window (+2s) must NOT attach to alpha
+    let alpha_der = generate_test_cert_der("alpha", &["alpha.example.com"], &[], false);
+    let mut late_orphan = make_event(base_ts + 2_000_000_000, 0, pid, EventKind::X509Der, alpha_der);
+    late_orphan.ssl_ptr = 0;
+    corr.ingest(late_orphan);
+
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 2);
+
+    let alpha_obs = obs.iter().find(|o| o.sock_cookie == 0xA001).unwrap();
+    let beta_obs = obs.iter().find(|o| o.sock_cookie == 0xA002).unwrap();
+
+    assert!(
+        alpha_obs.leaf_cert.is_none(),
+        "late orphan outside ±500ms must not match alpha"
+    );
+    assert_eq!(
+        beta_obs.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("beta"),
+        "Memory BIO cert must match beta connection via SNI ↔ SAN"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. CycloneDX 1.6 CBOM JSON structural + strict `additionalProperties: false` validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_cyclonedx_16_cbom_strict_schema_and_quantum_levels() {
+    let nb = Utc.with_ymd_and_hms(2029, 4, 1, 0, 0, 0).unwrap();
+    let now = Utc.with_ymd_and_hms(2029, 4, 10, 0, 0, 0).unwrap();
+
+    // Obs 1: QUANTUM-SAFE (TLS 1.3 + X25519MLKEM768 + AES-256-GCM + ML-DSA-65 + 45d SC-081 + verified)
+    let cert_pqc = synthetic_cert(nb, nb + Duration::days(45), false, "2.16.840.1.101.3.4.3.18");
+    let sc_pqc = evaluate_sc081(&cert_pqc, CertSource::PeerD2i, 0, now);
+    let mut obs_qs = TlsCryptoObservation {
+        sock_cookie: 0x9001,
+        transport: Transport::Tcp,
+        pid: 1001,
+        comm: "envoy".to_string(),
+        cgroup_id: 99,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2))),
+        src_port: 40000,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 9))),
+        dst_port: 443,
+        first_seen_ns: 1_000,
+        last_seen_ns: 2_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("pqc.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302), // AES-256-GCM (L5)
+        offered_groups: vec![0x11EC, 0x001D],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EC), // X25519MLKEM768 (L3)
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: Some(cert_pqc),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        sc081: Some(sc_pqc),
+        risk_level: RiskLevel::QuantumSafe,
+        risk_reasons: vec![],
+    };
+    let (lvl, reasons) = evaluate_risk(&obs_qs);
+    obs_qs.risk_level = lvl;
+    obs_qs.risk_reasons = reasons;
+    assert_eq!(obs_qs.risk_level, RiskLevel::QuantumSafe);
+
+    // Obs 2: HIGH (PQC-VULNERABLE) downgraded to X25519 + AES-128-GCM + ECDSA
+    let cert_cls = synthetic_cert(nb, nb + Duration::days(30), false, "1.2.840.10045.4.3.2");
+    let sc_cls = evaluate_sc081(&cert_cls, CertSource::PeerD2i, 0, now);
+    let mut obs_high = obs_qs.clone();
+    obs_high.sock_cookie = 0x9002;
+    obs_high.sni = Some("classic.example.com".to_string());
+    obs_high.cipher_suite = Some(0x1301); // AES-128-GCM (L1)
+    obs_high.negotiated_group = Some(0x001D); // X25519 (L0)
+    obs_high.pqc_downgrade = true;
+    obs_high.leaf_cert = Some(cert_cls);
+    obs_high.sc081 = Some(sc_cls);
+    obs_high.recompute_risk();
+    assert_eq!(obs_high.risk_level, RiskLevel::HighPqcVulnerable);
+
+    // Obs 3: SecP384r1MLKEM1024 (L5) + ML-DSA-87 (L5)
+    let mut cert_l5 = synthetic_cert(nb, nb + Duration::days(30), false, "2.16.840.1.101.3.4.3.19");
+    cert_l5.sha256_fingerprint =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+    let sc_l5 = evaluate_sc081(&cert_l5, CertSource::PeerD2i, 0, now);
+    let mut obs_l5 = obs_qs.clone();
+    obs_l5.sock_cookie = 0x9003;
+    obs_l5.sni = Some("l5.example.com".to_string());
+    obs_l5.negotiated_group = Some(0x11ED); // SecP384r1MLKEM1024 (L5)
+    obs_l5.leaf_cert = Some(cert_l5);
+    obs_l5.sc081 = Some(sc_l5);
+    obs_l5.recompute_risk();
+    assert_eq!(obs_l5.risk_level, RiskLevel::QuantumSafe);
+
+    let observations = vec![obs_qs, obs_high, obs_l5];
+    let doc = build_cbom(&observations);
+    let json_str = export_cbom_json(&observations).expect("export CBOM JSON");
+    let root: Value = serde_json::from_str(&json_str).expect("valid JSON");
+
+    // Top-level CycloneDX 1.6 checks
+    assert_eq!(root["bomFormat"], "CycloneDX");
+    assert_eq!(root["specVersion"], "1.6");
+    assert!(root["serialNumber"].as_str().unwrap().starts_with("urn:uuid:"));
+    assert_eq!(root["version"], 1);
+    assert!(root["metadata"]["timestamp"].is_string());
+
+    // Official OWASP CycloneDX 1.6 full schema validation (bom-1.6 + spdx + jsf-0.82, offline)
+    validate_official_cyclonedx_16_cbom(&root);
+
+    // Verify exact NIST quantum security levels & deduplication
+    let components = root["components"].as_array().unwrap();
+    let mut seen_refs = HashSet::new();
+    let mut alg_levels = std::collections::HashMap::new();
+
+    for comp in components {
+        let bref = comp["bom-ref"].as_str().unwrap().to_string();
+        assert!(seen_refs.insert(bref.clone()), "duplicate bom-ref: {bref}");
+
+        let cp = &comp["cryptoProperties"];
+        if cp["assetType"] == "algorithm" {
+            let name = comp["name"].as_str().unwrap().to_string();
+            let q = cp["algorithmProperties"]["nistQuantumSecurityLevel"]
+                .as_u64()
+                .unwrap();
+            alg_levels.insert(name, q);
+        } else if cp["assetType"] == "protocol" {
+            let prop_names: HashSet<&str> = comp["properties"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["name"].as_str().unwrap())
+                .collect();
+            for required in [
+                "tls-xray:transport",
+                "tls-xray:risk_level",
+                "tls-xray:sc081_status",
+                "tls-xray:sc081_validity_days",
+                "tls-xray:pqc_downgrade",
+                "tls-xray:hrr_triggered",
+                "tls-xray:pid",
+                "tls-xray:comm",
+                "tls-xray:cgroup_id",
+                "tls-xray:sni",
+                "tls-xray:endpoint",
+            ] {
+                assert!(
+                    prop_names.contains(required),
+                    "protocol component missing property {required}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(alg_levels.get("X25519"), Some(&0));
+    assert_eq!(alg_levels.get("ECDSA-SHA256"), Some(&0));
+    assert_eq!(alg_levels.get("AES-128-GCM"), Some(&1));
+    assert_eq!(alg_levels.get("X25519MLKEM768"), Some(&3));
+    assert_eq!(alg_levels.get("ML-DSA-65"), Some(&3));
+    assert_eq!(alg_levels.get("AES-256-GCM"), Some(&5));
+    assert_eq!(alg_levels.get("SHA-384"), Some(&4));
+    assert_eq!(alg_levels.get("SecP384r1MLKEM1024"), Some(&5));
+    assert_eq!(alg_levels.get("ML-DSA-87"), Some(&5));
+
+    // Verify every dependency ref & dependsOn target exists in components
+    for dep in &doc.dependencies {
+        assert!(seen_refs.contains(&dep.dep_ref), "dangling dep ref {}", dep.dep_ref);
+        for target in &dep.depends_on {
+            assert!(
+                seen_refs.contains(target),
+                "dangling dependsOn target {target} from {}",
+                dep.dep_ref
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Critical risk triggers, pure ML-KEM + ML-DSA-44 levels, & bounded eviction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_critical_risk_rules_and_bounded_correlator_eviction() {
+    let nb = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 4, 15, 0, 0, 0).unwrap();
+    let expired_now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+
+    // Verify failed X509_verify_cert (ret == 0) => Critical
+    let cert_ok = synthetic_cert(nb, nb + Duration::days(30), false, "2.16.840.1.101.3.4.3.17"); // ML-DSA-44
+    let sc_ok = evaluate_sc081(&cert_ok, CertSource::PeerD2i, 0, now);
+    let mut obs = TlsCryptoObservation {
+        sock_cookie: 0xC001,
+        transport: Transport::Tcp,
+        pid: 42,
+        comm: "svc".to_string(),
+        cgroup_id: 1,
+        container_id: None,
+        pod_uid: None,
+        src_ip: None,
+        src_port: 12345,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+        dst_port: 443,
+        first_seen_ns: 1,
+        last_seen_ns: 2,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("crit.example.com".to_string()),
+        alpn: vec![],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x0201],
+        key_share_groups: vec![0x0201],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x0201), // Pure ML-KEM-768
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: Some(cert_ok.clone()),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(0), // FAILED verify!
+        sc081: Some(sc_ok),
+        risk_level: RiskLevel::QuantumSafe,
+        risk_reasons: vec![],
+    };
+    obs.recompute_risk();
+    assert_eq!(obs.risk_level, RiskLevel::Critical);
+
+    // Fix verify_ret = 1 -> QuantumSafe with Pure ML-KEM-768 + ML-DSA-44
+    obs.cert_verify_ret = Some(1);
+    obs.recompute_risk();
+    assert_eq!(obs.risk_level, RiskLevel::QuantumSafe);
+
+    // Expired cert => Critical
+    let mut obs_expired = obs.clone();
+    obs_expired.sc081 = Some(evaluate_sc081(&cert_ok, CertSource::PeerD2i, 0, expired_now));
+    obs_expired.recompute_risk();
+    assert_eq!(obs_expired.risk_level, RiskLevel::Critical);
+
+    // Export CBOM and verify ML-DSA-44 has nistQuantumSecurityLevel == 2 and ML-KEM-768 == 3
+    let cbom = build_cbom(&[obs.clone()]);
+    let mldsa44_comp = cbom
+        .components
+        .iter()
+        .find(|c| c.name == "ML-DSA-44")
+        .expect("ML-DSA-44 component");
+    assert_eq!(
+        mldsa44_comp
+            .crypto_properties
+            .algorithm_properties
+            .as_ref()
+            .unwrap()
+            .nist_quantum_security_level,
+        Some(2)
+    );
+    let mlkem768_comp = cbom
+        .components
+        .iter()
+        .find(|c| c.name == "ML-KEM-768")
+        .expect("ML-KEM-768 component");
+    assert_eq!(
+        mlkem768_comp
+            .crypto_properties
+            .algorithm_properties
+            .as_ref()
+            .unwrap()
+            .nist_quantum_security_level,
+        Some(3)
+    );
+
+    // TLS 1.1 => Critical
+    let mut obs_11 = obs.clone();
+    obs_11.tls_version = Some(0x0302);
+    obs_11.recompute_risk();
+    assert_eq!(obs_11.risk_level, RiskLevel::Critical);
+
+    // SHA-1 weak signature => Critical
+    let cert_sha1 = synthetic_cert(nb, nb + Duration::days(30), false, "1.2.840.113549.1.1.5");
+    let mut obs_sha1 = obs.clone();
+    obs_sha1.leaf_cert = Some(cert_sha1);
+    obs_sha1.recompute_risk();
+    assert_eq!(obs_sha1.risk_level, RiskLevel::Critical);
+
+    // Bounded Correlator eviction & out-of-order orphan Memory BIO arrival
+    let mut bounded = Correlator::with_limits(2, 2);
+    let ch = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "ooo.example.com",
+                &[],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    );
+    let ooo_der = generate_test_cert_der("ooo.example.com", &["ooo.example.com"], &[], false);
+    // Orphan arrives BEFORE Layer-1 TlsTx by 50ms
+    let mut orphan = make_event(1_000_000_000, 0, 555, EventKind::X509Der, ooo_der);
+    orphan.ssl_ptr = 0;
+    bounded.ingest(orphan);
+    bounded.ingest(make_event(1_050_000_000, 0xE001, 555, EventKind::TlsTx, ch.clone()));
+    let after_first = bounded.observations();
+    assert_eq!(after_first.len(), 1);
+    assert_eq!(
+        after_first[0]
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
+        Some("ooo.example.com"),
+        "out-of-order Memory BIO orphan must attach once Layer-1 TlsTx arrives"
+    );
+    bounded.ingest(make_event(1_060_000_000, 0xE002, 556, EventKind::TlsTx, ch.clone()));
+    bounded.ingest(make_event(1_070_000_000, 0xE003, 557, EventKind::TlsTx, ch));
+    assert_eq!(bounded.active_count(), 2, "must enforce max_connections cap");
+}
+
+// ---------------------------------------------------------------------------
+// 10. Regression tests for architect-reviewer P1/P2/P3 audit findings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_verify_ret_negative_is_critical_and_local_i2d_server_is_quantum_safe() {
+    let nb = Utc.with_ymd_and_hms(2029, 4, 1, 0, 0, 0).unwrap();
+    let now = Utc.with_ymd_and_hms(2029, 4, 10, 0, 0, 0).unwrap();
+    let cert_pqc = synthetic_cert(nb, nb + Duration::days(30), false, "2.16.840.1.101.3.4.3.18");
+    let sc_local = evaluate_sc081(&cert_pqc, CertSource::LocalI2d, 0, now);
+
+    // Non-mTLS local server serving ML-DSA-65 + SecP256r1MLKEM768 + 30d SC-081 + cert_verify_ret=None
+    let mut obs_server = TlsCryptoObservation {
+        sock_cookie: 0xD001,
+        transport: Transport::Tcp,
+        pid: 8001,
+        comm: "nginx".to_string(),
+        cgroup_id: 77,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10))),
+        src_port: 443,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20))),
+        dst_port: 52000,
+        first_seen_ns: 1_000,
+        last_seen_ns: 2_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("pqc.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x11EB, 0x001D],
+        key_share_groups: vec![0x11EB],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EB), // SecP256r1MLKEM768
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: Some(cert_pqc.clone()),
+        cert_source: Some(CertSource::LocalI2d),
+        chain_len: 1,
+        cert_verify_ret: None,
+        sc081: Some(sc_local),
+        risk_level: RiskLevel::HighPqcVulnerable,
+        risk_reasons: vec![],
+    };
+    obs_server.recompute_risk();
+    assert_eq!(
+        obs_server.risk_level,
+        RiskLevel::QuantumSafe,
+        "non-mTLS LocalI2d server with ML-DSA-65 + PQC KEX + SC-081 47d must classify as QUANTUM-SAFE"
+    );
+
+    // PeerD2i without observed X509_verify_cert still stays MediumHybridPartial
+    let mut obs_peer_unverified = obs_server.clone();
+    obs_peer_unverified.cert_source = Some(CertSource::PeerD2i);
+    obs_peer_unverified.cert_verify_ret = None;
+    obs_peer_unverified.recompute_risk();
+    assert_eq!(obs_peer_unverified.risk_level, RiskLevel::MediumHybridPartial);
+
+    // OpenSSL X509_verify_cert < 0 (e.g. -1 or -2) must classify as Critical for both PeerD2i and LocalI2d
+    for neg_ret in [-1, -2, i32::MIN] {
+        let mut obs_neg = obs_peer_unverified.clone();
+        obs_neg.cert_verify_ret = Some(neg_ret);
+        obs_neg.recompute_risk();
+        assert_eq!(
+            obs_neg.risk_level,
+            RiskLevel::Critical,
+            "cert_verify_ret={neg_ret} must classify as Critical"
+        );
+
+        let mut obs_local_neg = obs_server.clone();
+        obs_local_neg.cert_verify_ret = Some(neg_ret);
+        obs_local_neg.recompute_risk();
+        assert_eq!(
+            obs_local_neg.risk_level,
+            RiskLevel::Critical,
+            "LocalI2d with cert_verify_ret={neg_ret} must still classify as Critical"
+        );
+    }
+}
+
+#[test]
+fn test_memory_bio_rejects_sni_mismatch_on_same_pid() {
+    let mut corr = Correlator::new();
+    let pid = 8888;
+    let base_ts = 20_000_000_000u64;
+
+    // Only `beta.example.com` is currently active on this PID
+    let ch_beta = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "beta.example.com",
+                &["h2"],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    );
+    let mut tx_beta = make_event(base_ts, 0xB001, pid, EventKind::TlsTx, ch_beta);
+    tx_beta.ssl_ptr = 0;
+    corr.ingest(tx_beta);
+
+    // Orphan leaf cert for `alpha.example.com` arrives 20ms later on the same PID (ssl_ptr=0)
+    let alpha_der = generate_test_cert_der("alpha.example.com", &["alpha.example.com"], &[], false);
+    let mut orphan_alpha = make_event(base_ts + 20_000_000, 0, pid, EventKind::X509Der, alpha_der);
+    orphan_alpha.ssl_ptr = 0;
+    corr.ingest(orphan_alpha);
+
+    // Verify `alpha.example.com` was NOT misattributed to `beta.example.com`
+    let obs_before = corr.observations();
+    assert_eq!(obs_before.len(), 1);
+    assert_eq!(obs_before[0].sni.as_deref(), Some("beta.example.com"));
+    assert!(
+        obs_before[0].leaf_cert.is_none(),
+        "alpha.example.com cert must NOT be misattributed to beta.example.com on same PID"
+    );
+
+    // Once `alpha.example.com` Layer-1 ClientHello arrives within window, the buffered orphan attaches to it!
+    let ch_alpha = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "alpha.example.com",
+                &["h2"],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    );
+    let mut tx_alpha = make_event(base_ts + 40_000_000, 0xB002, pid, EventKind::TlsTx, ch_alpha);
+    tx_alpha.ssl_ptr = 0;
+    corr.ingest(tx_alpha);
+
+    let obs_after = corr.observations();
+    assert_eq!(obs_after.len(), 2);
+    let beta_obs = obs_after.iter().find(|o| o.sock_cookie == 0xB001).unwrap();
+    let alpha_obs = obs_after.iter().find(|o| o.sock_cookie == 0xB002).unwrap();
+    assert!(beta_obs.leaf_cert.is_none());
+    assert_eq!(
+        alpha_obs.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("alpha.example.com")
+    );
+}
+
+#[test]
+fn test_verify_store_certs_ignored_and_mtls_chain_len_not_double_counted() {
+    // Limit max_certs_per_conn to 2 so VerifyStore CAs would fill slots if not ignored
+    let mut corr = Correlator::with_limits(16, 2);
+    let cookie = 0xF001;
+    let base_ts = 30_000_000_000u64;
+
+    // Flood 5 distinct VerifyStore CA certs on this socket BEFORE the real leaf cert
+    for i in 0..5u8 {
+        let ca_der = generate_test_cert_der(&format!("Trust Store CA {i}"), &[], &[], true);
+        let mut ev = make_event(
+            base_ts + (i as u64) * 1_000,
+            cookie,
+            9001,
+            EventKind::X509Der,
+            ca_der,
+        );
+        ev.cert_source = CertSource::VerifyStore;
+        ev.cert_index = i;
+        corr.ingest(ev);
+    }
+
+    // VerifyStore-only traffic must not even create phantom observations
+    assert!(corr.observations().is_empty());
+
+    // Now ingest the real PeerD2i leaf cert — must NOT be blocked by the 5 VerifyStore certs!
+    let leaf_der = generate_test_cert_der("real-leaf.example.com", &["real-leaf.example.com"], &[], false);
+    let mut leaf_ev = make_event(base_ts + 10_000, cookie, 9001, EventKind::X509Der, leaf_der);
+    leaf_ev.cert_source = CertSource::PeerD2i;
+    leaf_ev.cert_index = 0;
+    corr.ingest(leaf_ev);
+
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].chain_len, 1);
+    assert_eq!(obs[0].cert_source, Some(CertSource::PeerD2i));
+    assert_eq!(
+        obs[0].leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("real-leaf.example.com")
+    );
+
+    // Test mTLS chain_len separation (2 LocalI2d + 2 PeerD2i on same connection -> chain_len == 2, not 4)
+    let mut mtls_corr = Correlator::new();
+    let mtls_cookie = 0xF002;
+    for (idx, (cn, is_ca, src)) in [
+        ("server-leaf.internal", false, CertSource::LocalI2d),
+        ("server-int-ca.internal", true, CertSource::LocalI2d),
+        ("client-leaf.internal", false, CertSource::PeerD2i),
+        ("client-int-ca.internal", true, CertSource::PeerD2i),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let der = generate_test_cert_der(cn, &[cn], &[], is_ca);
+        let mut ev = make_event(
+            base_ts + (idx as u64) * 1_000,
+            mtls_cookie,
+            9002,
+            EventKind::X509Der,
+            der,
+        );
+        ev.cert_source = src;
+        ev.cert_index = (idx % 2) as u8;
+        mtls_corr.ingest(ev);
+    }
+    let mtls_obs = mtls_corr.observations();
+    assert_eq!(mtls_obs.len(), 1);
+    assert_eq!(mtls_obs[0].chain_len, 2, "mTLS must not double-count PeerD2i + LocalI2d chains");
+    assert_eq!(mtls_obs[0].cert_source, Some(CertSource::PeerD2i));
+    assert_eq!(
+        mtls_obs[0].leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("client-leaf.internal")
+    );
+}
+
+#[test]
+fn test_cbom_cbc_block_cipher_and_san_only_cert_strict_schema() {
+    let nb = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 4, 10, 0, 0, 0).unwrap();
+
+    // RFC 5280 SAN-only certificate: empty subject_dn and subject_cn = None
+    let mut san_only_cert = synthetic_cert(nb, nb + Duration::days(30), false, "1.2.840.10045.4.3.2");
+    san_only_cert.subject_cn = None;
+    san_only_cert.subject_dn = String::new();
+    san_only_cert.san_dns = vec!["san-only.example.com".to_string()];
+    san_only_cert.sha256_fingerprint =
+        "1111111111112222222222223333333333334444444444445555555555556666".to_string();
+
+    // Extreme fallback certificate: empty CN, empty DN, empty SANs -> cert:<12 hex>
+    let mut empty_id_cert = san_only_cert.clone();
+    empty_id_cert.san_dns = vec![];
+    empty_id_cert.sha256_fingerprint =
+        "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string();
+
+    let sc1 = evaluate_sc081(&san_only_cert, CertSource::PeerD2i, 0, now);
+    let sc2 = evaluate_sc081(&empty_id_cert, CertSource::PeerD2i, 0, now);
+
+    // Obs 1: TLS 1.2 CBC suite (0xC027 TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256) + SAN-only cert
+    let mut obs_cbc = TlsCryptoObservation {
+        sock_cookie: 0xC101,
+        transport: Transport::Tcp,
+        pid: 4001,
+        comm: "legacy-app".to_string(),
+        cgroup_id: 10,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+        src_port: 41000,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+        dst_port: 443,
+        first_seen_ns: 1_000,
+        last_seen_ns: 2_000,
+        tls_version: Some(TLS_VERSION_1_2),
+        sni: Some("san-only.example.com".to_string()),
+        alpn: vec![],
+        cipher_suite: Some(0xC027), // AES-128-CBC (mode = "cbc")
+        offered_groups: vec![0x0017],
+        key_share_groups: vec![],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x0017),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: Some(san_only_cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        sc081: Some(sc1),
+        risk_level: RiskLevel::HighPqcVulnerable,
+        risk_reasons: vec![],
+    };
+    obs_cbc.recompute_risk();
+
+    // Obs 2: TLS 1.3 AEAD suite (0x1302 AES-256-GCM) + empty-CN/DN/SAN cert
+    let mut obs_aead = obs_cbc.clone();
+    obs_aead.sock_cookie = 0xC102;
+    obs_aead.tls_version = Some(TLS_VERSION_1_3);
+    obs_aead.cipher_suite = Some(0x1302);
+    obs_aead.negotiated_group = Some(0x11EC);
+    obs_aead.leaf_cert = Some(empty_id_cert);
+    obs_aead.sc081 = Some(sc2);
+    obs_aead.recompute_risk();
+
+    let json_str = export_cbom_json(&[obs_cbc, obs_aead]).expect("export CBOM");
+    let root: Value = serde_json::from_str(&json_str).expect("valid JSON");
+
+    // Official OWASP CycloneDX 1.6 full schema validation
+    validate_official_cyclonedx_16_cbom(&root);
+
+    let components = root["components"].as_array().unwrap();
+    let cbc_comp = components
+        .iter()
+        .find(|c| c["name"] == "AES-128-CBC")
+        .expect("AES-128-CBC algorithm component");
+    assert_eq!(cbc_comp["bom-ref"], "alg:cipher:aes-128-cbc");
+    assert_eq!(
+        cbc_comp["cryptoProperties"]["algorithmProperties"]["primitive"],
+        "block-cipher"
+    );
+    assert_eq!(
+        cbc_comp["cryptoProperties"]["algorithmProperties"]["mode"],
+        "cbc"
+    );
+
+    let aead_comp = components
+        .iter()
+        .find(|c| c["name"] == "AES-256-GCM")
+        .expect("AES-256-GCM algorithm component");
+    assert_eq!(aead_comp["bom-ref"], "alg:aead:aes-256-gcm");
+    assert_eq!(
+        aead_comp["cryptoProperties"]["algorithmProperties"]["primitive"],
+        "ae"
+    );
+
+    let san_cert_comp = components
+        .iter()
+        .find(|c| {
+            c["bom-ref"]
+                == "cert:sha256:1111111111112222222222223333333333334444444444445555555555556666"
+        })
+        .expect("SAN-only cert component");
+    assert_eq!(san_cert_comp["name"], "san-only.example.com");
+
+    let fallback_cert_comp = components
+        .iter()
+        .find(|c| {
+            c["bom-ref"]
+                == "cert:sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        })
+        .expect("fingerprint fallback cert component");
+    assert_eq!(fallback_cert_comp["name"], "cert:abcdef012345");
+}
+
+// Minimal DER TLV helpers to construct syntactically valid X.509 v3 DER with arbitrary EC curves
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + content.len());
+    out.push(tag);
+    if content.len() < 128 {
+        out.push(content.len() as u8);
+    } else if content.len() < 256 {
+        out.push(0x81);
+        out.push(content.len() as u8);
+    } else {
+        out.push(0x82);
+        out.push(((content.len() >> 8) & 0xff) as u8);
+        out.push((content.len() & 0xff) as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn build_minimal_ecdsa_x509_der(curve_oid_bytes: &[u8], ec_point: &[u8]) -> Vec<u8> {
+    // version [0] EXPLICIT INTEGER 2 (v3)
+    let version = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+    // serialNumber INTEGER 1
+    let serial = der_tlv(0x02, &[0x01]);
+    // signature AlgorithmIdentifier: ecdsa-with-SHA512 (1.2.840.10045.4.3.4)
+    let sig_oid = der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04]);
+    let sig_alg = der_tlv(0x30, &sig_oid);
+    // issuer & subject: CN=ecdsa-test
+    let cn_oid = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+    let cn_val = der_tlv(0x0C, b"ecdsa-test");
+    let atv = der_tlv(0x30, &[cn_oid, cn_val].concat());
+    let rdn = der_tlv(0x31, &atv);
+    let name = der_tlv(0x30, &rdn);
+    // validity: UTCTime 260401000000Z .. 260501000000Z
+    let nb = der_tlv(0x17, b"260401000000Z");
+    let na = der_tlv(0x17, b"260501000000Z");
+    let validity = der_tlv(0x30, &[nb, na].concat());
+    // SubjectPublicKeyInfo: id-ecPublicKey (1.2.840.10045.2.1) + curve OID + BIT STRING
+    let ec_pub_oid = der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]);
+    let curve_oid = der_tlv(0x06, curve_oid_bytes);
+    let spki_alg = der_tlv(0x30, &[ec_pub_oid, curve_oid].concat());
+    let mut bitstr_content = Vec::with_capacity(1 + ec_point.len());
+    bitstr_content.push(0x00); // 0 unused bits
+    bitstr_content.extend_from_slice(ec_point);
+    let spki_key = der_tlv(0x03, &bitstr_content);
+    let spki = der_tlv(0x30, &[spki_alg, spki_key].concat());
+
+    let tbs = der_tlv(
+        0x30,
+        &[version, serial, sig_alg.clone(), name.clone(), validity, name, spki].concat(),
+    );
+    let sig_val = der_tlv(0x03, &[0x00, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+    der_tlv(0x30, &[tbs, sig_alg, sig_val].concat())
+}
+
+#[test]
+fn test_ecdsa_p521_and_compressed_point_exact_curve_bits() {
+    // secp521r1 OID 1.3.132.0.35 -> DER content [0x2B, 0x81, 0x04, 0x00, 0x23]
+    // Uncompressed P-521 point = 0x04 || X(66 bytes) || Y(66 bytes) = 133 bytes (66*8=528 padded bits!)
+    let mut p521_uncompressed = Vec::with_capacity(133);
+    p521_uncompressed.push(0x04);
+    p521_uncompressed.extend(std::iter::repeat_n(0x01u8, 132));
+    let p521_der = build_minimal_ecdsa_x509_der(&[0x2B, 0x81, 0x04, 0x00, 0x23], &p521_uncompressed);
+    let parsed_p521 = parse_x509_der(&p521_der).expect("parse P-521 DER");
+    assert_eq!(parsed_p521.pubkey_alg_name, "ECDSA-P-521");
+    assert_eq!(
+        parsed_p521.pubkey_bits,
+        Some(521),
+        "P-521 must report exact 521 bits, not 528 padded bytes"
+    );
+
+    // secp256r1 OID 1.2.840.10045.3.1.7 -> DER content [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+    // Compressed P-256 point = 0x02 || X(32 bytes) = 33 bytes
+    let mut p256_compressed = Vec::with_capacity(33);
+    p256_compressed.push(0x02);
+    p256_compressed.extend(std::iter::repeat_n(0x05u8, 32));
+    let p256_der = build_minimal_ecdsa_x509_der(
+        &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07],
+        &p256_compressed,
+    );
+    let parsed_p256 = parse_x509_der(&p256_der).expect("parse compressed P-256 DER");
+    assert_eq!(parsed_p256.pubkey_alg_name, "ECDSA-P-256");
+    assert_eq!(
+        parsed_p256.pubkey_bits,
+        Some(256),
+        "compressed P-256 point must still report exact 256 bits"
+    );
+}
+
+#[test]
+fn test_tls12_dhe_guard_mldsa87_der_limit_and_fail_closed_memory_release() {
+    // 1. TLS 1.2 DHE 6144-bit dh_p (length 768 = 0x0300, MSB of prime >= 0x80) must NOT false-match ECDHE!
+    let mut dhe_6144_ske = vec![0x03, 0x00, 0xFF, 0x04];
+    dhe_6144_ske.extend(std::iter::repeat_n(0xAAu8, 64));
+    assert_eq!(
+        parse_tls12_server_key_exchange(&dhe_6144_ske),
+        Err(TlsParseError::UnsupportedKeyExchange),
+        "unknown curve_id 0x00FF in 6144-bit DHE ServerKeyExchange must be rejected"
+    );
+
+    // Valid ECDHE secp256r1 (0x0017) still parses cleanly
+    let mut valid_ecdhe = vec![0x03, 0x00, 0x17, 65];
+    valid_ecdhe.extend(std::iter::repeat_n(0x04u8, 65));
+    assert_eq!(parse_tls12_server_key_exchange(&valid_ecdhe), Ok(0x0017));
+
+    // 2. MAX_CERT_DER_LEN bumped to 16_384 for ML-DSA-87 DER certificates
+    assert_eq!(MAX_CERT_DER_LEN, 16_384);
+    let mut large_der = vec![0x30u8; 12_000];
+    large_der[1] = 0x82;
+    let cert_len = large_der.len();
+    let list_len = 3 + cert_len;
+    let mut cert_msg = Vec::with_capacity(6 + cert_len);
+    cert_msg.extend_from_slice(&[
+        ((list_len >> 16) & 0xff) as u8,
+        ((list_len >> 8) & 0xff) as u8,
+        (list_len & 0xff) as u8,
+    ]);
+    cert_msg.extend_from_slice(&[
+        ((cert_len >> 16) & 0xff) as u8,
+        ((cert_len >> 8) & 0xff) as u8,
+        (cert_len & 0xff) as u8,
+    ]);
+    cert_msg.extend_from_slice(&large_der);
+    let parsed_certs = parse_tls12_certificate(&cert_msg).expect("12 KiB ML-DSA-87 cert accepted");
+    assert_eq!(parsed_certs.len(), 1);
+    assert_eq!(parsed_certs[0].len(), 12_000);
+
+    // 3. Reassembler releases hs_buf heap capacity immediately on 0x17 Application Data fail-closed
+    let mut reasm = TlsStreamReassembler::new();
+    // Push a partial 2 KiB handshake fragment so hs_buf allocates heap memory
+    let mut partial_hs = vec![0x01, 0x00, 0x10, 0x00]; // ClientHello declaring 4096B body
+    partial_hs.extend(std::iter::repeat_n(0x11u8, 2048));
+    let rec1 = wrap_tls_record(0x16, 0x0303, &partial_hs);
+    let _ = reasm.push(&rec1);
+    assert!(
+        reasm.hs_buf_capacity() >= 2048,
+        "partial handshake must have allocated hs_buf capacity"
+    );
+
+    // Now push 0x17 Application Data -> must fail closed and drop hs_buf capacity to 0
+    let app_rec = wrap_tls_record(0x17, 0x0303, b"encrypted-app-data");
+    let _ = reasm.push(&app_rec);
+    assert!(reasm.is_closed());
+    assert_eq!(
+        reasm.hs_buf_capacity(),
+        0,
+        "0x17 fail-closed must release hs_buf heap capacity immediately"
+    );
+}
+
+#[test]
+fn test_correlator_batch_eviction_under_burst() {
+    let mut corr = Correlator::with_limits(100, 4);
+    let ch = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "burst.example.com",
+                &["h2"],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    );
+
+    // Fill to exact capacity (100 connections with strictly increasing timestamps)
+    for i in 1u64..=100 {
+        corr.ingest(make_event(i * 1_000, i, 5000, EventKind::TlsTx, ch.clone()));
+    }
+    assert_eq!(corr.active_count(), 100);
+
+    // Inserting connection #101 triggers batch eviction of oldest 5% (5 entries: cookies 1..=5) -> 95 + 1 = 96
+    corr.ingest(make_event(101_000, 101, 5000, EventKind::TlsTx, ch.clone()));
+    assert_eq!(
+        corr.active_count(),
+        96,
+        "batch eviction must remove oldest 5% (5 entries) on overflow"
+    );
+
+    let remaining_cookies: HashSet<u64> = corr
+        .observations()
+        .into_iter()
+        .map(|o| o.sock_cookie)
+        .collect();
+    for evicted in 1u64..=5 {
+        assert!(
+            !remaining_cookies.contains(&evicted),
+            "oldest cookie {evicted} must have been batch-evicted"
+        );
+    }
+    for kept in 6u64..=101 {
+        assert!(
+            remaining_cookies.contains(&kept),
+            "newer cookie {kept} must remain after batch eviction"
+        );
+    }
+
+    // Burst 50 more connections and confirm hard cap is never exceeded
+    for i in 102u64..=151 {
+        corr.ingest(make_event(i * 1_000, i, 5000, EventKind::TlsTx, ch.clone()));
+        assert!(
+            corr.active_count() <= 100,
+            "active_count must never exceed max_connections"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Phase-2: Zero-copy RingBuf decode/ingest, cgroup parsing, Prometheus
+//     `/metrics` server, and CBOM container/pod attribution
+// ---------------------------------------------------------------------------
+
+fn encode_raw_ringbuf_frame(
+    ts_ns: u64,
+    sock_cookie: u64,
+    cgroup_id: u64,
+    pid: u32,
+    kind: u32,
+    verify_ret: i32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut comm_bytes = [0u8; 16];
+    let cb = b"envoy";
+    comm_bytes[..cb.len()].copy_from_slice(cb);
+
+    let mut src_ip = [0u8; 16];
+    src_ip[..4].copy_from_slice(&[10, 244, 0, 15]);
+    let mut dst_ip = [0u8; 16];
+    dst_ip[..4].copy_from_slice(&[1, 1, 1, 1]);
+
+    let hdr = RawEventHdr {
+        ts_ns,
+        sock_cookie,
+        cgroup_id,
+        ssl_ptr: 0x7f00_9999,
+        kind,
+        pid,
+        tid: pid,
+        data_len: payload.len() as u32,
+        verify_ret,
+        src_port: 49152,
+        dst_port: 443,
+        ip_family: AF_INET_VAL,
+        cert_source: CERT_SRC_PEER_D2I,
+        cert_index: 0,
+        flags: 0,
+        src_ip,
+        dst_ip,
+        comm: comm_bytes,
+        _pad: 0,
+    };
+
+    let hdr_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&hdr as *const RawEventHdr) as *const u8,
+            std::mem::size_of::<RawEventHdr>(),
+        )
+    };
+    let mut frame = Vec::with_capacity(hdr_bytes.len() + payload.len());
+    frame.extend_from_slice(hdr_bytes);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+#[test]
+fn test_zero_copy_ringbuf_decode_ref_and_ingest_ref_equivalence() {
+    // Truncated frame must cleanly return None without panicking
+    assert!(decode_ringbuf_event_ref(&[0u8; 16]).is_none());
+
+    let ch_wire = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "zerocopy.example.com",
+                &["h2"],
+                &[0x1302, 0x1301],
+                &[TLS_VERSION_1_3],
+                &[0x11EC, 0x001D],
+                &[(0x11EC, 1216), (0x001D, 32)],
+                true,
+            ),
+        ),
+    );
+    let sh_wire = wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x02,
+            &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
+        ),
+    );
+    let cert_der =
+        generate_test_cert_der("zerocopy.example.com", &["zerocopy.example.com"], &[], false);
+
+    let cgroup_id = 0xCAFE_1234u64;
+    let frames = vec![
+        encode_raw_ringbuf_frame(1_000_000, 0x5555, cgroup_id, 3333, EV_TLS_TX, 0, &ch_wire[..200]),
+        encode_raw_ringbuf_frame(1_001_000, 0x5555, cgroup_id, 3333, EV_TLS_TX, 0, &ch_wire[200..]),
+        encode_raw_ringbuf_frame(1_002_000, 0x5555, cgroup_id, 3333, EV_TLS_RX, 0, &sh_wire),
+        encode_raw_ringbuf_frame(1_003_000, 0x5555, cgroup_id, 3333, EV_X509_DER, 0, &cert_der),
+        encode_raw_ringbuf_frame(1_004_000, 0x5555, cgroup_id, 3333, EV_X509_VFY, 1, &[]),
+    ];
+
+    let mut corr_ref = Correlator::new();
+    let mut corr_owned = Correlator::new();
+
+    for frame in &frames {
+        let ev_ref = decode_ringbuf_event_ref(frame).expect("decode_ringbuf_event_ref");
+        assert_eq!(ev_ref.comm_str(), "envoy");
+        corr_ref.ingest_ref(ev_ref);
+
+        let ev_owned = decode_ringbuf_event(frame).expect("decode_ringbuf_event");
+        corr_owned.ingest(ev_owned);
+    }
+
+    corr_ref.attach_container_meta(
+        cgroup_id,
+        "a1b2c3d4e5f6",
+        Some("12345678-9abc-def0-1234-56789abcdef0"),
+    );
+    corr_owned.attach_container_meta(
+        cgroup_id,
+        "a1b2c3d4e5f6",
+        Some("12345678-9abc-def0-1234-56789abcdef0"),
+    );
+
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let obs_ref = corr_ref.observations_at(now);
+    let obs_owned = corr_owned.observations_at(now);
+
+    assert_eq!(obs_ref.len(), 1);
+    assert_eq!(
+        obs_ref, obs_owned,
+        "zero-copy ingest_ref must produce bit-for-bit identical observations to owned ingest"
+    );
+    assert_eq!(obs_ref[0].sni.as_deref(), Some("zerocopy.example.com"));
+    assert_eq!(obs_ref[0].negotiated_group, Some(0x11EC));
+    assert_eq!(obs_ref[0].cert_verify_ret, Some(1));
+    assert_eq!(obs_ref[0].container_id.as_deref(), Some("a1b2c3d4e5f6"));
+    assert_eq!(
+        obs_ref[0].pod_uid.as_deref(),
+        Some("12345678-9abc-def0-1234-56789abcdef0")
+    );
+}
+
+#[test]
+fn test_parse_proc_cgroup_docker_k8s_cgroupfs_and_host() {
+    // 1. Docker systemd scope (cgroup v2)
+    let docker_v2 =
+        "0::/system.slice/docker-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope\n";
+    let meta = parse_proc_cgroup(docker_v2).expect("parse docker systemd scope");
+    assert_eq!(meta.runtime, "docker");
+    assert_eq!(meta.container_id, "0123456789ab");
+    assert_eq!(meta.pod_uid, None);
+
+    // 2. containerd Kubernetes systemd slice + cri-containerd scope
+    let k8s_systemd = "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod12345678_9abc_def0_1234_56789abcdef0.slice/cri-containerd-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210.scope\n";
+    let meta = parse_proc_cgroup(k8s_systemd).expect("parse containerd k8s systemd scope");
+    assert_eq!(meta.runtime, "containerd");
+    assert_eq!(meta.container_id, "fedcba987654");
+    assert_eq!(
+        meta.pod_uid.as_deref(),
+        Some("12345678-9abc-def0-1234-56789abcdef0")
+    );
+
+    // 3. cgroupfs kubepods (cgroup v1 multi-line)
+    let k8s_cgroupfs = "\
+12:memory:/kubepods/burstable/podaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899
+11:cpu,cpuacct:/kubepods/burstable/podaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899
+";
+    let meta = parse_proc_cgroup(k8s_cgroupfs).expect("parse cgroupfs kubepods");
+    assert_eq!(meta.runtime, "containerd");
+    assert_eq!(meta.container_id, "aabbccddeeff");
+    assert_eq!(
+        meta.pod_uid.as_deref(),
+        Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    );
+
+    // 4. Host root `/` and non-container systemd service must return None
+    assert_eq!(parse_proc_cgroup("0::/\n"), None);
+    assert_eq!(parse_proc_cgroup("0::/system.slice/sshd.service\n"), None);
+    assert_eq!(parse_proc_cgroup(""), None);
+}
+
+fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).expect("connect to MetricsServer");
+    stream
+        .set_read_timeout(Some(StdDuration::from_secs(2)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(StdDuration::from_secs(2)))
+        .expect("set write timeout");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).expect("write HTTP request");
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).expect("read HTTP response");
+    resp
+}
+
+#[test]
+fn test_prometheus_metrics_rendering_and_live_http_server() {
+    let probe_stats = ProbeStats {
+        hotpath_skipped: 1200,
+        non_tls_done: 45,
+        appdata_0x17_done: 300,
+        tls_events_emitted: 620,
+        der_events_emitted: 88,
+        ringbuf_drops_l1: 2,
+        ringbuf_drops_l2: 1,
+        fail_closed_errors: 3,
+    };
+
+    // Build a deterministic Correlator with a downgraded connection to test metrics_snapshot_at
+    let ch = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "metrics.example.com",
+                &["h2"],
+                &[0x1301],
+                &[TLS_VERSION_1_3],
+                &[0x11EC, 0x001D],
+                &[(0x11EC, 1216), (0x001D, 32)],
+                false,
+            ),
+        ),
+    );
+    let sh = wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x02,
+            &build_server_hello_body(false, 0x1301, Some(TLS_VERSION_1_3), Some((0x001D, 32))),
+        ),
+    );
+
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(10_000, 0x7701, 4444, EventKind::TlsTx, ch));
+    corr.ingest(make_event(20_000, 0x7701, 4444, EventKind::TlsRx, sh));
+
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let corr_snap = corr.metrics_snapshot_at(now, probe_stats);
+    assert_eq!(corr_snap.total_connections, 1);
+    assert_eq!(corr_snap.high_pqc_vulnerable, 1);
+    assert_eq!(corr_snap.pqc_downgrades, 1);
+
+    let snap = MetricsSnapshot {
+        total_connections: 10,
+        critical: 1,
+        high_pqc_vulnerable: 4,
+        medium_hybrid_partial: 3,
+        quantum_safe: 2,
+        pqc_downgrades: 2,
+        hrr_triggered: 1,
+        sc081_active_violations: 1,
+        sc081_future_warnings: 3,
+        probe_stats,
+    };
+
+    let rendered = render_prometheus_metrics(&snap);
+    for expected in [
+        "# HELP tls_xray_connections_observed ",
+        "# TYPE tls_xray_connections_observed gauge",
+        "tls_xray_connections_observed{risk=\"critical\"} 1",
+        "tls_xray_connections_observed{risk=\"high_pqc_vulnerable\"} 4",
+        "tls_xray_connections_observed{risk=\"medium_hybrid_partial\"} 3",
+        "tls_xray_connections_observed{risk=\"quantum_safe\"} 2",
+        "# TYPE tls_xray_pqc_downgrades gauge",
+        "tls_xray_pqc_downgrades 2",
+        "# TYPE tls_xray_hrr gauge",
+        "tls_xray_hrr 1",
+        "# TYPE tls_xray_sc081_violations gauge",
+        "tls_xray_sc081_violations 1",
+        "# TYPE tls_xray_sc081_future_warnings gauge",
+        "tls_xray_sc081_future_warnings 3",
+        "tls_xray_ebpf_hotpath_skipped_total 1200",
+        "tls_xray_ebpf_non_tls_done_total 45",
+        "tls_xray_ebpf_appdata_0x17_done_total 300",
+        "tls_xray_ebpf_tls_events_emitted_total 620",
+        "tls_xray_ebpf_der_events_emitted_total 88",
+        "tls_xray_ebpf_ringbuf_drops_total{layer=\"l1\"} 2",
+        "tls_xray_ebpf_ringbuf_drops_total{layer=\"l2\"} 1",
+        "tls_xray_ebpf_fail_closed_errors_total 3",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "rendered Prometheus metrics missing line `{expected}`:\n{rendered}"
+        );
+    }
+
+    // Live localhost HTTP smoke test
+    let server = MetricsServer::start("127.0.0.1:0".parse().unwrap()).expect("start MetricsServer");
+    server.update(snap);
+    let addr = server.local_addr();
+
+    let metrics_resp = http_get(addr, "/metrics");
+    assert!(metrics_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(metrics_resp.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+    let (_, body) = metrics_resp
+        .split_once("\r\n\r\n")
+        .expect("HTTP header/body separator");
+    assert_eq!(body, rendered);
+
+    let health_resp = http_get(addr, "/healthz");
+    assert!(health_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+
+    let not_found_resp = http_get(addr, "/unknown");
+    assert!(not_found_resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+    drop(server);
+}
+
+#[test]
+fn test_cbom_container_id_and_pod_uid_strict_cyclonedx_16() {
+    let nb = Utc.with_ymd_and_hms(2029, 4, 1, 0, 0, 0).unwrap();
+    let now = Utc.with_ymd_and_hms(2029, 4, 10, 0, 0, 0).unwrap();
+    let cert = synthetic_cert(nb, nb + Duration::days(30), false, "2.16.840.1.101.3.4.3.18");
+    let sc = evaluate_sc081(&cert, CertSource::PeerD2i, 0, now);
+
+    let mut obs = TlsCryptoObservation {
+        sock_cookie: 0xAA01,
+        transport: Transport::Tcp,
+        pid: 6001,
+        comm: "envoy".to_string(),
+        cgroup_id: 9999,
+        container_id: Some("fedcba987654".to_string()),
+        pod_uid: Some("12345678-9abc-def0-1234-56789abcdef0".to_string()),
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 5))),
+        src_port: 50001,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 9))),
+        dst_port: 443,
+        first_seen_ns: 1_000,
+        last_seen_ns: 2_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("k8s-pqc.internal".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x11EC],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EC),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: Some(cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        sc081: Some(sc),
+        risk_level: RiskLevel::QuantumSafe,
+        risk_reasons: vec![],
+    };
+    obs.recompute_risk();
+
+    let json_str = export_cbom_json(&[obs]).expect("export CBOM JSON");
+    let root: Value = serde_json::from_str(&json_str).expect("parse CBOM JSON");
+
+    // Official OWASP CycloneDX 1.6 full schema validation
+    validate_official_cyclonedx_16_cbom(&root);
+
+    let proto = root["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["cryptoProperties"]["assetType"] == "protocol")
+        .expect("protocol component");
+
+    let props = proto["properties"].as_array().unwrap();
+    assert!(
+        props
+            .iter()
+            .any(|p| p["name"] == "tls-xray:container_id" && p["value"] == "fedcba987654"),
+        "protocol component missing tls-xray:container_id property"
+    );
+    assert!(
+        props.iter().any(|p| {
+            p["name"] == "tls-xray:pod_uid"
+                && p["value"] == "12345678-9abc-def0-1234-56789abcdef0"
+        }),
+        "protocol component missing tls-xray:pod_uid property"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// 12. v0.2: Pure-Rust QUIC v1 (RFC 9001) & v2 (RFC 9369) Initial decryption,
+//     ML-KEM-768 out-of-order CRYPTO reassembly, Retry, server role,
+//     unconnected UDP multiplexing, Go 140-root-CA flood immunity, & QUIC CBOM
+// ---------------------------------------------------------------------------
+
+fn hex_to_bytes(hex: &str) -> Vec<u8> {
+    let clean: Vec<u8> = hex
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    assert_eq!(clean.len() % 2, 0, "hex string must have even length");
+    (0..clean.len())
+        .step_by(2)
+        .map(|i| {
+            let s = std::str::from_utf8(&clean[i..i + 2]).expect("valid ASCII hex");
+            u8::from_str_radix(s, 16).expect("valid hex byte")
+        })
+        .collect()
+}
+
+fn encode_quic_varint(val: u64, out: &mut Vec<u8>) {
+    if val < 64 {
+        out.push(val as u8);
+    } else if val < 16_384 {
+        let v = (val as u16) | 0x4000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else if val < 1_073_741_824 {
+        let v = (val as u32) | 0x8000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        let v = val | 0xc000_0000_0000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn build_crypto_frame(offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + data.len());
+    out.push(0x06); // CRYPTO frame
+    encode_quic_varint(offset, &mut out);
+    encode_quic_varint(data.len() as u64, &mut out);
+    out.extend_from_slice(data);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_protected_quic_initial(
+    version: QuicVersion,
+    role: QuicRole,
+    key_dcid: &[u8],
+    hdr_dcid: &[u8],
+    hdr_scid: &[u8],
+    token: &[u8],
+    pn: u64,
+    pn_len: usize,
+    plaintext_payload: &[u8],
+) -> Vec<u8> {
+    assert!((1..=4).contains(&pn_len));
+    let keys = derive_initial_keys(version, key_dcid, role).expect("derive keys");
+
+    // Ensure ciphertext + pn has at least 20 bytes after pn_offset for HP sampling
+    let mut padded_payload = plaintext_payload.to_vec();
+    let min_payload = 4usize.saturating_sub(pn_len);
+    if padded_payload.len() < min_payload {
+        padded_payload.resize(min_payload, 0x00);
+    }
+
+    let first_byte = 0xc0 | version.initial_type_bits() | ((pn_len - 1) as u8);
+    let wire_ver: u32 = match version {
+        QuicVersion::V1 => 0x0000_0001,
+        QuicVersion::V2 => 0x6b33_43cf,
+    };
+
+    let mut header = Vec::new();
+    header.push(first_byte);
+    header.extend_from_slice(&wire_ver.to_be_bytes());
+    header.push(hdr_dcid.len() as u8);
+    header.extend_from_slice(hdr_dcid);
+    header.push(hdr_scid.len() as u8);
+    header.extend_from_slice(hdr_scid);
+    encode_quic_varint(token.len() as u64, &mut header);
+    header.extend_from_slice(token);
+    let total_len = (pn_len + padded_payload.len() + 16) as u64;
+    encode_quic_varint(total_len, &mut header);
+
+    let pn_offset = header.len();
+    let pn_be = pn.to_be_bytes();
+    header.extend_from_slice(&pn_be[8 - pn_len..8]);
+
+    let mut nonce = keys.iv;
+    for i in 0..8 {
+        nonce[4 + i] ^= pn_be[i];
+    }
+    let aead = Aes128Gcm::new_from_slice(&keys.key).expect("AES-128-GCM key");
+    let ciphertext = aead
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &padded_payload,
+                aad: &header,
+            },
+        )
+        .expect("encrypt Initial payload");
+
+    let mut pkt = header;
+    pkt.extend_from_slice(&ciphertext);
+
+    let mut mask = Block::default();
+    mask.copy_from_slice(&pkt[pn_offset + 4..pn_offset + 20]);
+    let hp_cipher = Aes128::new_from_slice(&keys.hp).expect("AES-128 HP key");
+    hp_cipher.encrypt_block(&mut mask);
+
+    pkt[0] ^= mask[0] & 0x0f;
+    for i in 0..pn_len {
+        pkt[pn_offset + i] ^= mask[1 + i];
+    }
+    pkt
+}
+
+#[test]
+fn test_quic_v1_rfc9001_appendix_a_official_vectors() {
+    let client_dcid = hex_to_bytes("8394c8f03e515708");
+
+    // RFC 9001 Appendix A.1: exact derived Client & Server Initial keys
+    let client_keys = derive_initial_keys(QuicVersion::V1, &client_dcid, QuicRole::Client)
+        .expect("RFC 9001 A.1 client keys");
+    assert_eq!(
+        client_keys.key.as_slice(),
+        hex_to_bytes("1f369613dd76d5467730efcbe3b1a22d").as_slice()
+    );
+    assert_eq!(
+        client_keys.iv.as_slice(),
+        hex_to_bytes("fa044b2f42a3fd3b46fb255c").as_slice()
+    );
+    assert_eq!(
+        client_keys.hp.as_slice(),
+        hex_to_bytes("9f50449e04a0e810283a1e9933adedd2").as_slice()
+    );
+
+    let server_keys = derive_initial_keys(QuicVersion::V1, &client_dcid, QuicRole::Server)
+        .expect("RFC 9001 A.1 server keys");
+    assert_eq!(
+        server_keys.key.as_slice(),
+        hex_to_bytes("cf3a5331653c364c88f0f379b6067e37").as_slice()
+    );
+    assert_eq!(
+        server_keys.iv.as_slice(),
+        hex_to_bytes("0ac1493ca1905853b0bba03e").as_slice()
+    );
+    assert_eq!(
+        server_keys.hp.as_slice(),
+        hex_to_bytes("c206b8d9b9f0f37644430b490eeaa314").as_slice()
+    );
+
+    // RFC 9000 Appendix A.3: packet number reconstruction vector
+    assert_eq!(decode_packet_number(Some(0xa82f_30ea), 0x9b32, 2), 0xa82f_9b32);
+
+    // RFC 9001 Appendix A.2: exact 1200-byte protected Client Initial packet
+    let rfc9001_client_initial = hex_to_bytes(
+        "c000000001088394c8f03e5157080000 449e7b9aec34d1b1c98dd7689fb8ec11
+         d242b123dc9bd8bab936b47d92ec356c 0bab7df5976d27cd449f63300099f399
+         1c260ec4c60d17b31f8429157bb35a12 82a643a8d2262cad67500cadb8e7378c
+         8eb7539ec4d4905fed1bee1fc8aafba1 7c750e2c7ace01e6005f80fcb7df6212
+         30c83711b39343fa028cea7f7fb5ff89 eac2308249a02252155e2347b63d58c5
+         457afd84d05dfffdb20392844ae81215 4682e9cf012f9021a6f0be17ddd0c208
+         4dce25ff9b06cde535d0f920a2db1bf3 62c23e596d11a4f5a6cf3948838a3aec
+         4e15daf8500a6ef69ec4e3feb6b1d98e 610ac8b7ec3faf6ad760b7bad1db4ba3
+         485e8a94dc250ae3fdb41ed15fb6a8e5 eba0fc3dd60bc8e30c5c4287e53805db
+         059ae0648db2f64264ed5e39be2e20d8 2df566da8dd5998ccabdae053060ae6c
+         7b4378e846d29f37ed7b4ea9ec5d82e7 961b7f25a9323851f681d582363aa5f8
+         9937f5a67258bf63ad6f1a0b1d96dbd4 faddfcefc5266ba6611722395c906556
+         be52afe3f565636ad1b17d508b73d874 3eeb524be22b3dcbc2c7468d54119c74
+         68449a13d8e3b95811a198f3491de3e7 fe942b330407abf82a4ed7c1b311663a
+         c69890f4157015853d91e923037c227a 33cdd5ec281ca3f79c44546b9d90ca00
+         f064c99e3dd97911d39fe9c5d0b23a22 9a234cb36186c4819e8b9c5927726632
+         291d6a418211cc2962e20fe47feb3edf 330f2c603a9d48c0fcb5699dbfe58964
+         25c5bac4aee82e57a85aaf4e2513e4f0 5796b07ba2ee47d80506f8d2c25e50fd
+         14de71e6c418559302f939b0e1abd576 f279c4b2e0feb85c1f28ff18f58891ff
+         ef132eef2fa09346aee33c28eb130ff2 8f5b766953334113211996d20011a198
+         e3fc433f9f2541010ae17c1bf202580f 6047472fb36857fe843b19f5984009dd
+         c324044e847a4f4a0ab34f719595de37 252d6235365e9b84392b061085349d73
+         203a4a13e96f5432ec0fd4a1ee65accd d5e3904df54c1da510b0ff20dcc0c77f
+         cb2c0e0eb605cb0504db87632cf3d8b4 dae6e705769d1de354270123cb11450e
+         fc60ac47683d7b8d0f811365565fd98c 4c8eb936bcab8d069fc33bd801b03ade
+         a2e1fbc5aa463d08ca19896d2bf59a07 1b851e6c239052172f296bfb5e724047
+         90a2181014f3b94a4e97d117b4381303 68cc39dbb2d198065ae3986547926cd2
+         162f40a29f0c3c8745c0f50fba3852e5 66d44575c29d39a03f0cda721984b6f4
+         40591f355e12d439ff150aab7613499d bd49adabc8676eef023b15b65bfc5ca0
+         6948109f23f350db82123535eb8a7433 bdabcb909271a6ecbcb58b936a88cd4e
+         8f2e6ff5800175f113253d8fa9ca8885 c2f552e657dc603f252e1a8e308f76f0
+         be79e2fb8f5d5fbbe2e30ecadd220723 c8c0aea8078cdfcb3868263ff8f09400
+         54da48781893a7e49ad5aff4af300cd8 04a6b6279ab3ff3afb64491c85194aab
+         760d58a606654f9f4400e8b38591356f bf6425aca26dc85244259ff2b19c41b9
+         f96f3ca9ec1dde434da7d2d392b905dd f3d1f9af93d1af5950bd493f5aa731b4
+         056df31bd267b6b90a079831aaf579be 0a39013137aac6d404f518cfd4684064
+         7e78bfe706ca4cf5e9c5453e9f7cfd2b 8b4c8d169a44e55c88d4a9a7f9474241
+         e221af44860018ab0856972e194cd934",
+    );
+    assert_eq!(rfc9001_client_initial.len(), 1200);
+
+    let dec_c = decrypt_initial_packet(&rfc9001_client_initial, QuicRole::Client, None, None)
+        .expect("decrypt RFC 9001 A.2 Client Initial");
+    assert_eq!(dec_c.version, QuicVersion::V1);
+    assert_eq!(dec_c.packet_number, 2);
+    assert_eq!(dec_c.dcid, client_dcid);
+    assert_eq!(
+        dec_c.header,
+        hex_to_bytes("c300000001088394c8f03e5157080000449e00000002")
+    );
+    assert_eq!(dec_c.payload.len(), 1162);
+    let c_frames = parse_initial_crypto_frames(&dec_c.payload);
+    assert_eq!(c_frames.len(), 1);
+    assert_eq!(c_frames[0].offset, 0);
+    assert_eq!(c_frames[0].data.len(), 241);
+
+    // RFC 9001 Appendix A.3: exact Server Initial packet (ACK + CRYPTO)
+    let rfc9001_server_initial = hex_to_bytes(
+        "cf000000010008f067a5502a4262b500 4075c0d95a482cd0991cd25b0aac406a
+         5816b6394100f37a1c69797554780bb3 8cc5a99f5ede4cf73c3ec2493a1839b3
+         dbcba3f6ea46c5b7684df3548e7ddeb9 c3bf9c73cc3f3bded74b562bfb19fb84
+         022f8ef4cdd93795d77d06edbb7aaf2f 58891850abbdca3d20398c276456cbc4
+         2158407dd074ee",
+    );
+    let dec_s = decrypt_initial_packet(
+        &rfc9001_server_initial,
+        QuicRole::Server,
+        Some(&client_dcid),
+        None,
+    )
+    .expect("decrypt RFC 9001 A.3 Server Initial");
+    assert_eq!(dec_s.version, QuicVersion::V1);
+    assert_eq!(dec_s.packet_number, 1);
+    assert_eq!(
+        dec_s.header,
+        hex_to_bytes("c1000000010008f067a5502a4262b50040750001")
+    );
+    let expected_server_payload = hex_to_bytes(
+        "02000000000600405a020000560303ee fce7f7b37ba1d1632e96677825ddf739
+         88cfc79825df566dc5430b9a045a1200 130100002e00330024001d00209d3c94
+         0d89690b84d08a60993c144eca684d10 81287c834d5311bcf32bb9da1a002b00
+         020304",
+    );
+    assert_eq!(dec_s.payload, expected_server_payload);
+    let s_frames = parse_initial_crypto_frames(&dec_s.payload);
+    assert_eq!(s_frames.len(), 1);
+    assert_eq!(s_frames[0].offset, 0);
+    assert_eq!(s_frames[0].data.len(), 90);
+
+    // End-to-end Correlator verification with the official RFC 9001 A.2 & A.3 wire packets
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(
+        10_000,
+        0x9001,
+        5001,
+        EventKind::QuicTx,
+        rfc9001_client_initial,
+    ));
+    corr.ingest(make_event(
+        20_000,
+        0x9001,
+        5001,
+        EventKind::QuicRx,
+        rfc9001_server_initial,
+    ));
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    let o = &obs[0];
+    assert_eq!(o.transport, Transport::Quic);
+    assert_eq!(o.sni.as_deref(), Some("example.com"));
+    assert_eq!(o.alpn, vec!["alpn"]);
+    assert_eq!(o.tls_version, Some(TLS_VERSION_1_3));
+    assert_eq!(o.cipher_suite, Some(0x1301));
+    assert_eq!(o.negotiated_group, Some(0x001D));
+    assert_eq!(o.offered_groups, vec![0x001D, 0x0017, 0x0018]);
+}
+
+#[test]
+fn test_quic_v2_rfc9369_appendix_a_official_vectors() {
+    let client_dcid = hex_to_bytes("8394c8f03e515708");
+
+    // RFC 9369 Appendix A.1: exact derived QUIC v2 Client & Server Initial keys
+    let client_keys = derive_initial_keys(QuicVersion::V2, &client_dcid, QuicRole::Client)
+        .expect("RFC 9369 A.1 client keys");
+    assert_eq!(
+        client_keys.key.as_slice(),
+        hex_to_bytes("8b1a0bc121284290a29e0971b5cd045d").as_slice()
+    );
+    assert_eq!(
+        client_keys.iv.as_slice(),
+        hex_to_bytes("91f73e2351d8fa91660e909f").as_slice()
+    );
+    assert_eq!(
+        client_keys.hp.as_slice(),
+        hex_to_bytes("45b95e15235d6f45a6b19cbcb0294ba9").as_slice()
+    );
+
+    let server_keys = derive_initial_keys(QuicVersion::V2, &client_dcid, QuicRole::Server)
+        .expect("RFC 9369 A.1 server keys");
+    assert_eq!(
+        server_keys.key.as_slice(),
+        hex_to_bytes("82db637861d55e1d011f19ea71d5d2a7").as_slice()
+    );
+    assert_eq!(
+        server_keys.iv.as_slice(),
+        hex_to_bytes("dd13c276499c0249d3310652").as_slice()
+    );
+    assert_eq!(
+        server_keys.hp.as_slice(),
+        hex_to_bytes("edf6d05c83121201b436e16877593c3a").as_slice()
+    );
+
+    // RFC 9369 Appendix A.2: exact 1200-byte protected QUIC v2 Client Initial
+    let rfc9369_client_initial = hex_to_bytes(
+        "d76b3343cf088394c8f03e5157080000 449ea0c95e82ffe67b6abcdb4298b485
+         dd04de806071bf03dceebfa162e75d6c 96058bdbfb127cdfcbf903388e99ad04
+         9f9a3dd4425ae4d0992cfff18ecf0fdb 5a842d09747052f17ac2053d21f57c5d
+         250f2c4f0e0202b70785b7946e992e58 a59ac52dea6774d4f03b55545243cf1a
+         12834e3f249a78d395e0d18f4d766004 f1a2674802a747eaa901c3f10cda5500
+         cb9122faa9f1df66c392079a1b40f0de 1c6054196a11cbea40afb6ef5253cd68
+         18f6625efce3b6def6ba7e4b37a40f77 32e093daa7d52190935b8da58976ff33
+         12ae50b187c1433c0f028edcc4c2838b 6a9bfc226ca4b4530e7a4ccee1bfa2a3
+         d396ae5a3fb512384b2fdd851f784a65 e03f2c4fbe11a53c7777c023462239dd
+         6f7521a3f6c7d5dd3ec9b3f233773d4b 46d23cc375eb198c63301c21801f6520
+         bcfb7966fc49b393f0061d974a2706df 8c4a9449f11d7f3d2dcbb90c6b877045
+         636e7c0c0fe4eb0f697545460c806910 d2c355f1d253bc9d2452aaa549e27a1f
+         ac7cf4ed77f322e8fa894b6a83810a34 b361901751a6f5eb65a0326e07de7c12
+         16ccce2d0193f958bb3850a833f7ae43 2b65bc5a53975c155aa4bcb4f7b2c4e5
+         4df16efaf6ddea94e2c50b4cd1dfe060 17e0e9d02900cffe1935e0491d77ffb4
+         fdf85290fdd893d577b1131a610ef6a5 c32b2ee0293617a37cbb08b847741c3b
+         8017c25ca9052ca1079d8b78aebd4787 6d330a30f6a8c6d61dd1ab5589329de7
+         14d19d61370f8149748c72f132f0fc99 f34d766c6938597040d8f9e2bb522ff9
+         9c63a344d6a2ae8aa8e51b7b90a4a806 105fcbca31506c446151adfeceb51b91
+         abfe43960977c87471cf9ad4074d30e1 0d6a7f03c63bd5d4317f68ff325ba3bd
+         80bf4dc8b52a0ba031758022eb025cdd 770b44d6d6cf0670f4e990b22347a7db
+         848265e3e5eb72dfe8299ad7481a4083 22cac55786e52f633b2fb6b614eaed18
+         d703dd84045a274ae8bfa73379661388 d6991fe39b0d93debb41700b41f90a15
+         c4d526250235ddcd6776fc77bc97e7a4 17ebcb31600d01e57f32162a8560cacc
+         7e27a096d37a1a86952ec71bd89a3e9a 30a2a26162984d7740f81193e8238e61
+         f6b5b984d4d3dfa033c1bb7e4f0037fe bf406d91c0dccf32acf423cfa1e70710
+         10d3f270121b493ce85054ef58bada42 310138fe081adb04e2bd901f2f13458b
+         3d6758158197107c14ebb193230cd115 7380aa79cae1374a7c1e5bbcb80ee23e
+         06ebfde206bfb0fcbc0edc4ebec30966 1bdd908d532eb0c6adc38b7ca7331dce
+         8dfce39ab71e7c32d318d136b6100671 a1ae6a6600e3899f31f0eed19e3417d1
+         34b90c9058f8632c798d4490da498730 7cba922d61c39805d072b589bd52fdf1
+         e86215c2d54e6670e07383a27bbffb5a ddf47d66aa85a0c6f9f32e59d85a44dd
+         5d3b22dc2be80919b490437ae4f36a0a e55edf1d0b5cb4e9a3ecabee93dfc6e3
+         8d209d0fa6536d27a5d6fbb17641cde2 7525d61093f1b28072d111b2b4ae5f89
+         d5974ee12e5cf7d5da4d6a31123041f3 3e61407e76cffcdcfd7e19ba58cf4b53
+         6f4c4938ae79324dc402894b44faf8af bab35282ab659d13c93f70412e85cb19
+         9a37ddec600545473cfb5a05e08d0b20 9973b2172b4d21fb69745a262ccde96b
+         a18b2faa745b6fe189cf772a9f84cbfc",
+    );
+    assert_eq!(rfc9369_client_initial.len(), 1200);
+
+    let dec_c = decrypt_initial_packet(&rfc9369_client_initial, QuicRole::Client, None, None)
+        .expect("decrypt RFC 9369 A.2 QUIC v2 Client Initial");
+    assert_eq!(dec_c.version, QuicVersion::V2);
+    assert_eq!(dec_c.packet_number, 2);
+    assert_eq!(
+        dec_c.header,
+        hex_to_bytes("d36b3343cf088394c8f03e5157080000449e00000002")
+    );
+
+    // RFC 9369 Appendix A.3: exact QUIC v2 Server Initial packet
+    let rfc9369_server_initial = hex_to_bytes(
+        "dc6b3343cf0008f067a5502a4262b500 4075d92faaf16f05d8a4398c47089698
+         baeea26b91eb761d9b89237bbf872630 17915358230035f7fd3945d88965cf17
+         f9af6e16886c61bfc703106fbaf3cb4c fa52382dd16a393e42757507698075b2
+         c984c707f0a0812d8cd5a6881eaf21ce da98f4bd23f6fe1a3e2c43edd9ce7ca8
+         4bed8521e2e140",
+    );
+    let dec_s = decrypt_initial_packet(
+        &rfc9369_server_initial,
+        QuicRole::Server,
+        Some(&client_dcid),
+        None,
+    )
+    .expect("decrypt RFC 9369 A.3 QUIC v2 Server Initial");
+    assert_eq!(dec_s.version, QuicVersion::V2);
+    assert_eq!(dec_s.packet_number, 1);
+    assert_eq!(
+        dec_s.header,
+        hex_to_bytes("d16b3343cf0008f067a5502a4262b50040750001")
+    );
+
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(
+        30_000,
+        0x9369,
+        5002,
+        EventKind::QuicTx,
+        rfc9369_client_initial,
+    ));
+    corr.ingest(make_event(
+        40_000,
+        0x9369,
+        5002,
+        EventKind::QuicRx,
+        rfc9369_server_initial,
+    ));
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].transport, Transport::Quic);
+    assert_eq!(obs[0].sni.as_deref(), Some("example.com"));
+    assert_eq!(obs[0].tls_version, Some(TLS_VERSION_1_3));
+    assert_eq!(obs[0].cipher_suite, Some(0x1301));
+    assert_eq!(obs[0].negotiated_group, Some(0x001D));
+}
+
+#[test]
+fn test_quic_mlkem_ooo_reassembly_ack_retry_server_role_and_unconnected_udp() {
+    // 1. Multi-packet OUT-OF-ORDER ML-KEM-768 (0x11EC) Client Initial + ACK/ACK_ECN-before-CRYPTO Server Initial
+    let ch_hs = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "mlkem-quic.example.com",
+            &["h3"],
+            &[0x1302, 0x1301],
+            &[TLS_VERSION_1_3],
+            &[0x11EC, 0x001D],
+            &[(0x11EC, 1216), (0x001D, 32)],
+            true,
+        ),
+    );
+    assert!(ch_hs.len() > 1350, "ML-KEM-768 QUIC ClientHello must exceed 1350B");
+
+    let sh_hs = wrap_handshake_msg(
+        0x02,
+        &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
+    );
+
+    let dcid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let scid = [0xaa, 0xbb, 0xcc, 0xdd];
+    let split = 900usize;
+
+    let pkt_c1 = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid,
+        &dcid,
+        &scid,
+        &[],
+        0,
+        2,
+        &build_crypto_frame(0, &ch_hs[..split]),
+    );
+    let pkt_c2 = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid,
+        &dcid,
+        &scid,
+        &[],
+        1,
+        2,
+        &build_crypto_frame(split as u64, &ch_hs[split..]),
+    );
+
+    // Server Initial carries PADDING + ACK (with 1 range) + ACK_ECN + PING BEFORE CRYPTO!
+    let mut srv_payload = vec![0x00, 0x00, 0x01]; // PADDING, PADDING, PING
+    // ACK (0x02): largest=1, delay=5, range_count=1, first_range=0, gap=0, range_len=0
+    srv_payload.extend_from_slice(&[0x02, 0x01, 0x05, 0x01, 0x00, 0x00, 0x00]);
+    // ACK_ECN (0x03): largest=1, delay=2, range_count=0, first_range=1, ect0=3, ect1=0, ce=0
+    srv_payload.extend_from_slice(&[0x03, 0x01, 0x02, 0x00, 0x01, 0x03, 0x00, 0x00]);
+    srv_payload.extend_from_slice(&build_crypto_frame(0, &sh_hs));
+    let mut pkt_s = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &dcid,
+        &scid,
+        &[0xde, 0xad, 0xbe, 0xef],
+        &[],
+        0,
+        2,
+        &srv_payload,
+    );
+    // Append trailing non-Initial coalesced Handshake bytes to confirm clean boundary stop
+    pkt_s.extend_from_slice(&[0xe0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
+
+    let mut corr = Correlator::new();
+    // Deliver Client Initial #2 (offset=900) BEFORE Client Initial #1 (offset=0)!
+    corr.ingest(make_event(100_000, 0x5101, 6100, EventKind::QuicTx, pkt_c2));
+    corr.ingest(make_event(101_000, 0x5101, 6100, EventKind::QuicTx, pkt_c1));
+    corr.ingest(make_event(102_000, 0x5101, 6100, EventKind::QuicRx, pkt_s));
+
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].transport, Transport::Quic);
+    assert_eq!(obs[0].sni.as_deref(), Some("mlkem-quic.example.com"));
+    assert_eq!(obs[0].alpn, vec!["h3"]);
+    assert_eq!(obs[0].tls_version, Some(TLS_VERSION_1_3));
+    assert_eq!(obs[0].cipher_suite, Some(0x1302));
+    assert_eq!(obs[0].negotiated_group, Some(0x11EC));
+    assert!(!obs[0].pqc_downgrade);
+
+    // 2. Post-Retry DCID update (Client Initial #1 DCID_1 -> Retry -> Client Initial #2 DCID_2 -> Server Initial using DCID_2)
+    let dcid_before_retry = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let dcid_after_retry = [0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8];
+    let retry_token = b"retry-token-v1";
+    let ch_small = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "retry-quic.example.com",
+            &["h3"],
+            &[0x1302],
+            &[TLS_VERSION_1_3],
+            &[0x11EC],
+            &[(0x11EC, 1216)],
+            false,
+        ),
+    );
+    let init1 = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid_before_retry,
+        &dcid_before_retry,
+        &scid,
+        &[],
+        0,
+        2,
+        &build_crypto_frame(0, &ch_small[..500]),
+    );
+    let init2_p1 = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid_after_retry,
+        &dcid_after_retry,
+        &scid,
+        retry_token,
+        1,
+        2,
+        &build_crypto_frame(0, &ch_small[..500]),
+    );
+    let init2_p2 = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid_after_retry,
+        &dcid_after_retry,
+        &scid,
+        retry_token,
+        2,
+        2,
+        &build_crypto_frame(500, &ch_small[500..]),
+    );
+    let srv_after_retry = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &dcid_after_retry,
+        &scid,
+        &[0x99, 0x88, 0x77, 0x66],
+        &[],
+        0,
+        2,
+        &build_crypto_frame(0, &sh_hs),
+    );
+
+    let mut corr_retry = Correlator::new();
+    corr_retry.ingest(make_event(200_000, 0x5102, 6101, EventKind::QuicTx, init1));
+    corr_retry.ingest(make_event(201_000, 0x5102, 6101, EventKind::QuicTx, init2_p1));
+    corr_retry.ingest(make_event(202_000, 0x5102, 6101, EventKind::QuicTx, init2_p2));
+    corr_retry.ingest(make_event(
+        203_000,
+        0x5102,
+        6101,
+        EventKind::QuicRx,
+        srv_after_retry,
+    ));
+    let retry_obs = corr_retry.observations();
+    assert_eq!(retry_obs.len(), 1);
+    assert_eq!(retry_obs[0].sni.as_deref(), Some("retry-quic.example.com"));
+    assert_eq!(retry_obs[0].negotiated_group, Some(0x11EC));
+
+    // 3. Server-side QUIC role detection (Client Initial on RX, Server Initial on TX) + early Server Initial race
+    let dcid_srv = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38];
+    let ch_srv_role = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "server-role.quic.internal",
+            &["h3"],
+            &[0x1302],
+            &[TLS_VERSION_1_3],
+            &[0x11EC, 0x001D],
+            &[(0x001D, 32)],
+            false,
+        ),
+    );
+    let sh_srv_role = wrap_handshake_msg(
+        0x02,
+        &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x001D, 32))),
+    );
+    let c_rx_pkt = build_protected_quic_initial(
+        QuicVersion::V2,
+        QuicRole::Client,
+        &dcid_srv,
+        &dcid_srv,
+        &scid,
+        &[],
+        0,
+        2,
+        &build_crypto_frame(0, &ch_srv_role),
+    );
+    let s_tx_pkt = build_protected_quic_initial(
+        QuicVersion::V2,
+        QuicRole::Server,
+        &dcid_srv,
+        &scid,
+        &[0x44, 0x55],
+        &[],
+        0,
+        2,
+        &build_crypto_frame(0, &sh_srv_role),
+    );
+
+    let mut tracker = QuicInitialTracker::new();
+    // Feed Server Initial (TX) slightly BEFORE Client Initial (RX) to test early-packet buffering
+    let out_early = tracker.ingest(true, &s_tx_pkt);
+    assert!(out_early.client_crypto.is_empty());
+    assert!(out_early.server_crypto.is_empty());
+    let out_replay = tracker.ingest(false, &c_rx_pkt);
+    assert_eq!(tracker.client_is_tx(), Some(false));
+    assert_eq!(tracker.latest_client_initial_dcid(), Some(dcid_srv.as_slice()));
+    assert_eq!(out_replay.client_crypto, ch_srv_role);
+    assert_eq!(out_replay.server_crypto, sh_srv_role);
+
+    // 4. Unconnected UDP two-peer multiplexing (`FLAG_UDP_UNCONNECTED`) on ONE shared sock_cookie,
+    //    including IPv4-mapped IPv6 (`::ffff:192.0.2.10`) canonicalization!
+    let dcid_a = [0xa1; 8];
+    let dcid_b = [0xb2; 8];
+    let ch_a = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "peer-a.quic.example",
+            &["h3"],
+            &[0x1302],
+            &[TLS_VERSION_1_3],
+            &[0x11EC, 0x001D],
+            &[(0x001D, 32)],
+            false,
+        ),
+    );
+    let sh_a = wrap_handshake_msg(
+        0x02,
+        &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
+    );
+    let ch_b = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "peer-b.quic.example",
+            &["h3"],
+            &[0x1301],
+            &[TLS_VERSION_1_3],
+            &[0x11EC, 0x001D],
+            &[(0x001D, 32)],
+            false,
+        ),
+    );
+    let sh_b = wrap_handshake_msg(
+        0x02,
+        &build_server_hello_body(false, 0x1301, Some(TLS_VERSION_1_3), Some((0x001D, 32))),
+    );
+
+    let shared_cookie = 0x5000u64;
+    let peer_a_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    let peer_a_v6_mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped());
+    let peer_b_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x20));
+
+    let mut ev_a_tx = make_event(
+        300_000,
+        shared_cookie,
+        6200,
+        EventKind::QuicTx,
+        build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Client,
+            &dcid_a,
+            &dcid_a,
+            &scid,
+            &[],
+            0,
+            2,
+            &build_crypto_frame(0, &ch_a),
+        ),
+    );
+    ev_a_tx.flags = FLAG_UDP_UNCONNECTED;
+    ev_a_tx.dst_ip = Some(peer_a_v4);
+    ev_a_tx.dst_port = 443;
+
+    let mut ev_a_rx = make_event(
+        301_000,
+        shared_cookie,
+        6200,
+        EventKind::QuicRx,
+        build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Server,
+            &dcid_a,
+            &scid,
+            &[0x01, 0x02],
+            &[],
+            0,
+            2,
+            &build_crypto_frame(0, &sh_a),
+        ),
+    );
+    ev_a_rx.flags = FLAG_UDP_UNCONNECTED;
+    ev_a_rx.dst_ip = Some(peer_a_v6_mapped); // ::ffff:192.0.2.10 must canonicalize to 192.0.2.10!
+    ev_a_rx.dst_port = 443;
+
+    let mut ev_b_tx = make_event(
+        302_000,
+        shared_cookie,
+        6200,
+        EventKind::QuicTx,
+        build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Client,
+            &dcid_b,
+            &dcid_b,
+            &scid,
+            &[],
+            0,
+            2,
+            &build_crypto_frame(0, &ch_b),
+        ),
+    );
+    ev_b_tx.flags = FLAG_UDP_UNCONNECTED;
+    ev_b_tx.dst_ip = Some(peer_b_v6);
+    ev_b_tx.dst_port = 8443;
+
+    let mut ev_b_rx = make_event(
+        303_000,
+        shared_cookie,
+        6200,
+        EventKind::QuicRx,
+        build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Server,
+            &dcid_b,
+            &scid,
+            &[0x03, 0x04],
+            &[],
+            0,
+            2,
+            &build_crypto_frame(0, &sh_b),
+        ),
+    );
+    ev_b_rx.flags = FLAG_UDP_UNCONNECTED;
+    ev_b_rx.dst_ip = Some(peer_b_v6);
+    ev_b_rx.dst_port = 8443;
+
+    let mut corr_udp = Correlator::new();
+    corr_udp.ingest(ev_a_tx);
+    corr_udp.ingest(ev_b_tx);
+    corr_udp.ingest(ev_a_rx);
+    corr_udp.ingest(ev_b_rx);
+
+    let udp_obs = corr_udp.observations();
+    assert_eq!(
+        udp_obs.len(),
+        2,
+        "unconnected UDP socket with 2 peers must track 2 isolated QUIC flows"
+    );
+    let obs_a = udp_obs
+        .iter()
+        .find(|o| o.sni.as_deref() == Some("peer-a.quic.example"))
+        .expect("peer A observation");
+    let obs_b = udp_obs
+        .iter()
+        .find(|o| o.sni.as_deref() == Some("peer-b.quic.example"))
+        .expect("peer B observation");
+    assert_ne!(obs_a.sock_cookie, obs_b.sock_cookie);
+    assert_ne!(obs_a.sock_cookie & 0x8000_0000_0000_0000, 0);
+    assert_eq!(obs_a.negotiated_group, Some(0x11EC));
+    assert!(!obs_a.pqc_downgrade);
+    assert_eq!(obs_b.negotiated_group, Some(0x001D));
+    assert!(obs_b.pqc_downgrade);
+
+    // 5. Malformed / truncated QUIC packets never panic
+    assert_eq!(
+        decrypt_initial_packet(&[], QuicRole::Client, None, None),
+        Err(QuicError::Truncated)
+    );
+    assert_eq!(
+        decrypt_initial_packet(&[0x40; 32], QuicRole::Client, None, None),
+        Err(QuicError::NotInitialPacket)
+    );
+    // Adversarial huge ACK range count must terminate immediately without panicking
+    let bad_ack = [0x02, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+    assert!(parse_initial_crypto_frames(&bad_ack).is_empty());
+}
+
+#[test]
+fn test_go_x509_140_root_ca_flood_and_concurrent_handshakes_immunity() {
+    // Tight max_certs_per_conn = 2 to prove 140 Go system root CAs cannot exhaust slots or pending_orphans
+    let mut corr = Correlator::with_limits(16, 2);
+    let pid = 9900;
+    let base_ts = 50_000_000_000u64;
+
+    let ch_alpha = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "alpha.go.internal",
+                &["h2"],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    );
+    let sh_alpha = wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x02,
+            &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
+        ),
+    );
+    let ch_beta = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "beta.go.internal",
+                &["h2"],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    );
+    let sh_beta = wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x02,
+            &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
+        ),
+    );
+
+    // Start 2 concurrent Go TLS handshakes on the SAME pid
+    let mut tx_a = make_event(base_ts, 0x7001, pid, EventKind::TlsTx, ch_alpha);
+    tx_a.ssl_ptr = 0;
+    tx_a.comm = "go-client".to_string();
+    let mut rx_a = make_event(base_ts + 1_000_000, 0x7001, pid, EventKind::TlsRx, sh_alpha);
+    rx_a.ssl_ptr = 0;
+
+    let mut tx_b = make_event(base_ts + 2_000_000, 0x7002, pid, EventKind::TlsTx, ch_beta);
+    tx_b.ssl_ptr = 0;
+    tx_b.comm = "go-client".to_string();
+    let mut rx_b = make_event(base_ts + 3_000_000, 0x7002, pid, EventKind::TlsRx, sh_beta);
+    rx_b.ssl_ptr = 0;
+
+    corr.ingest(tx_a);
+    corr.ingest(rx_a);
+    corr.ingest(tx_b);
+    corr.ingest(rx_b);
+
+    // Flood 140 distinct self-signed root CAs (`is_ca = true`, `subject_dn == issuer_dn`,
+    // `sock_cookie = 0`, `ssl_ptr = 0`, `CertSource::GoX509`) interleaved with the 2 real leaf certs!
+    let alpha_der = generate_test_cert_der("alpha.go.internal", &["alpha.go.internal"], &[], false);
+    let beta_der = generate_test_cert_der("beta.go.internal", &["beta.go.internal"], &[], false);
+
+    for i in 0..140u32 {
+        let root_der = generate_test_cert_der(&format!("System Root CA #{i}"), &[], &[], true);
+        let mut ca_ev = make_event(
+            base_ts + 10_000_000 + (i as u64) * 10_000,
+            0,
+            pid,
+            EventKind::X509Der,
+            root_der,
+        );
+        ca_ev.ssl_ptr = 0;
+        ca_ev.cert_source = CertSource::GoX509;
+        corr.ingest(ca_ev);
+
+        if i == 70 {
+            let mut leaf_a = make_event(
+                base_ts + 15_000_000,
+                0,
+                pid,
+                EventKind::X509Der,
+                alpha_der.clone(),
+            );
+            leaf_a.ssl_ptr = 0;
+            leaf_a.cert_source = CertSource::GoX509;
+            corr.ingest(leaf_a);
+        }
+    }
+
+    let mut leaf_b = make_event(
+        base_ts + 20_000_000,
+        0,
+        pid,
+        EventKind::X509Der,
+        beta_der,
+    );
+    leaf_b.ssl_ptr = 0;
+    leaf_b.cert_source = CertSource::GoX509;
+    corr.ingest(leaf_b);
+
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 2);
+
+    let obs_a = obs.iter().find(|o| o.sock_cookie == 0x7001).expect("alpha obs");
+    let obs_b = obs.iter().find(|o| o.sock_cookie == 0x7002).expect("beta obs");
+
+    assert_eq!(
+        obs_a.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("alpha.go.internal"),
+        "alpha leaf cert must not be displaced or misattributed by 140 Go root CAs"
+    );
+    assert_eq!(obs_a.cert_source, Some(CertSource::GoX509));
+    assert_eq!(obs_a.chain_len, 1);
+    assert_eq!(obs_a.risk_level, RiskLevel::MediumHybridPartial);
+    assert!(
+        obs_a
+            .risk_reasons
+            .iter()
+            .any(|r| r == "Certificate verification result not observed (Go runtime)"),
+        "GoX509 without verify_ret must emit Go runtime reason, got: {:?}",
+        obs_a.risk_reasons
+    );
+
+    assert_eq!(
+        obs_b.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("beta.go.internal"),
+        "beta leaf cert must not be displaced or misattributed by 140 Go root CAs"
+    );
+    assert_eq!(obs_b.cert_source, Some(CertSource::GoX509));
+    assert_eq!(obs_b.chain_len, 1);
+
+    // Also test ConnectionState::add_cert CA eviction protection: fill max_certs=2 slots on a
+    // direct socket with CA certs, then ingest a leaf cert -> leaf cert MUST replace a CA slot!
+    let mut corr_cap = Correlator::with_limits(8, 2);
+    for i in 0..2u8 {
+        let ca_der = generate_test_cert_der(&format!("Intermediate CA {i}"), &[], &[], true);
+        let mut ev = make_event(base_ts + (i as u64) * 1_000, 0x7099, pid, EventKind::X509Der, ca_der);
+        ev.cert_source = CertSource::GoX509;
+        ev.cert_index = i;
+        corr_cap.ingest(ev);
+    }
+    let mut leaf_ev = make_event(base_ts + 5_000, 0x7099, pid, EventKind::X509Der, alpha_der);
+    leaf_ev.cert_source = CertSource::GoX509;
+    leaf_ev.cert_index = 2;
+    corr_cap.ingest(leaf_ev);
+
+    let cap_obs = corr_cap.observations();
+    assert_eq!(cap_obs.len(), 1);
+    assert_eq!(
+        cap_obs[0].leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("alpha.go.internal"),
+        "leaf cert must replace an existing CA slot when max_certs_per_conn is reached"
+    );
+}
+
+#[test]
+fn test_cyclonedx_16_cbom_quic_mlkem_strict_schema() {
+    let nb = Utc.with_ymd_and_hms(2029, 4, 1, 0, 0, 0).unwrap();
+    let now = Utc.with_ymd_and_hms(2029, 4, 10, 0, 0, 0).unwrap();
+    let cert_pqc = synthetic_cert(nb, nb + Duration::days(45), false, "2.16.840.1.101.3.4.3.18");
+    let sc_pqc = evaluate_sc081(&cert_pqc, CertSource::PeerD2i, 0, now);
+
+    let mut obs_quic = TlsCryptoObservation {
+        sock_cookie: 0x8801,
+        transport: Transport::Quic,
+        pid: 7001,
+        comm: "caddy".to_string(),
+        cgroup_id: 555,
+        container_id: Some("001122334455".to_string()),
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 3, 0, 1))),
+        src_port: 51234,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        dst_port: 443,
+        first_seen_ns: 1_000,
+        last_seen_ns: 2_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("quic-pqc.example.com".to_string()),
+        alpn: vec!["h3".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x11EC, 0x001D],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EC), // X25519MLKEM768
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: Some(cert_pqc),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        sc081: Some(sc_pqc),
+        risk_level: RiskLevel::QuantumSafe,
+        risk_reasons: vec![],
+    };
+    obs_quic.recompute_risk();
+    assert_eq!(obs_quic.risk_level, RiskLevel::QuantumSafe);
+
+    let json_str = export_cbom_json(&[obs_quic]).expect("export QUIC CBOM JSON");
+    let root: Value = serde_json::from_str(&json_str).expect("valid JSON");
+
+    // Official OWASP CycloneDX 1.6 full schema validation (`protocolProperties.type` MUST be `"tls"`)
+    validate_official_cyclonedx_16_cbom(&root);
+
+    let proto = root["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["cryptoProperties"]["assetType"] == "protocol")
+        .expect("protocol component");
+    assert_eq!(proto["name"], "TLS 1.3 / QUIC (quic-pqc.example.com)");
+    assert_eq!(proto["cryptoProperties"]["protocolProperties"]["type"], "tls");
+    assert_eq!(proto["cryptoProperties"]["protocolProperties"]["version"], "1.3");
+
+    let props = proto["properties"].as_array().unwrap();
+    assert!(
+        props
+            .iter()
+            .any(|p| p["name"] == "tls-xray:transport" && p["value"] == "quic"),
+        "QUIC protocol component must carry tls-xray:transport == quic"
+    );
+}
+
+fn build_synthetic_gopclntab(
+    magic: u32,
+    text_start: u64,
+    funcs: &[(&str, u32)],
+) -> Vec<u8> {
+    let ptr_size = 8usize;
+    let header_len = 8 + 8 * ptr_size; // 72 bytes
+    let mut funcnames = Vec::new();
+    let mut name_offsets = Vec::with_capacity(funcs.len());
+    for (name, _) in funcs {
+        name_offsets.push(funcnames.len() as u32);
+        funcnames.extend_from_slice(name.as_bytes());
+        funcnames.push(0);
+    }
+
+    let funcname_off = header_len;
+    let pcln_off = (funcname_off + funcnames.len() + 7) & !7;
+    let ftab_len = funcs.len() * 8 + 8; // nfunc entries + sentinel
+    let mut pcln = vec![0u8; ftab_len];
+    for (idx, ((_, entry_off), &name_off)) in funcs.iter().zip(&name_offsets).enumerate() {
+        let func_struct_off = pcln.len() as u32;
+        pcln.extend_from_slice(&entry_off.to_le_bytes());
+        pcln.extend_from_slice(&(name_off as i32).to_le_bytes());
+        pcln[idx * 8..idx * 8 + 4].copy_from_slice(&entry_off.to_le_bytes());
+        pcln[idx * 8 + 4..idx * 8 + 8].copy_from_slice(&func_struct_off.to_le_bytes());
+    }
+
+    let mut out = vec![0u8; pcln_off + pcln.len()];
+    out[0..4].copy_from_slice(&magic.to_le_bytes());
+    out[4] = 0; // pad1
+    out[5] = 0; // pad2
+    out[6] = 1; // minLC (x86_64)
+    out[7] = ptr_size as u8;
+    out[8..16].copy_from_slice(&(funcs.len() as u64).to_le_bytes());
+    out[16..24].copy_from_slice(&0u64.to_le_bytes()); // nfiles
+    out[24..32].copy_from_slice(&text_start.to_le_bytes());
+    out[32..40].copy_from_slice(&(funcname_off as u64).to_le_bytes());
+    out[64..72].copy_from_slice(&(pcln_off as u64).to_le_bytes());
+    out[funcname_off..funcname_off + funcnames.len()].copy_from_slice(&funcnames);
+    out[pcln_off..pcln_off + pcln.len()].copy_from_slice(&pcln);
+    out
+}
+
+#[test]
+fn test_gopclntab_parser_go118_go120_pie_legacy_rejection_and_fuzz() {
+    use tls_xray::probe::gopclntab::{
+        detect_gopclntab_version, find_go_func_vaddr, GoPclntabVersion,
+    };
+
+    // 1. Go 1.20+ (0xfffffff1) non-PIE with explicit textStart
+    let tab120 = build_synthetic_gopclntab(
+        0xffff_fff1,
+        0x0040_1000,
+        &[
+            ("runtime.main", 0x0000_0100),
+            ("crypto/x509.ParseCertificate", 0x0012_3450),
+            ("crypto/x509.ParseCertificates", 0x0012_4000),
+        ],
+    );
+    assert_eq!(
+        detect_gopclntab_version(&tab120),
+        Some(GoPclntabVersion::Go120Plus)
+    );
+    assert_eq!(
+        find_go_func_vaddr(&tab120, 0x9999_0000, "crypto/x509.ParseCertificate"),
+        Some(0x0052_4450),
+        "must match exact NUL-terminated function name, not ParseCertificates prefix"
+    );
+    assert_eq!(
+        find_go_func_vaddr(&tab120, 0x9999_0000, "crypto/x509.Parse"),
+        None,
+        "prefix-only lookup must not match"
+    );
+
+    // 2. Go 1.18 (0xfffffff0) PIE binary with textStart == 0 -> fallback to .text sh_addr
+    let tab118_pie = build_synthetic_gopclntab(
+        0xffff_fff0,
+        0,
+        &[("crypto/x509.ParseCertificate", 0x0002_0500)],
+    );
+    assert_eq!(
+        detect_gopclntab_version(&tab118_pie),
+        Some(GoPclntabVersion::Go118)
+    );
+    assert_eq!(
+        find_go_func_vaddr(&tab118_pie, 0x0001_0000, "crypto/x509.ParseCertificate"),
+        Some(0x0003_0500),
+        "PIE binary with textStart==0 must fall back to .text sh_addr"
+    );
+
+    // 3. Go 1.16 legacy (0xfffffffa) ABI0 MUST be rejected
+    let tab116 = build_synthetic_gopclntab(
+        0xffff_fffa,
+        0x0040_1000,
+        &[("crypto/x509.ParseCertificate", 0x0000_2000)],
+    );
+    assert_eq!(detect_gopclntab_version(&tab116), None);
+    assert_eq!(
+        find_go_func_vaddr(&tab116, 0x0040_1000, "crypto/x509.ParseCertificate"),
+        None
+    );
+
+    // 4. Truncated & adversarial fuzz inputs must NEVER panic
+    for cut in 0..tab120.len().min(96) {
+        let _ = find_go_func_vaddr(&tab120[..cut], 0x1000, "crypto/x509.ParseCertificate");
+    }
+    let mut bad_nfunc = tab120.clone();
+    bad_nfunc[8..16].copy_from_slice(&999_999u64.to_le_bytes());
+    assert_eq!(
+        find_go_func_vaddr(&bad_nfunc, 0x1000, "crypto/x509.ParseCertificate"),
+        None
+    );
+
+    // 5. CLI QUIC rendering & JSONL export smoke check
+    let mut quic_obs = TlsCryptoObservation {
+        sock_cookie: 0xABCD,
+        transport: Transport::Quic,
+        pid: 42,
+        comm: "curl".to_string(),
+        cgroup_id: 1,
+        container_id: Some("1234567890ab".to_string()),
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+        src_port: 50000,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        dst_port: 443,
+        first_seen_ns: 1,
+        last_seen_ns: 2,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("cloudflare.com".to_string()),
+        alpn: vec!["h3".to_string()],
+        cipher_suite: Some(0x1301),
+        offered_groups: vec![0x11EC],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EC),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: None,
+        cert_source: None,
+        chain_len: 0,
+        cert_verify_ret: None,
+        sc081: None,
+        risk_level: RiskLevel::MediumHybridPartial,
+        risk_reasons: vec![],
+    };
+    quic_obs.recompute_risk();
+    let table = tls_xray::cli::render_observations_table(std::slice::from_ref(&quic_obs));
+    assert!(table.contains("TLS 1.3 (QUIC)"));
+    let jsonl = tls_xray::cli::render_observations_jsonl(std::slice::from_ref(&quic_obs))
+        .expect("render jsonl");
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let parsed: Value = serde_json::from_str(lines[0]).expect("valid JSONL line");
+    assert_eq!(parsed["transport"], "quic");
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2 P1 Regression Tests (P1-2, P1-3, P1-4, P1-7, P1-8, P1-9, P1-10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_p1_2_uprobe_link_registry_cap_and_liveness_eviction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct TrackedLink(Arc<AtomicUsize>);
+    impl Drop for TrackedLink {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut reg: UprobeLinkRegistry<TrackedLink> = UprobeLinkRegistry::new(2, 3);
+    let mut cache = DiscoveryCache::new();
+
+    // 1. Insert 1 system inode and 1 container inode; 3rd inode hits hard cap (2).
+    assert!(reg.insert(
+        (1, 100),
+        PathBuf::from("/usr/lib64/libssl.so.3"),
+        true,
+        vec![TrackedLink(Arc::clone(&dropped))],
+    ));
+    cache.mark_attached((1, 100));
+
+    assert!(reg.insert(
+        (2, 200),
+        PathBuf::from("/proc/500/root/usr/lib/libssl.so.3"),
+        false,
+        vec![
+            TrackedLink(Arc::clone(&dropped)),
+            TrackedLink(Arc::clone(&dropped)),
+        ],
+    ));
+    cache.mark_attached((2, 200));
+
+    assert!(!reg.can_attach(&(3, 300)));
+    assert!(!reg.insert(
+        (3, 300),
+        PathBuf::from("/proc/501/root/usr/lib/libssl.so.3"),
+        false,
+        vec![TrackedLink(Arc::clone(&dropped))],
+    ));
+    assert_eq!(reg.len(), 2);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "rejected link dropped immediately");
+
+    // 2. Miss 2 rounds -> not evicted yet; re-appearing on round 3 resets missed counter.
+    let empty_live = HashSet::new();
+    assert!(reg.record_scan_round(&empty_live).is_empty());
+    assert!(reg.record_scan_round(&empty_live).is_empty());
+    let mut live_with_container = HashSet::new();
+    live_with_container.insert((2, 200));
+    assert!(reg.record_scan_round(&live_with_container).is_empty());
+    assert!(reg.contains(&(2, 200)));
+
+    // 3. Miss 3 consecutive rounds -> container inode evicted and its 2 links dropped;
+    //    system inode (1, 100) stays pinned forever.
+    assert!(reg.record_scan_round(&empty_live).is_empty());
+    assert!(reg.record_scan_round(&empty_live).is_empty());
+    let evicted = reg.record_scan_round(&empty_live);
+    assert_eq!(evicted, vec![(2, 200)]);
+    assert_eq!(dropped.load(Ordering::SeqCst), 3, "2 evicted links dropped");
+    assert!(reg.contains(&(1, 100)), "system library must not be evicted");
+    assert!(!reg.contains(&(2, 200)));
+
+    cache.evict_inodes(&evicted, &empty_live);
+    assert!(!cache.attached_inodes.contains(&(2, 200)));
+    assert!(cache.attached_inodes.contains(&(1, 100)));
+    assert!(reg.can_attach(&(3, 300)), "capacity freed after eviction");
+}
+
+#[test]
+fn test_p1_3_quic_retry_variable_length_and_same_5tuple_second_connection() {
+    // 1. QUIC Retry with variable-length ClientHello (pre-Retry CH is LONGER than post-Retry CH!)
+    let dcid_initial = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let dcid_retry = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8];
+    let scid_retry = [0x10, 0x20, 0x30, 0x40];
+
+    let ch_pre_retry = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "pre-retry-longer-host.example.com",
+            &["h3"],
+            &[0x1302, 0x1301],
+            &[TLS_VERSION_1_3],
+            &[0x11EC, 0x001D],
+            &[(0x11EC, 1216)],
+            true,
+        ),
+    );
+    let ch_post_retry = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "post-retry.example.com",
+            &["h3"],
+            &[0x1301],
+            &[TLS_VERSION_1_3],
+            &[0x11EC, 0x001D],
+            &[(0x001D, 32)],
+            false,
+        ),
+    );
+    assert!(
+        ch_pre_retry.len() > ch_post_retry.len() + 500,
+        "post-Retry CH must be significantly shorter than pre-Retry CH to test CRYPTO offset reset"
+    );
+    let sh_retry = wrap_handshake_msg(
+        0x02,
+        &build_server_hello_body(false, 0x1301, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
+    );
+
+    let pkt_pre = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid_initial,
+        &dcid_initial,
+        &scid_retry,
+        &[],
+        0,
+        2,
+        &build_crypto_frame(0, &ch_pre_retry[..800]),
+    );
+    let pkt_post = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid_retry,
+        &dcid_retry,
+        &scid_retry,
+        b"retry-token-9000",
+        1,
+        2,
+        &build_crypto_frame(0, &ch_post_retry),
+    );
+    let pkt_srv_retry = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &dcid_retry,
+        &scid_retry,
+        &[0x55, 0x66],
+        &[],
+        0,
+        2,
+        &build_crypto_frame(0, &sh_retry),
+    );
+
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(10_000, 0x7001, 7000, EventKind::QuicTx, pkt_pre));
+    corr.ingest(make_event(11_000, 0x7001, 7000, EventKind::QuicTx, pkt_post));
+    corr.ingest(make_event(12_000, 0x7001, 7000, EventKind::QuicRx, pkt_srv_retry));
+
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1, "Retry must reuse same connection");
+    assert_eq!(obs[0].sni.as_deref(), Some("post-retry.example.com"));
+    assert_eq!(obs[0].cipher_suite, Some(0x1301));
+    assert_eq!(obs[0].negotiated_group, Some(0x11EC));
+
+    // 2. Second new QUIC connection on the EXACT SAME unconnected UDP 5-tuple with a new DCID
+    let dcid_conn1 = [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11];
+    let scid_conn1 = [0xaa, 0x01, 0x02, 0x03];
+    let dcid_conn2 = [0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22];
+    let scid_conn2 = [0xbb, 0x01, 0x02, 0x03];
+
+    let ch1 = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "first-conn.quic.example",
+            &["h3"],
+            &[0x1302],
+            &[TLS_VERSION_1_3],
+            &[0x11EC],
+            &[(0x001D, 32)],
+            false,
+        ),
+    );
+    let sh1 = wrap_handshake_msg(
+        0x02,
+        &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 32))),
+    );
+    let ch2 = wrap_handshake_msg(
+        0x01,
+        &build_client_hello_body(
+            "second-conn.quic.example",
+            &["h3"],
+            &[0x1301],
+            &[TLS_VERSION_1_3],
+            &[0x001D],
+            &[(0x001D, 32)],
+            false,
+        ),
+    );
+    let sh2 = wrap_handshake_msg(
+        0x02,
+        &build_server_hello_body(false, 0x1301, Some(TLS_VERSION_1_3), Some((0x001D, 32))),
+    );
+
+    let mk_unconn = |ts: u64, kind: EventKind, payload: Vec<u8>| {
+        let mut ev = make_event(ts, 0x7002, 7001, kind, payload);
+        ev.flags = FLAG_UDP_UNCONNECTED;
+        ev
+    };
+
+    let mut corr2 = Correlator::new();
+    corr2.ingest(mk_unconn(
+        20_000,
+        EventKind::QuicTx,
+        build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Client,
+            &dcid_conn1,
+            &dcid_conn1,
+            &scid_conn1,
+            &[],
+            0,
+            2,
+            &build_crypto_frame(0, &ch1),
+        ),
+    ));
+    corr2.ingest(mk_unconn(
+        21_000,
+        EventKind::QuicRx,
+        build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Server,
+            &dcid_conn1,
+            &scid_conn1,
+            &[0x91, 0x92],
+            &[],
+            0,
+            2,
+            &build_crypto_frame(0, &sh1),
+        ),
+    ));
+    corr2.ingest(mk_unconn(
+        30_000,
+        EventKind::QuicTx,
+        build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Client,
+            &dcid_conn2,
+            &dcid_conn2,
+            &scid_conn2,
+            &[],
+            0,
+            2,
+            &build_crypto_frame(0, &ch2),
+        ),
+    ));
+    corr2.ingest(mk_unconn(
+        31_000,
+        EventKind::QuicRx,
+        build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Server,
+            &dcid_conn2,
+            &scid_conn2,
+            &[0x93, 0x94],
+            &[],
+            0,
+            2,
+            &build_crypto_frame(0, &sh2),
+        ),
+    ));
+
+    let obs2 = corr2.observations();
+    assert_eq!(obs2.len(), 2, "second new QUIC connection on same 5-tuple must be distinct");
+    assert_eq!(obs2[0].sni.as_deref(), Some("first-conn.quic.example"));
+    assert_eq!(obs2[0].negotiated_group, Some(0x11EC));
+    assert_eq!(obs2[1].sni.as_deref(), Some("second-conn.quic.example"));
+    assert_eq!(obs2[1].negotiated_group, Some(0x001D));
+}
+
+#[test]
+fn test_p1_4_quic_crypto_buffer_coalesce_cap_unauth_reject_and_early_cache_cap() {
+    // 1. QuicCryptoBuffer coalesces adjacent and overlapping intervals & enforces segment cap (64)
+    let mut buf = QuicCryptoBuffer::new();
+    assert!(buf.insert(10, b"AAAA").is_empty());
+    assert!(buf.insert(14, b"BBBB").is_empty()); // adjacent -> coalesces into [10..18]
+    assert_eq!(buf.segment_count(), 1);
+    assert_eq!(buf.buffered_bytes(), 8);
+    assert!(buf.insert(12, b"XXYYZZ").is_empty()); // overlapping -> coalesces into [10..18]
+    assert_eq!(buf.segment_count(), 1);
+    assert_eq!(buf.buffered_bytes(), 8);
+    assert!(buf.insert(16, b"CCCC").is_empty()); // extends right -> [10..20]
+    assert_eq!(buf.segment_count(), 1);
+    assert_eq!(buf.buffered_bytes(), 10);
+
+    // Fill 100 disjoint 1-byte segments -> must cap strictly at MAX_QUIC_CRYPTO_SEGMENTS (64)
+    for i in 0..100u64 {
+        let off = 100 + i * 3;
+        assert!(buf.insert(off, b"z").is_empty());
+    }
+    assert_eq!(buf.segment_count(), MAX_QUIC_CRYPTO_SEGMENTS);
+
+    // Draining offset 0..10 flushes the coalesced [10..20] block cleanly
+    let drained = buf.insert(0, b"0123456789");
+    assert_eq!(drained.len(), 20);
+    assert_eq!(&drained[..10], b"0123456789");
+
+    // 2. Unauthenticated/forged Client Initial packets MUST NOT allocate ConnectionState,
+    //    and early/forged Server Initial cache is strictly capped at MAX_EARLY_QUIC_PACKETS (256).
+    let mut corr = Correlator::new();
+    for i in 0..320u64 {
+        let dcid = i.to_be_bytes();
+        let scid = (i + 1000).to_be_bytes();
+        // Construct a syntactically valid QUIC v1 Initial header with garbage ciphertext/AEAD tag
+        let mut forged = vec![0xc3, 0x00, 0x00, 0x00, 0x01, 8];
+        forged.extend_from_slice(&dcid);
+        forged.push(8);
+        forged.extend_from_slice(&scid);
+        forged.push(0); // token_len = 0
+        forged.push(40); // length = 40 (>= 20)
+        forged.extend(std::iter::repeat_n(0xab, 40));
+        corr.ingest(make_event(1000 + i, 0x8000 + i, 8000, EventKind::QuicTx, forged));
+    }
+    assert_eq!(
+        corr.active_count(),
+        0,
+        "forged/unauthenticated QUIC Initial packets must never create ConnectionState"
+    );
+    assert_eq!(
+        corr.early_quic_cache_len(),
+        MAX_EARLY_QUIC_PACKETS,
+        "early QUIC packet cache must be strictly bounded at 256 FIFO slots"
+    );
+}
+
+#[test]
+fn test_p1_7_memory_bio_ssl_ptr_conflict_bare_ip_and_intermediate_ca_chain() {
+    let mut corr = Correlator::new();
+
+    // Connection A: SNI = alpha.example.com, ssl_ptr = 0xAAA1
+    let ch_a = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "alpha.example.com",
+                &["h2"],
+                &[0x1301],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 32)],
+                false,
+            ),
+        ),
+    );
+    let mut ev_a = make_event(1_000_000, 0x9101, 9100, EventKind::TlsTx, ch_a);
+    ev_a.ssl_ptr = 0xAAA1;
+    corr.ingest(ev_a);
+
+    // 1. Hard reject ssl_ptr mismatch: orphan cert with ssl_ptr = 0xBBB2 must NOT attach to conn A (0xAAA1)
+    let cert_alpha = generate_test_cert_der("alpha.example.com", &["alpha.example.com"], &[], false);
+    let mut ev_conflict = make_event(1_001_000, 0, 9100, EventKind::X509Der, cert_alpha.clone());
+    ev_conflict.ssl_ptr = 0xBBB2;
+    corr.ingest(ev_conflict);
+    let obs_after_conflict = corr.observations();
+    assert!(
+        obs_after_conflict[0].leaf_cert.is_none(),
+        "non-zero mismatched ssl_ptr must be hard rejected even if SNI matches"
+    );
+
+    // 2. Bare-IP connection (no SNI): dst_ip = 198.51.100.10 must match cert with SAN IP 198.51.100.10
+    //    and reject cert with SAN IP 203.0.113.99
+    let mut body_no_sni = Vec::new();
+    body_no_sni.extend_from_slice(&0x0303u16.to_be_bytes());
+    body_no_sni.extend_from_slice(&[0x11u8; 32]);
+    body_no_sni.push(0);
+    body_no_sni.extend_from_slice(&2u16.to_be_bytes());
+    body_no_sni.extend_from_slice(&0x1301u16.to_be_bytes());
+    body_no_sni.push(1);
+    body_no_sni.push(0);
+    let mut exts = Vec::new();
+    exts.extend_from_slice(&build_supported_groups_ext(&[0x11EC]));
+    exts.extend_from_slice(&build_client_supported_versions_ext(&[TLS_VERSION_1_3]));
+    exts.extend_from_slice(&build_client_key_share_ext(&[(0x11EC, 32)]));
+    body_no_sni.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body_no_sni.extend_from_slice(&exts);
+    let ch_bare_ip = wrap_tls_record(0x16, 0x0301, &wrap_handshake_msg(0x01, &body_no_sni));
+
+    let mut ev_ip = make_event(2_000_000, 0x9102, 9101, EventKind::TlsTx, ch_bare_ip);
+    ev_ip.ssl_ptr = 0;
+    ev_ip.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)));
+    corr.ingest(ev_ip);
+
+    let wrong_ip_cert = generate_test_cert_der(
+        "wrong-ip",
+        &[],
+        &[IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99))],
+        false,
+    );
+    let mut ev_wrong_ip = make_event(2_001_000, 0, 9101, EventKind::X509Der, wrong_ip_cert);
+    ev_wrong_ip.ssl_ptr = 0;
+    corr.ingest(ev_wrong_ip);
+
+    let bare_obs = corr
+        .observations()
+        .into_iter()
+        .find(|o| o.sock_cookie == 0x9102)
+        .expect("bare-ip conn");
+    assert!(
+        bare_obs.leaf_cert.is_none(),
+        "bare-IP connection must reject certificate whose san_ips does not contain dst_ip"
+    );
+
+    let right_ip_cert = generate_test_cert_der(
+        "right-ip",
+        &[],
+        &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))],
+        false,
+    );
+    let mut ev_right_ip = make_event(2_002_000, 0, 9101, EventKind::X509Der, right_ip_cert);
+    ev_right_ip.ssl_ptr = 0;
+    corr.ingest(ev_right_ip);
+
+    let bare_obs2 = corr
+        .observations()
+        .into_iter()
+        .find(|o| o.sock_cookie == 0x9102)
+        .expect("bare-ip conn");
+    assert_eq!(
+        bare_obs2.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("right-ip")
+    );
+
+    // 3. Intermediate CA matching: must attach ONLY to connection whose leaf has issuer_dn == ca.subject_dn
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Alpha Intermediate CA");
+    let ca_key = rcgen::KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca self-signed");
+
+    // Sign a leaf for conn1 with ca_cert
+    let mut leaf1_params =
+        rcgen::CertificateParams::new(vec!["chain1.example.com".to_string()]).expect("leaf1");
+    leaf1_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "chain1.example.com");
+    let leaf1_key = rcgen::KeyPair::generate().expect("leaf1 key");
+    let leaf1_cert = leaf1_params
+        .signed_by(&leaf1_key, &ca_cert, &ca_key)
+        .expect("signed leaf1");
+
+    // Create a second non-self-signed intermediate CA signed by an unrelated root CA
+    let mut root_params = rcgen::CertificateParams::default();
+    root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    root_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Root CA");
+    let root_key = rcgen::KeyPair::generate().expect("root key");
+    let root_cert = root_params.self_signed(&root_key).expect("root");
+
+    let mut inter_params = rcgen::CertificateParams::default();
+    inter_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    inter_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Alpha Intermediate CA");
+    let inter_key = rcgen::KeyPair::generate().expect("inter key");
+    let inter_cert = inter_params
+        .signed_by(&inter_key, &root_cert, &root_key)
+        .expect("inter signed by root");
+
+    let mut corr_ca = Correlator::new();
+    let ch_c1 = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "chain1.example.com",
+                &["h2"],
+                &[0x1301],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 32)],
+                false,
+            ),
+        ),
+    );
+    let ch_c2 = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "other.example.com",
+                &["h2"],
+                &[0x1301],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 32)],
+                false,
+            ),
+        ),
+    );
+    let mut ev1 = make_event(3_000_000, 0x9201, 9200, EventKind::TlsTx, ch_c1);
+    ev1.ssl_ptr = 0;
+    let mut ev2 = make_event(3_000_500, 0x9202, 9200, EventKind::TlsTx, ch_c2);
+    ev2.ssl_ptr = 0;
+    corr_ca.ingest(ev1);
+    corr_ca.ingest(ev2);
+
+    // Attach leaf1 to chain1.example.com
+    let mut ev_leaf1 = make_event(
+        3_001_000,
+        0,
+        9200,
+        EventKind::X509Der,
+        leaf1_cert.der().to_vec(),
+    );
+    ev_leaf1.ssl_ptr = 0;
+    ev_leaf1.cert_source = CertSource::GoX509;
+    corr_ca.ingest(ev_leaf1);
+
+    // Emit intermediate CA (timestamp closer to ev2 than ev1!) -> MUST still attach ONLY to ev1 via issuer_dn!
+    let mut ev_inter = make_event(
+        3_000_600,
+        0,
+        9200,
+        EventKind::X509Der,
+        inter_cert.der().to_vec(),
+    );
+    ev_inter.ssl_ptr = 0;
+    ev_inter.cert_source = CertSource::GoX509;
+    corr_ca.ingest(ev_inter);
+
+    let obs_ca = corr_ca.observations();
+    let o1 = obs_ca.iter().find(|o| o.sock_cookie == 0x9201).expect("o1");
+    let o2 = obs_ca.iter().find(|o| o.sock_cookie == 0x9202).expect("o2");
+    assert_eq!(o1.chain_len, 2, "intermediate CA must attach to owning chain1 connection");
+    assert_eq!(o2.chain_len, 0, "intermediate CA must NOT bleed into unrelated same-PID connection");
+}
+
+#[test]
+fn test_p1_8_write_cbom_atomic_tmp_paths_and_replacement() {
+    let pid = std::process::id();
+    assert_eq!(
+        atomic_tmp_path(Path::new("cbom")),
+        PathBuf::from(format!("cbom.tmp.{pid}"))
+    );
+    assert_eq!(
+        atomic_tmp_path(Path::new("prod.2026.cbom.json")),
+        PathBuf::from(format!("prod.2026.cbom.json.tmp.{pid}"))
+    );
+    assert_ne!(
+        atomic_tmp_path(Path::new("report.json")),
+        atomic_tmp_path(Path::new("report.cbom")),
+        "same prefix with different extensions must never collide"
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!("tls_xray_p1_8_test_{pid}"));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    for fname in ["cbom_noext", "multi.dot.cbom.json", "same.json", "same.cbom"] {
+        let p = tmp_dir.join(fname);
+        // First write
+        write_cbom_atomic(&p, &[]).expect("initial atomic write");
+        assert!(p.exists());
+        assert!(!atomic_tmp_path(&p).exists(), "no stale tmp file left behind");
+        // Second write (atomic replacement over existing file)
+        write_cbom_atomic(&p, &[]).expect("replacement atomic write");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).expect("read written CBOM"))
+                .expect("valid JSON");
+        assert_eq!(parsed["bomFormat"], "CycloneDX");
+        assert_eq!(parsed["specVersion"], "1.6");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_p1_9_quantum_safe_requires_both_sig_and_pubkey_pqc() {
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let cert_pqc_sig_classical_pk = ParsedCertificate {
+        sha256_fingerprint: "11".repeat(32),
+        subject_dn: "CN=hybrid-cert.example.com".to_string(),
+        subject_cn: Some("hybrid-cert.example.com".to_string()),
+        issuer_dn: "CN=PQC Issuing CA".to_string(),
+        issuer_cn: Some("PQC Issuing CA".to_string()),
+        san_dns: vec!["hybrid-cert.example.com".to_string()],
+        san_ips: vec![],
+        not_before: now - Duration::days(1),
+        not_after: now + Duration::days(30),
+        is_ca: false,
+        sig_alg_oid: "2.16.840.1.101.3.4.3.18".to_string(),
+        sig_alg_name: "ML-DSA-65".to_string(),
+        sig_alg_is_pqc: true,
+        sig_alg_is_weak: false,
+        sig_alg_quantum_level: 3,
+        pubkey_oid: "1.2.840.10045.2.1".to_string(),
+        pubkey_alg_name: "ECDSA-P-256".to_string(),
+        pubkey_bits: Some(256),
+        pubkey_is_pqc: false,
+        pubkey_is_weak: false,
+        pubkey_quantum_level: 0,
+        der_len: 1200,
+    };
+    let sc = evaluate_sc081(&cert_pqc_sig_classical_pk, CertSource::PeerD2i, 0, now);
+
+    let obs_partial = TlsCryptoObservation {
+        sock_cookie: 0x9901,
+        transport: Transport::Tcp,
+        pid: 9900,
+        comm: "openssl".to_string(),
+        cgroup_id: 1,
+        container_id: None,
+        pod_uid: None,
+        src_ip: None,
+        src_port: 12345,
+        dst_ip: None,
+        dst_port: 443,
+        first_seen_ns: 1,
+        last_seen_ns: 2,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("hybrid-cert.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x11EC],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EC),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        leaf_cert: Some(cert_pqc_sig_classical_pk.clone()),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        sc081: Some(sc),
+        risk_level: RiskLevel::QuantumSafe,
+        risk_reasons: vec![],
+    };
+
+    let (lvl_partial, reasons_partial) = evaluate_risk(&obs_partial);
+    assert_eq!(lvl_partial, RiskLevel::MediumHybridPartial);
+    assert!(reasons_partial.iter().any(|r| r.contains("public key")));
+    assert_eq!(
+        classify_risk_level_ref(
+            obs_partial.tls_version,
+            obs_partial.cipher_suite,
+            obs_partial.negotiated_group,
+            obs_partial.pqc_downgrade,
+            obs_partial.draft_pqc,
+            obs_partial.leaf_cert.as_ref(),
+            obs_partial.cert_source,
+            obs_partial.cert_verify_ret,
+            obs_partial.sc081.as_ref(),
+        ),
+        RiskLevel::MediumHybridPartial
+    );
+
+    let mut obs_full = obs_partial;
+    if let Some(ref mut c) = obs_full.leaf_cert {
+        c.pubkey_oid = "2.16.840.1.101.3.4.3.18".to_string();
+        c.pubkey_alg_name = "ML-DSA-65".to_string();
+        c.pubkey_is_pqc = true;
+        c.pubkey_quantum_level = 3;
+    }
+    let (lvl_full, _) = evaluate_risk(&obs_full);
+    assert_eq!(lvl_full, RiskLevel::QuantumSafe);
+    assert_eq!(
+        classify_risk_level_ref(
+            obs_full.tls_version,
+            obs_full.cipher_suite,
+            obs_full.negotiated_group,
+            obs_full.pqc_downgrade,
+            obs_full.draft_pqc,
+            obs_full.leaf_cert.as_ref(),
+            obs_full.cert_source,
+            obs_full.cert_verify_ret,
+            obs_full.sc081.as_ref(),
+        ),
+        RiskLevel::QuantumSafe
+    );
+}
+
+#[test]
+fn test_p1_10_discovery_tls_lib_whitelist_and_negatives() {
+    let positives = [
+        "libssl.so",
+        "libssl.so.3",
+        "libssl.so.1.1",
+        "libcrypto.so",
+        "libcrypto.so.3",
+        "libssl-3f9b2a1c.so.3",
+        "libssl-1_1.so",
+        "libcrypto-deadbeef.so.3",
+        "libboringssl.so",
+        "libboringssl.so.0",
+        "libboringssl-1.2.so",
+        "libaws-lc.so",
+        "libaws-lc.so.1",
+        "libaws-lc-crypto.so.1",
+        "libnetty_tcnative_linux_x86_64.so",
+        "libnetty_tcnative_openssl_static_linux_aarch_64.so.2",
+        "_ssl.cpython-312-x86_64-linux-gnu.so",
+        "_ssl.cpython-313-aarch64-linux-gnu.so",
+    ];
+    for name in positives {
+        assert!(is_tls_lib_name(name), "expected positive match for {name}");
+        assert!(is_tls_lib_filename(Path::new(&format!("/usr/lib/{name}"))));
+    }
+
+    let negatives = [
+        "libc.so.6",
+        "libssl.a",
+        "libssl-foo.txt",
+        "libssl2.so",
+        "libcrypto_custom.so",
+        "libboringssl_unrelated.so",
+        "libaws_lc.so",
+        "not_libssl.so",
+        "_ssl.py",
+        "_ssl.cpython-312.pyc",
+        "libnetty_tcnative_.so",
+    ];
+    for name in negatives {
+        assert!(!is_tls_lib_name(name), "expected negative match for {name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P2 Regression Tests (P2-2 .. P2-6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_p2_2_elf_host_arch_endian_validation_and_read_budget() {
+    let make_ehdr = |class: u8, data: u8, machine: u16| -> [u8; 64] {
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(b"\x7fELF");
+        hdr[4] = class;
+        hdr[5] = data;
+        let mb = if data == 1 {
+            machine.to_le_bytes()
+        } else {
+            machine.to_be_bytes()
+        };
+        hdr[18] = mb[0];
+        hdr[19] = mb[1];
+        hdr
+    };
+
+    // Valid x86_64 LE and aarch64 LE headers pass matching hosts
+    assert!(validate_elf_host_header(
+        &make_ehdr(2, 1, ELF_MACHINE_X86_64),
+        ELF_MACHINE_X86_64,
+        true
+    )
+    .is_ok());
+    assert!(validate_elf_host_header(
+        &make_ehdr(2, 1, ELF_MACHINE_AARCH64),
+        ELF_MACHINE_AARCH64,
+        true
+    )
+    .is_ok());
+
+    // Architecture mismatch rejected (aarch64 binary on x86_64 host)
+    assert!(validate_elf_host_header(
+        &make_ehdr(2, 1, ELF_MACHINE_AARCH64),
+        ELF_MACHINE_X86_64,
+        true
+    )
+    .is_err());
+    // Big-endian mismatch rejected on little-endian host
+    assert!(validate_elf_host_header(
+        &make_ehdr(2, 2, ELF_MACHINE_X86_64),
+        ELF_MACHINE_X86_64,
+        true
+    )
+    .is_err());
+    // 32-bit ELF rejected
+    assert!(validate_elf_host_header(
+        &make_ehdr(1, 1, ELF_MACHINE_X86_64),
+        ELF_MACHINE_X86_64,
+        true
+    )
+    .is_err());
+
+    // Cumulative read budget prevents ~96 MiB multi-section OOM
+    let mut budget = ElfReadBudget::new(MAX_ELF_TOTAL_READ_BYTES);
+    assert!(budget.consume(24 * 1024 * 1024).is_ok());
+    assert!(budget.consume(20 * 1024 * 1024).is_ok());
+    assert!(
+        budget.consume(8 * 1024 * 1024).is_err(),
+        "cumulative ELF reads > 48 MiB must be rejected"
+    );
+    assert!(budget.remaining() == 4 * 1024 * 1024);
+}
+
+#[test]
+fn test_p2_3_orphan_pid_bucketing_and_metrics_slowloris_resilience() {
+    // Part A: High orphan volume across many PIDs still matches target PID cleanly & stays bounded
+    let mut corr = Correlator::new();
+    let mut leaf_params =
+        rcgen::CertificateParams::new(vec!["bucket-target.example.com".to_string()]).unwrap();
+    leaf_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "bucket-target.example.com");
+    let leaf_kp = rcgen::KeyPair::generate().unwrap();
+    let leaf_der = leaf_params.self_signed(&leaf_kp).unwrap().der().to_vec();
+
+    // Flood 600 unrelated orphans across 200 distinct PIDs
+    for i in 0u32..600 {
+        let mut ev = make_event(
+            10_000_000 + i as u64,
+            0,
+            20_000 + (i % 200),
+            EventKind::X509Verify,
+            vec![],
+        );
+        ev.verify_ret = 1;
+        corr.ingest(ev);
+    }
+    assert_eq!(corr.pending_orphan_count(), 600);
+
+    // Push target PID orphan DER before ClientHello arrives
+    let mut ev_der = make_event(10_001_000, 0, 55_555, EventKind::X509Der, leaf_der);
+    ev_der.cert_source = CertSource::GoX509;
+    corr.ingest(ev_der);
+    assert_eq!(corr.pending_orphan_count(), 601);
+
+    let ch = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "bucket-target.example.com",
+                &["h2"],
+                &[0x1301],
+                &[TLS_VERSION_1_3],
+                &[0x11EC],
+                &[(0x11EC, 32)],
+                false,
+            ),
+        ),
+    );
+    corr.ingest(make_event(10_001_500, 0xABCD_5555, 55_555, EventKind::TlsTx, ch));
+    assert_eq!(corr.pending_orphan_count(), 600);
+
+    let target_obs = corr
+        .observations()
+        .into_iter()
+        .find(|o| o.sock_cookie == 0xABCD_5555)
+        .expect("target conn");
+    assert_eq!(
+        target_obs.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("bucket-target.example.com")
+    );
+
+    // Part B: 4 concurrent slowloris connections must NOT block /healthz or /metrics
+    let srv = MetricsServer::start("127.0.0.1:0".parse().unwrap()).expect("start metrics server");
+    let addr = srv.local_addr();
+    let _slow_conns: Vec<TcpStream> = (0..4)
+        .map(|_| {
+            let s = TcpStream::connect(addr).expect("connect slowloris");
+            s.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
+            s
+        })
+        .collect();
+
+    let start = std::time::Instant::now();
+    let mut fast = TcpStream::connect(addr).expect("connect healthz");
+    fast.set_read_timeout(Some(StdDuration::from_secs(1))).unwrap();
+    fast.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    fast.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected /healthz response: {resp}");
+    assert!(
+        start.elapsed() < StdDuration::from_millis(450),
+        "/healthz was blocked by slowloris connections ({:?})",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn test_p2_4_cyclonedx_16_quantum_levels_rcm_and_ecdsa_curve() {
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let mut ec_params =
+        rcgen::CertificateParams::new(vec!["ecdsa-rcm.example.com".to_string()]).unwrap();
+    ec_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "ecdsa-rcm.example.com");
+    ec_params.not_before = rcgen::date_time_ymd(2026, 5, 25);
+    ec_params.not_after = rcgen::date_time_ymd(2026, 7, 1);
+    let ec_kp = rcgen::KeyPair::generate().unwrap();
+    let ecdsa_der = ec_params.self_signed(&ec_kp).unwrap().der().to_vec();
+    let ecdsa_cert = parse_x509_der(&ecdsa_der).expect("parse ECDSA P-256 cert");
+    assert_eq!(ecdsa_cert.pubkey_alg_name, "ECDSA-P-256");
+
+    let sc = evaluate_sc081(&ecdsa_cert, CertSource::PeerD2i, 0, now);
+    let make_obs = |cookie: u64, cipher_suite: u16| -> TlsCryptoObservation {
+        let mut obs = TlsCryptoObservation {
+            sock_cookie: cookie,
+            transport: Transport::Tcp,
+            pid: 4242,
+            comm: "curl".to_string(),
+            cgroup_id: 1,
+            container_id: None,
+            pod_uid: None,
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            src_port: 50000,
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+            dst_port: 443,
+            first_seen_ns: 1,
+            last_seen_ns: 2,
+            tls_version: Some(TLS_VERSION_1_3),
+            sni: Some("ecdsa-rcm.example.com".to_string()),
+            alpn: vec!["h2".to_string()],
+            cipher_suite: Some(cipher_suite),
+            offered_groups: vec![0x11EC],
+            key_share_groups: vec![0x11EC],
+            offered_signature_algorithms: vec![0x0403, 0x0905],
+            offered_pqc_signature_algorithms: vec!["ML-DSA-65".to_string()],
+            negotiated_group: Some(0x11EC),
+            hrr_triggered: false,
+            hrr_requested_group: None,
+            pqc_downgrade: false,
+            draft_pqc: false,
+            leaf_cert: Some(ecdsa_cert.clone()),
+            cert_source: Some(CertSource::PeerD2i),
+            chain_len: 1,
+            cert_verify_ret: Some(1),
+            sc081: Some(sc),
+            risk_level: RiskLevel::MediumHybridPartial,
+            risk_reasons: vec![],
+        };
+        obs.recompute_risk();
+        obs
+    };
+
+    // Include AES-256-GCM+SHA-384 (0x1302) AND ChaCha20-Poly1305+SHA-256 (0x1303)
+    let obs_list = vec![make_obs(0x4001, 0x1302), make_obs(0x4002, 0x1303)];
+    let json = export_cbom_json(&obs_list).expect("export CBOM");
+    let root: Value = serde_json::from_str(&json).expect("valid JSON");
+
+    // 100% official OWASP CycloneDX 1.6 full schema validation
+    validate_official_cyclonedx_16_cbom(&root);
+
+    let comps = root["components"].as_array().expect("components");
+    let find_comp = |name: &str| {
+        comps
+            .iter()
+            .find(|c| c["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing component {name}"))
+    };
+
+    assert_eq!(
+        find_comp("AES-256-GCM")["cryptoProperties"]["algorithmProperties"]
+            ["nistQuantumSecurityLevel"]
+            .as_u64(),
+        Some(5)
+    );
+    assert_eq!(
+        find_comp("ChaCha20-Poly1305")["cryptoProperties"]["algorithmProperties"]
+            ["nistQuantumSecurityLevel"]
+            .as_u64(),
+        Some(5)
+    );
+    assert_eq!(
+        find_comp("SHA-384")["cryptoProperties"]["algorithmProperties"]
+            ["nistQuantumSecurityLevel"]
+            .as_u64(),
+        Some(4)
+    );
+
+    // ECDSA public-key algorithm must carry standard CycloneDX curve = "secp256r1"
+    let pk_alg = find_comp("ECDSA-P-256");
+    assert_eq!(
+        pk_alg["cryptoProperties"]["algorithmProperties"]["curve"].as_str(),
+        Some("secp256r1")
+    );
+
+    // Certificate `subjectPublicKeyRef` must point to a `related-crypto-material` component
+    let cert_comp = comps
+        .iter()
+        .find(|c| c["cryptoProperties"]["assetType"] == "certificate")
+        .expect("certificate component");
+    let spk_ref = cert_comp["cryptoProperties"]["certificateProperties"]["subjectPublicKeyRef"]
+        .as_str()
+        .expect("subjectPublicKeyRef");
+    let rcm_comp = comps
+        .iter()
+        .find(|c| c["bom-ref"].as_str() == Some(spk_ref))
+        .expect("related-crypto-material component referenced by subjectPublicKeyRef");
+    assert_eq!(
+        rcm_comp["cryptoProperties"]["assetType"].as_str(),
+        Some("related-crypto-material")
+    );
+    assert_eq!(
+        rcm_comp["cryptoProperties"]["relatedCryptoMaterialProperties"]["type"].as_str(),
+        Some("public-key")
+    );
+    assert_eq!(
+        rcm_comp["cryptoProperties"]["relatedCryptoMaterialProperties"]["algorithmRef"].as_str(),
+        pk_alg["bom-ref"].as_str()
+    );
+}
+
+#[test]
+fn test_p2_5_client_hello_pqc_signature_schemes_mldsa() {
+    assert!(is_pqc_signature_scheme(0x0904));
+    assert!(is_pqc_signature_scheme(0x0905));
+    assert!(is_pqc_signature_scheme(0x0906));
+    assert!(!is_pqc_signature_scheme(0x0403));
+    assert_eq!(lookup_signature_scheme(0x0904).unwrap().name, "ML-DSA-44");
+    assert_eq!(lookup_signature_scheme(0x0905).unwrap().name, "ML-DSA-65");
+    assert_eq!(lookup_signature_scheme(0x0906).unwrap().name, "ML-DSA-87");
+    assert_eq!(signature_scheme_display(0x0906), "ML-DSA-87");
+
+    // Build ClientHello with signature_algorithms extension (0x000d) advertising ML-DSA-44/65/87
+    let mut ch_body = build_client_hello_body(
+        "mldsa-sig.example.com",
+        &["h2"],
+        &[0x1302],
+        &[TLS_VERSION_1_3],
+        &[0x11EC],
+        &[(0x11EC, 32)],
+        false,
+    );
+    // Append signature_algorithms extension (type 0x000d) into the existing extensions block
+    let schemes: [u16; 4] = [0x0403, 0x0904, 0x0905, 0x0906];
+    let mut sig_ext = Vec::new();
+    sig_ext.extend_from_slice(&0x000du16.to_be_bytes());
+    let list_len = (schemes.len() * 2) as u16;
+    sig_ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+    sig_ext.extend_from_slice(&list_len.to_be_bytes());
+    for s in schemes {
+        sig_ext.extend_from_slice(&s.to_be_bytes());
+    }
+    // Locate extensions length field at end of ClientHello fixed fields
+    let mut pos = 2 + 32; // version + random
+    let sid_len = ch_body[pos] as usize;
+    pos += 1 + sid_len;
+    let cs_len = u16::from_be_bytes([ch_body[pos], ch_body[pos + 1]]) as usize;
+    pos += 2 + cs_len;
+    let comp_len = ch_body[pos] as usize;
+    pos += 1 + comp_len;
+    let old_ext_len = u16::from_be_bytes([ch_body[pos], ch_body[pos + 1]]);
+    let new_ext_len = old_ext_len + sig_ext.len() as u16;
+    ch_body[pos..pos + 2].copy_from_slice(&new_ext_len.to_be_bytes());
+    ch_body.extend_from_slice(&sig_ext);
+
+    let ch_rec = wrap_tls_record(0x16, 0x0301, &wrap_handshake_msg(0x01, &ch_body));
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(1_000, 0x7777, 777, EventKind::TlsTx, ch_rec));
+
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(
+        obs[0].offered_signature_algorithms,
+        vec![0x0403, 0x0904, 0x0905, 0x0906]
+    );
+    assert_eq!(
+        obs[0].offered_pqc_signature_algorithms,
+        vec!["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]
+    );
+}
+
+#[test]
+fn test_p2_6_correlator_metrics_parity_invalid_dates_and_tick_eviction() {
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let mut corr = Correlator::new().with_ttls(5_000, 10_000);
+
+    // 1. Verify-only connection (cert_verify_ret present, no handshake/cert) must be counted in BOTH
+    let mut ev_vfy = make_event(1_000, 0x6001, 600, EventKind::X509Verify, vec![]);
+    ev_vfy.verify_ret = 0;
+    corr.ingest(ev_vfy);
+
+    // 2. Certificate with inverted validity dates (InvalidDates -> counts as sc081_active_violations)
+    let mut inv_params =
+        rcgen::CertificateParams::new(vec!["inv-dates.example.com".to_string()]).unwrap();
+    inv_params.not_before = rcgen::date_time_ymd(2026, 8, 1);
+    inv_params.not_after = rcgen::date_time_ymd(2026, 5, 1);
+    let inv_kp = rcgen::KeyPair::generate().unwrap();
+    let inv_der = inv_params.self_signed(&inv_kp).unwrap().der().to_vec();
+    corr.ingest(make_event(1_100, 0x6002, 601, EventKind::X509Der, inv_der));
+
+    let obs = corr.observations_at(now);
+    let snap_direct = corr.metrics_snapshot_at(now, ProbeStats::default());
+    let snap_from_obs = MetricsSnapshot::from_observations(&obs, ProbeStats::default());
+
+    assert_eq!(obs.len(), 2);
+    assert_eq!(snap_direct.total_connections, obs.len() as u64);
+    assert_eq!(snap_direct.critical, snap_from_obs.critical);
+    assert_eq!(snap_direct.sc081_active_violations, 1);
+    assert_eq!(snap_from_obs.sc081_active_violations, 1);
+
+    // 3. Explicit tick eviction removes stale incomplete connections without needing new traffic
+    corr.evict_expired_at(10_000);
+    assert_eq!(corr.active_count(), 0);
+}
+
+#[test]
+fn test_p2_6_truncated_event_counter_and_cli_cbom_interval_validation() {
+    let before = truncated_ringbuf_event_count();
+    // Short header (< 112B)
+    assert!(decode_ringbuf_event_ref(&[0u8; 32]).is_none());
+    let after_short = truncated_ringbuf_event_count();
+    assert!(after_short > before);
+
+    // Header declaring data_len = 500 when only 4 bytes follow
+    let hdr = RawEventHdr {
+        ts_ns: 1,
+        sock_cookie: 0x1234,
+        cgroup_id: 1,
+        ssl_ptr: 0,
+        kind: EV_TLS_TX,
+        pid: 1,
+        tid: 1,
+        data_len: 500,
+        verify_ret: 0,
+        src_port: 1000,
+        dst_port: 443,
+        ip_family: AF_INET_VAL,
+        cert_source: CERT_SRC_PEER_D2I,
+        cert_index: 0,
+        flags: 0,
+        src_ip: [0; 16],
+        dst_ip: [0; 16],
+        comm: [0; 16],
+        _pad: 0,
+    };
+    let mut raw = Vec::with_capacity(116);
+    let hdr_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&hdr as *const RawEventHdr) as *const u8,
+            std::mem::size_of::<RawEventHdr>(),
+        )
+    };
+    raw.extend_from_slice(hdr_bytes);
+    raw.extend_from_slice(&[0x16, 0x03, 0x01, 0x00]);
+    let decoded = decode_ringbuf_event_ref(&raw).expect("clamped decode still succeeds");
+    assert_eq!(decoded.payload.len(), 4);
+    assert!(truncated_ringbuf_event_count() > after_short);
+
+    // CLI --cbom-interval validation: requires --cbom AND must be > 0
+    assert!(
+        Cli::try_parse_from(["tls-xray", "scan", "--cbom-interval", "30s"]).is_err(),
+        "--cbom-interval without --cbom must fail"
+    );
+    assert!(
+        Cli::try_parse_from(["tls-xray", "scan", "--cbom", "out.json", "--cbom-interval", "0s"])
+            .is_err(),
+        "--cbom-interval 0s must fail"
+    );
+    assert!(
+        Cli::try_parse_from(["tls-xray", "scan", "--cbom", "out.json", "--cbom-interval", "30s"])
+            .is_ok(),
+        "valid --cbom + --cbom-interval must succeed"
+    );
+}

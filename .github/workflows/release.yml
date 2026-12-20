@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: linux-aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify release version parity & static security gate
+        run: |
+          python3 scripts/verify_security_gates.py --static --version-tag "${GITHUB_REF_NAME}"
+
+      - name: Install eBPF build toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils clang llvm libelf-dev zlib1g-dev pkg-config linux-tools-common linux-tools-generic
+          BPFTOOL=$(find /usr/lib/linux-tools* -maxdepth 2 -name bpftool -type f -print -quit)
+          test -n "$BPFTOOL"
+          sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
+          bpftool version
+          uname -m
+          uname -r
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test --locked
+
+      - name: Build CO-RE release binary
+        run: |
+          cargo build --release --locked
+          ls -lh target/release/tls-xray
+
+      - name: BPF ELF section & symbol objective gate
+        run: python3 scripts/verify_security_gates.py --bpf-elf
+
+      - name: Package release tarball
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG_NAME="tls-xray-${TAG}-${{ matrix.target }}"
+          STAGE_DIR="dist/${PKG_NAME}"
+          mkdir -p "${STAGE_DIR}/deploy"
+          cp target/release/tls-xray "${STAGE_DIR}/tls-xray"
+          chmod +x "${STAGE_DIR}/tls-xray"
+          cp README.md "${STAGE_DIR}/README.md"
+          cp deploy/daemonset.yaml "${STAGE_DIR}/deploy/daemonset.yaml"
+          cp deploy/grafana-dashboard.json "${STAGE_DIR}/deploy/grafana-dashboard.json"
+          cp -r deploy/helm "${STAGE_DIR}/deploy/helm"
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          ls -lh "dist/${PKG_NAME}.tar.gz"
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tls-xray-${{ matrix.target }}
+          path: dist/tls-xray-*.tar.gz
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum tls-xray-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/tls-xray-*.tar.gz
+            dist/SHA256SUMS.txt
+
+  docker:
+    name: Build & Push Container Image (amd64/arm64)
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download native CO-RE build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Stage multi-arch binaries for container packaging
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist-bin/amd64 dist-bin/arm64
+          tar -xzf "dist/tls-xray-${TAG}-linux-x86_64.tar.gz" -C dist
+          tar -xzf "dist/tls-xray-${TAG}-linux-aarch64.tar.gz" -C dist
+          cp "dist/tls-xray-${TAG}-linux-x86_64/tls-xray" dist-bin/amd64/tls-xray
+          cp "dist/tls-xray-${TAG}-linux-aarch64/tls-xray" dist-bin/arm64/tls-xray
+          chmod 0755 dist-bin/amd64/tls-xray dist-bin/arm64/tls-xray
+          ls -lh dist-bin/amd64/tls-xray dist-bin/arm64/tls-xray
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/tls-xray/tls-xray
+          tags: |
+            type=ref,event=tag
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Build and push multi-arch container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

@@ -1,0 +1,126 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "tls-xray.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tls-xray.labels" . | nindent 4 }}
+spec:
+  {{- with .Values.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "tls-xray.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tls-xray.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or (and .Values.metrics.enabled .Values.metrics.scrapeAnnotations) .Values.podAnnotations }}
+      annotations:
+        {{- if and .Values.metrics.enabled .Values.metrics.scrapeAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: "/metrics"
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      hostPID: {{ .Values.hostPID }}
+      serviceAccountName: {{ include "tls-xray.serviceAccountName" . }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: tls-xray
+          image: "{{ .Values.image.repository }}:{{ include "tls-xray.imageTag" . }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - scan
+            {{- if .Values.metrics.enabled }}
+            - --metrics-addr={{ .Values.metrics.bindAddress }}:{{ .Values.metrics.port }}
+            {{- end }}
+            {{- if .Values.cbom.enabled }}
+            - --cbom={{ .Values.cbom.path }}
+            {{- if .Values.cbom.interval }}
+            - --cbom-interval={{ .Values.cbom.interval }}
+            {{- end }}
+            {{- end }}
+            {{- if not .Values.quic.enabled }}
+            - --no-quic
+            {{- end }}
+            {{- if not .Values.uprobes.enabled }}
+            - --no-uprobes
+            {{- end }}
+            {{- range .Values.extraLibs }}
+            - --lib={{ . }}
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- if .Values.metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: btf
+              mountPath: /sys/kernel/btf/vmlinux
+              readOnly: true
+            {{- if .Values.cbom.enabled }}
+            - name: cbom-out
+              mountPath: {{ dir .Values.cbom.path }}
+            {{- end }}
+      volumes:
+        - name: btf
+          hostPath:
+            path: {{ .Values.btfHostPath }}
+            type: File
+        {{- if .Values.cbom.enabled }}
+        - name: cbom-out
+          emptyDir:
+            sizeLimit: {{ .Values.cbom.emptyDirSizeLimit }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

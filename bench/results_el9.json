@@ -1,0 +1,289 @@
+{
+  "environment": {
+    "timestamp_utc": "2026-12-20T12:21:27Z",
+    "kernel_sysname": "Linux",
+    "kernel_release": "5.14.0-763.el9.x86_64",
+    "arch": "x86_64",
+    "cpu_model": "Intel Xeon Processor (Cascadelake)",
+    "cpu_cores": 2,
+    "openssl_version": "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)",
+    "binary_size_bytes": 2425896,
+    "ab_rounds": 5
+  },
+  "handshake_latency": {
+    "iters": 200,
+    "group": "X25519MLKEM768",
+    "baseline": {
+      "p50_us": 978.6,
+      "p95_us": 1095.44,
+      "p99_us": 1541.19,
+      "mean_us": 1004.68,
+      "stats": {
+        "p50_us": {
+          "median": 978.6,
+          "iqr": 21.7,
+          "std": 36.62,
+          "min": 905.08,
+          "max": 993.63,
+          "samples": [
+            993.63,
+            905.08,
+            978.6,
+            993.02,
+            971.32
+          ]
+        },
+        "p95_us": {
+          "median": 1095.44,
+          "iqr": 187.8,
+          "std": 146.67,
+          "min": 981.67,
+          "max": 1337.83,
+          "samples": [
+            1095.44,
+            981.67,
+            1337.83,
+            1189.05,
+            1001.25
+          ]
+        },
+        "p99_us": {
+          "median": 1541.19,
+          "iqr": 518.97,
+          "std": 311.04,
+          "min": 1018.39,
+          "max": 1664.99,
+          "samples": [
+            1541.19,
+            1018.39,
+            1664.99,
+            1549.54,
+            1030.57
+          ]
+        },
+        "mean_us": {
+          "median": 1004.68,
+          "iqr": 47.89,
+          "std": 47.84,
+          "min": 915.74,
+          "max": 1036.0,
+          "samples": [
+            1004.68,
+            915.74,
+            1036.0,
+            1023.07,
+            975.18
+          ]
+        }
+      }
+    },
+    "attached": {
+      "p50_us": 1216.88,
+      "p95_us": 1470.93,
+      "p99_us": 1691.56,
+      "mean_us": 1234.47,
+      "stats": {
+        "p50_us": {
+          "median": 1216.88,
+          "iqr": 10.74,
+          "std": 20.8,
+          "min": 1193.26,
+          "max": 1250.03,
+          "samples": [
+            1250.03,
+            1216.88,
+            1193.26,
+            1208.5,
+            1219.24
+          ]
+        },
+        "p95_us": {
+          "median": 1470.93,
+          "iqr": 476.77,
+          "std": 302.46,
+          "min": 1251.88,
+          "max": 1943.44,
+          "samples": [
+            1943.44,
+            1838.83,
+            1251.88,
+            1362.06,
+            1470.93
+          ]
+        },
+        "p99_us": {
+          "median": 1691.56,
+          "iqr": 315.79,
+          "std": 286.13,
+          "min": 1295.23,
+          "max": 2033.1,
+          "samples": [
+            2033.1,
+            1895.04,
+            1295.23,
+            1579.25,
+            1691.56
+          ]
+        },
+        "mean_us": {
+          "median": 1234.47,
+          "iqr": 37.97,
+          "std": 63.04,
+          "min": 1184.21,
+          "max": 1351.09,
+          "samples": [
+            1351.09,
+            1254.84,
+            1184.21,
+            1216.87,
+            1234.47
+          ]
+        }
+      }
+    },
+    "delta": {
+      "p50_us": 238.28,
+      "p50_pct": 24.35,
+      "p95_us": 375.49,
+      "p95_pct": 34.28,
+      "p99_us": 150.37,
+      "p99_pct": 9.76,
+      "mean_us": 229.79,
+      "mean_pct": 22.87
+    },
+    "probe_telemetry": {
+      "tls_events_emitted_median": 1260,
+      "der_events_emitted_median": 420,
+      "drops_l1_total": 0,
+      "drops_l2_total": 0,
+      "fail_closed_total": 0
+    }
+  },
+  "bulk_throughput": {
+    "mb": 7168,
+    "group": "X25519MLKEM768",
+    "baseline": {
+      "throughput_mb_s": 1179.69,
+      "stats": {
+        "median": 1179.69,
+        "iqr": 192.06,
+        "std": 137.56,
+        "min": 1057.31,
+        "max": 1385.61,
+        "samples": [
+          1057.31,
+          1068.78,
+          1260.84,
+          1179.69,
+          1385.61
+        ]
+      }
+    },
+    "attached": {
+      "throughput_mb_s": 1309.69,
+      "elapsed_ms_median": 5473.04,
+      "stats": {
+        "median": 1309.69,
+        "iqr": 3.58,
+        "std": 80.23,
+        "min": 1135.13,
+        "max": 1327.09,
+        "samples": [
+          1310.73,
+          1307.15,
+          1309.69,
+          1327.09,
+          1135.13
+        ]
+      }
+    },
+    "delta": {
+      "throughput_mb_s": 130.0,
+      "throughput_pct": 11.02
+    },
+    "tls_xray_cpu_ms": 20.0,
+    "tls_xray_cpu_ms_stats": {
+      "median": 20.0,
+      "iqr": 10.0,
+      "std": 5.48,
+      "min": 20.0,
+      "max": 30.0,
+      "samples": [
+        20.0,
+        20.0,
+        20.0,
+        30.0,
+        30.0
+      ]
+    },
+    "hotpath_skipped": 1376280,
+    "appdata_0x17_done": 4
+  },
+  "sustained_memory": {
+    "target_conns": 1000,
+    "workload": {
+      "threads": 2,
+      "conns": 1000,
+      "elapsed_ms": 770.53,
+      "qps": 1297.8,
+      "errors": 0,
+      "group": "X25519MLKEM768"
+    },
+    "idle_kb": 13244,
+    "post_1000_kb": 25128,
+    "peak_rss_kb": 25128,
+    "growth_kb": 11884,
+    "drops_l1": 0,
+    "drops_l2": 0,
+    "fail_closed": 0,
+    "tls_events_emitted": 6000,
+    "der_events_emitted": 2000
+  },
+  "burst_qps": {
+    "threads": 4,
+    "baseline": {
+      "qps": 1724.14,
+      "conns_median": 8623,
+      "stats": {
+        "median": 1724.14,
+        "iqr": 102.04,
+        "std": 91.83,
+        "min": 1522.03,
+        "max": 1731.55,
+        "samples": [
+          1522.03,
+          1622.77,
+          1724.14,
+          1724.81,
+          1731.55
+        ]
+      }
+    },
+    "attached": {
+      "qps": 1351.02,
+      "conns_median": 6756,
+      "stats": {
+        "median": 1351.02,
+        "iqr": 13.87,
+        "std": 47.49,
+        "min": 1245.31,
+        "max": 1357.21,
+        "samples": [
+          1339.98,
+          1245.31,
+          1357.21,
+          1351.02,
+          1353.85
+        ]
+      }
+    },
+    "delta": {
+      "qps": -373.12,
+      "qps_pct": -21.64
+    },
+    "drops_l1_total": 0,
+    "drops_l2_total": 0,
+    "fail_closed_total": 0,
+    "hotpath_skipped_median": 148639
+  }
+}

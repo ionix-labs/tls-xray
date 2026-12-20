@@ -1,0 +1,96 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: tls-xray
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: tls-xray
+    app.kubernetes.io/component: ebpf-crypto-sensor
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tls-xray
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tls-xray
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: "/metrics"
+    spec:
+      hostPID: true
+      serviceAccountName: tls-xray
+      containers:
+        - name: tls-xray
+          image: ghcr.io/tls-xray/tls-xray:v0.3.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - scan
+            - --metrics-addr=0.0.0.0:9464
+            - --cbom=/var/run/tls-xray/cbom.json
+            - --cbom-interval=60s
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          securityContext:
+            runAsUser: 0
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                # Layer-1 eBPF fentry/fexit + RingBuf + SK_STORAGE (no CAP_NET_ADMIN / CAP_SYS_ADMIN)
+                - BPF
+                - PERFMON
+                # Layer-2 cross-UID container /proc/[pid]/root OpenSSL & Go uprobe discovery
+                - SYS_PTRACE
+                - DAC_READ_SEARCH
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: btf
+              mountPath: /sys/kernel/btf/vmlinux
+              readOnly: true
+            - name: cbom-out
+              mountPath: /var/run/tls-xray
+      volumes:
+        - name: btf
+          hostPath:
+            path: /sys/kernel/btf/vmlinux
+            type: File
+        - name: cbom-out
+          emptyDir:
+            sizeLimit: 16Mi
+      nodeSelector:
+        kubernetes.io/os: linux
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tls-xray
+  namespace: observability

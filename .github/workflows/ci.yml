@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-x86_64:
+    name: Verify (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zero-plaintext & Go uretprobe static gate
+        run: python3 scripts/verify_security_gates.py --static
+
+      - name: Validate Grafana dashboard JSON, Helm Chart & benchmark/Python script syntax
+        run: |
+          jq . deploy/grafana-dashboard.json >/dev/null
+          bash -n bench/run_benchmark.sh
+          python3 -m py_compile scripts/verify_security_gates.py scripts/scan_top50_images.py scripts/generate_top50_report.py
+          helm lint deploy/helm/tls-xray
+          helm template tls-xray deploy/helm/tls-xray >/dev/null
+
+      - name: Install eBPF build toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils clang llvm libelf-dev zlib1g-dev libssl-dev pkg-config linux-tools-common linux-tools-generic
+          BPFTOOL=$(find /usr/lib/linux-tools* -maxdepth 2 -name bpftool -type f -print -quit)
+          test -n "$BPFTOOL"
+          sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
+          bpftool version
+          uname -r
+          ls -lh /sys/kernel/btf/vmlinux
+
+      - name: Compile C11 benchmark harness check
+        run: |
+          gcc -O2 -Wall -Wextra -std=c11 -pthread -o /tmp/tls_bench_harness bench/tls_bench_harness.c -lssl -lcrypto
+          rm -f /tmp/tls_bench_harness
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Unit & CycloneDX 1.6 official schema tests
+        run: cargo test --locked
+
+      - name: Release build (x86_64 CO-RE single binary)
+        run: |
+          cargo build --release --locked
+          ls -lh target/release/tls-xray
+
+      - name: BPF ELF section & symbol objective gate (x86_64)
+        run: python3 scripts/verify_security_gates.py --bpf-elf
+
+  verify-aarch64:
+    name: Verify (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zero-plaintext & Go uretprobe static gate (aarch64)
+        run: python3 scripts/verify_security_gates.py --static
+
+      - name: Install eBPF build toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils clang llvm libelf-dev zlib1g-dev libssl-dev pkg-config linux-tools-common linux-tools-generic
+          BPFTOOL=$(find /usr/lib/linux-tools* -maxdepth 2 -name bpftool -type f -print -quit)
+          test -n "$BPFTOOL"
+          sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
+          bpftool version
+          uname -m
+          uname -r
+          ls -lh /sys/kernel/btf/vmlinux
+
+      - name: Compile C11 benchmark harness check (aarch64)
+        run: |
+          gcc -O2 -Wall -Wextra -std=c11 -pthread -o /tmp/tls_bench_harness bench/tls_bench_harness.c -lssl -lcrypto
+          rm -f /tmp/tls_bench_harness
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Clippy (-D warnings) (aarch64)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Unit & CycloneDX 1.6 official schema tests (aarch64)
+        run: cargo test --locked
+
+      - name: Release build (aarch64 CO-RE single binary)
+        run: |
+          cargo build --release --locked
+          ls -lh target/release/tls-xray
+
+      - name: BPF ELF section & symbol objective gate (aarch64)
+        run: python3 scripts/verify_security_gates.py --bpf-elf
