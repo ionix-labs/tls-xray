@@ -30,6 +30,10 @@ use tls_xray::model::{
     classify_risk_level_ref, evaluate_risk, RiskLevel, TlsCryptoObservation, Transport,
 };
 use tls_xray::probe::cgroup::parse_proc_cgroup;
+use tls_xray::probe::{
+    diagnose_bpf_load_error, is_likely_unbackported_kernel, parse_os_error_from_display,
+    BpfLoadFailureKind,
+};
 use tls_xray::probe::discovery::{
     is_tls_lib_filename, is_tls_lib_name, process_discovery_candidates, validate_elf_host_header,
     CandidateInspection, DiscoveryCache, DiscoveryCandidate, ElfReadBudget, UprobeLinkRegistry,
@@ -2117,6 +2121,9 @@ fn test_prometheus_metrics_rendering_and_live_http_server() {
         "tls_xray_ebpf_ringbuf_drops_total{layer=\"l1\"} 2",
         "tls_xray_ebpf_ringbuf_drops_total{layer=\"l2\"} 1",
         "tls_xray_ebpf_fail_closed_errors_total 3",
+        "# HELP tls_xray_uprobe_capacity_rejections_total ",
+        "# TYPE tls_xray_uprobe_capacity_rejections_total counter",
+        "tls_xray_uprobe_capacity_rejections_total ",
     ] {
         assert!(
             rendered.contains(expected),
@@ -5451,4 +5458,407 @@ fn test_r3_p2_9_atomic_write_cleanup_ca_risk_reason_cbc_order_and_schema_negativ
         try_validate_official_cyclonedx_16_cbom(&bad_ts).is_err(),
         "schema with should_validate_formats(true) must reject invalid date-time timestamp"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Round 4 Regression Tests: R3-P1-1, R3-P2-2, R3-P2-3, R3-P2-4, R3-P2-5, R3-P2-9
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_r4_p1_1_bpf_load_error_diagnostics_matrix() {
+    assert_eq!(
+        parse_os_error_from_display("failed to load object: Invalid argument (os error 22)"),
+        Some(22)
+    );
+    assert_eq!(parse_os_error_from_display("no errno here"), None);
+
+    // Kernel backport heuristics
+    assert!(is_likely_unbackported_kernel("5.14.0", "x86_64"));
+    assert!(is_likely_unbackported_kernel("5.14.0-284.el9.x86_64", "x86_64"));
+    assert!(!is_likely_unbackported_kernel("5.14.0-427.el9.x86_64", "x86_64"));
+    assert!(!is_likely_unbackported_kernel("5.14.0-763.el9.x86_64", "x86_64"));
+    assert!(!is_likely_unbackported_kernel("5.15.167.4-microsoft-standard-WSL2", "x86_64"));
+    assert!(is_likely_unbackported_kernel("5.15.0-generic", "aarch64"));
+    assert!(!is_likely_unbackported_kernel("5.18.0-generic", "aarch64"));
+
+    // 1. EPERM (1) -> PermissionDenied (never misreport kernel unsupported)
+    let (kind, msg) = diagnose_bpf_load_error(
+        "BPF object load failed: Operation not permitted (os error 1)",
+        Some(1),
+        Some("5.14.0"),
+        "x86_64",
+        Some(true),
+    );
+    assert_eq!(kind, BpfLoadFailureKind::PermissionDenied);
+    assert!(msg.contains("CAP_BPF") && msg.contains("CAP_PERFMON"));
+    assert!(!msg.contains("kernel rejected BPF_PROG_TYPE_TRACING"));
+
+    // 2. EACCES (13) -> PermissionDenied
+    let (kind, msg) = diagnose_bpf_load_error(
+        "Permission denied (os error 13)",
+        Some(13),
+        Some("6.8.0"),
+        "x86_64",
+        Some(true),
+    );
+    assert_eq!(kind, BpfLoadFailureKind::PermissionDenied);
+    assert!(msg.contains("CAP_BPF"));
+
+    // 3. Vanilla 5.14.0 + EINVAL -> KernelTracingSpinLockUnsupported
+    let (kind, msg) = diagnose_bpf_load_error(
+        "failed to load BPF object: Invalid argument (os error 22)",
+        Some(22),
+        Some("5.14.0"),
+        "x86_64",
+        Some(true),
+    );
+    assert_eq!(kind, BpfLoadFailureKind::KernelTracingSpinLockUnsupported);
+    assert!(msg.contains("5.14.0") && msg.contains("bpf_spin_lock") && msg.contains("5.15"));
+
+    // 4. Early RHEL 9.2 (5.14.0-284.el9.x86_64) + EINVAL -> KernelTracingSpinLockUnsupported
+    let (kind, msg) = diagnose_bpf_load_error(
+        "Invalid argument (os error 22)",
+        Some(22),
+        Some("5.14.0-284.el9.x86_64"),
+        "x86_64",
+        Some(true),
+    );
+    assert_eq!(kind, BpfLoadFailureKind::KernelTracingSpinLockUnsupported);
+    assert!(msg.contains("5.14.0-284.el9.x86_64") && msg.contains("RHEL 9.4+"));
+
+    // 5a. Backported 5.14.0-763.el9.x86_64 + generic EINVAL -> Other (not misclassified as unbackported)
+    let (kind, msg) = diagnose_bpf_load_error(
+        "Invalid argument (os error 22)",
+        Some(22),
+        Some("5.14.0-763.el9.x86_64"),
+        "x86_64",
+        Some(true),
+    );
+    assert_eq!(kind, BpfLoadFailureKind::Other);
+    assert!(msg.contains("5.14.0-763.el9.x86_64") && msg.contains("Invalid argument"));
+
+    // 5b. Backported kernel + explicit verifier spin_lock error -> KernelTracingSpinLockUnsupported
+    let (kind, msg) = diagnose_bpf_load_error(
+        "verifier rejected unknown func bpf_spin_lock#93 (os error 22)",
+        Some(22),
+        Some("5.14.0-763.el9.x86_64"),
+        "x86_64",
+        Some(true),
+    );
+    assert_eq!(kind, BpfLoadFailureKind::KernelTracingSpinLockUnsupported);
+    assert!(msg.contains("bpf_spin_lock"));
+
+    // 6. 5.15+ + EOPNOTSUPP (95) -> KernelTracingSpinLockUnsupported
+    let (kind, msg) = diagnose_bpf_load_error(
+        "Operation not supported (os error 95)",
+        Some(95),
+        Some("5.15.167.4-microsoft-standard-WSL2"),
+        "x86_64",
+        Some(true),
+    );
+    assert_eq!(kind, BpfLoadFailureKind::KernelTracingSpinLockUnsupported);
+    assert!(msg.contains("5.15.167.4-microsoft-standard-WSL2"));
+
+    // 7. ENOENT / missing BTF -> MissingBtf
+    let (kind, msg) = diagnose_bpf_load_error(
+        "failed to load vmlinux BTF: No such file or directory (os error 2)",
+        Some(2),
+        Some("6.6.0"),
+        "x86_64",
+        Some(false),
+    );
+    assert_eq!(kind, BpfLoadFailureKind::MissingBtf);
+    assert!(msg.contains("CONFIG_DEBUG_INFO_BTF=y"));
+
+    // 8. Unknown error & None kernel release -> Other preserving original text + requirement hint
+    let (kind, msg) = diagnose_bpf_load_error(
+        "unexpected libbpf internal error",
+        None,
+        None,
+        "x86_64",
+        None,
+    );
+    assert_eq!(kind, BpfLoadFailureKind::Other);
+    assert!(
+        msg.contains("unknown")
+            && msg.contains("unexpected libbpf internal error")
+            && msg.contains("5.15")
+    );
+}
+
+#[test]
+fn test_r4_p2_2_grafana_dashboard_and_metrics_100pct_parity() {
+    let rendered = render_prometheus_metrics(&MetricsSnapshot::default());
+    let mut rendered_metrics: HashSet<String> = HashSet::new();
+    for line in rendered.lines() {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            if let Some(metric_name) = rest.split_whitespace().next() {
+                rendered_metrics.insert(metric_name.to_string());
+            }
+        }
+    }
+    assert!(
+        rendered_metrics.contains("tls_xray_uprobe_capacity_rejections_total"),
+        "Prometheus renderer must expose tls_xray_uprobe_capacity_rejections_total"
+    );
+
+    let dash_txt = include_str!("../deploy/grafana-dashboard.json");
+    let dash_val: Value = serde_json::from_str(dash_txt).expect("valid Grafana dashboard JSON");
+    assert!(dash_val["panels"].is_array());
+
+    for metric in &rendered_metrics {
+        assert!(
+            dash_txt.contains(metric),
+            "Grafana dashboard missing Prometheus metric `{metric}`"
+        );
+    }
+
+    // Verify every tls_xray_* metric referenced in Grafana dashboard exists in src/metrics.rs
+    let mut i = 0usize;
+    let bytes = dash_txt.as_bytes();
+    while let Some(pos) = dash_txt[i..].find("tls_xray_") {
+        let start = i + pos;
+        let mut end = start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+        {
+            end += 1;
+        }
+        let ident = &dash_txt[start..end];
+        assert!(
+            rendered_metrics.contains(ident),
+            "Grafana dashboard references unknown metric `{ident}` not emitted by src/metrics.rs"
+        );
+        i = end;
+    }
+}
+
+#[test]
+fn test_r4_p2_3_cbom_offered_pqc_sig_algs_dedup_sorted_and_empty() {
+    // 1. ClientHello with unsorted duplicate PQC signature schemes -> deduplicated & sorted
+    let mut ch_body = build_client_hello_body(
+        "mldsa-dedup.example.com",
+        &["h2"],
+        &[0x1302],
+        &[TLS_VERSION_1_3],
+        &[0x11EC],
+        &[(0x11EC, 64)],
+        false,
+    );
+    let schemes: [u16; 6] = [0x0906, 0x0403, 0x0904, 0x0906, 0x0905, 0x0904];
+    let mut sig_ext = Vec::new();
+    sig_ext.extend_from_slice(&0x000du16.to_be_bytes());
+    let list_len = (schemes.len() * 2) as u16;
+    sig_ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+    sig_ext.extend_from_slice(&list_len.to_be_bytes());
+    for s in schemes {
+        sig_ext.extend_from_slice(&s.to_be_bytes());
+    }
+    let mut pos = 2 + 32;
+    pos += 1 + ch_body[pos] as usize;
+    pos += 2 + u16::from_be_bytes([ch_body[pos], ch_body[pos + 1]]) as usize;
+    pos += 1 + ch_body[pos] as usize;
+    let old_ext_len = u16::from_be_bytes([ch_body[pos], ch_body[pos + 1]]);
+    ch_body[pos..pos + 2].copy_from_slice(&(old_ext_len + sig_ext.len() as u16).to_be_bytes());
+    ch_body.extend_from_slice(&sig_ext);
+
+    let ch_rec = wrap_tls_record(0x16, 0x0301, &wrap_handshake_msg(0x01, &ch_body));
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(1_000, 0x7788, 778, EventKind::TlsTx, ch_rec));
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(
+        obs[0].offered_pqc_signature_algorithms,
+        vec!["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]
+    );
+
+    // Also test CBOM-level dedup & canonical sort when observation has unsorted duplicates directly
+    let mut direct_obs = obs[0].clone();
+    direct_obs.offered_pqc_signature_algorithms = vec![
+        "ML-DSA-87".to_string(),
+        "ML-DSA-44".to_string(),
+        "ML-DSA-87".to_string(),
+        "ML-DSA-65".to_string(),
+    ];
+    let json = export_cbom_json(&[direct_obs]).expect("export CBOM");
+    let root: Value = serde_json::from_str(&json).unwrap();
+    validate_official_cyclonedx_16_cbom(&root);
+    let proto = root["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["cryptoProperties"]["assetType"] == "protocol")
+        .unwrap();
+    let prop = proto["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "tls-xray:offered_pqc_signature_algorithms")
+        .expect("property must exist");
+    assert_eq!(prop["value"], "ML-DSA-44,ML-DSA-65,ML-DSA-87");
+
+    // 2. Empty PQC signature schemes -> property must be omitted from CBOM
+    let mut empty_obs = obs[0].clone();
+    empty_obs.offered_pqc_signature_algorithms.clear();
+    let empty_json = export_cbom_json(&[empty_obs]).expect("export empty-pqc-sig CBOM");
+    let empty_root: Value = serde_json::from_str(&empty_json).unwrap();
+    validate_official_cyclonedx_16_cbom(&empty_root);
+    let empty_proto = empty_root["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["cryptoProperties"]["assetType"] == "protocol")
+        .unwrap();
+    assert!(
+        !empty_proto["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "tls-xray:offered_pqc_signature_algorithms"),
+        "empty offered_pqc_signature_algorithms must not emit an empty CBOM property"
+    );
+}
+
+#[test]
+fn test_r4_p2_4_and_p2_5_quic_scid_spoof_rejection_and_dcid_direction_guard() {
+    let make_ch = |sni: &str| {
+        build_crypto_frame(
+            0,
+            &wrap_handshake_msg(
+                0x01,
+                &build_client_hello_body(
+                    sni,
+                    &["h3"],
+                    &[0x1302],
+                    &[TLS_VERSION_1_3],
+                    &[0x11EC, 0x001D],
+                    &[(0x11EC, 64)],
+                    false,
+                ),
+            ),
+        )
+    };
+    let make_sh = |group: u16| {
+        build_crypto_frame(
+            0,
+            &wrap_handshake_msg(
+                0x02,
+                &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((group, 32))),
+            ),
+        )
+    };
+
+    // --- R3-P2-4 + R3-P2-5: Spoofed same-DCID / different-SCID Client Initials must be rejected,
+    //     must NOT refresh last_seen_ns, and must NOT evict the real SCID from quic_cid_to_flow! ---
+    let mut corr = Correlator::new();
+    let dcid = [0x41u8; 8];
+    let real_scid = [0x51u8; 8];
+
+    let real_cli = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid,
+        &dcid,
+        &real_scid,
+        &[],
+        0,
+        2,
+        &make_ch("real-quic.example.com"),
+    );
+    corr.ingest(make_event(10_000, 0x9101, 9101, EventKind::QuicTx, real_cli));
+
+    // Flood 10 spoofed Client Initials reusing public `dcid` with bogus SCIDs
+    for i in 1u8..=10 {
+        let fake_scid = [0xA0 + i; 8];
+        let spoof = build_protected_quic_initial(
+            QuicVersion::V1,
+            QuicRole::Client,
+            &dcid,
+            &dcid,
+            &fake_scid,
+            &[],
+            i as u64,
+            2,
+            &make_ch("spoof.example.com"),
+        );
+        corr.ingest(make_event(
+            50_000 + (i as u64) * 1_000,
+            0x9101,
+            9101,
+            EventKind::QuicTx,
+            spoof,
+        ));
+    }
+
+    // Conn 1's last_seen_ns must NOT have been refreshed by spoofed packets (R3-P2-5)
+    let obs_mid = corr.observations();
+    assert_eq!(obs_mid.len(), 1);
+    assert_eq!(obs_mid[0].sni.as_deref(), Some("real-quic.example.com"));
+    assert_eq!(obs_mid[0].last_seen_ns, 10_000);
+
+    // Real Server Initial addressed to `real_scid` must still route & decrypt cleanly (R3-P2-4)
+    let real_srv = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Server,
+        &dcid,
+        &real_scid,
+        &[0x61u8; 8],
+        &[],
+        0,
+        2,
+        &make_sh(0x11EC),
+    );
+    corr.ingest(make_event(80_000, 0x9101, 9101, EventKind::QuicRx, real_srv));
+    let obs_after = corr.observations();
+    assert_eq!(obs_after.len(), 1);
+    assert_eq!(obs_after[0].negotiated_group, Some(0x11EC));
+    assert_eq!(obs_after[0].last_seen_ns, 80_000);
+
+    // --- R3-P2-5: Opposite-direction Client Initial whose DCID equals Conn 1's SCID must NOT hijack Conn 1 ---
+    let opp_cli = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &real_scid,
+        &real_scid,
+        &[0x77u8; 8],
+        &[],
+        0,
+        2,
+        &make_ch("opposite-dir.example.com"),
+    );
+    corr.ingest(make_event(90_000, 0x9101, 9101, EventKind::QuicRx, opp_cli));
+    let obs_both = corr.observations();
+    assert_eq!(obs_both.len(), 2, "opposite-direction Client Initial must not hijack Conn 1");
+    let orig = obs_both
+        .iter()
+        .find(|o| o.sni.as_deref() == Some("real-quic.example.com"))
+        .unwrap();
+    assert_eq!(orig.last_seen_ns, 80_000);
+}
+
+#[test]
+fn test_r4_p2_9_write_bytes_atomic_rename_failure_cleans_tmp() {
+    let dir_target = std::env::temp_dir().join(format!(
+        "tls_xray_r4_p2_9_dir_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir_target);
+    std::fs::create_dir_all(&dir_target).expect("create target directory");
+
+    let tmp_path = atomic_tmp_path(&dir_target);
+    assert!(!tmp_path.exists());
+
+    // Target is an existing directory: fs::write(&tmp_path) succeeds, fs::rename(&tmp_path, &dir_target) fails!
+    let res = write_bytes_atomic(&dir_target, b"{\"test\":true}");
+    assert!(
+        res.is_err(),
+        "atomic rename over an existing directory must fail"
+    );
+    assert!(
+        !tmp_path.exists(),
+        "residual temporary file {} must be removed when rename fails",
+        tmp_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_target);
 }

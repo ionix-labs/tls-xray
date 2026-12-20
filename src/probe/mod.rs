@@ -2,6 +2,155 @@ pub mod cgroup;
 pub mod discovery;
 pub mod gopclntab;
 
+/// Categorized root cause of an eBPF skeleton load failure for actionable operator diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BpfLoadFailureKind {
+    PermissionDenied,
+    MissingBtf,
+    KernelTracingSpinLockUnsupported,
+    Other,
+}
+
+const MIN_KERNEL_REQUIREMENT_MSG: &str =
+    "x86_64 Linux >= 5.15 (or RHEL 9.4+ / EL9 kernels with the tracing bpf_spin_lock backport, \
+     e.g. 5.14.0-427.el9+) or aarch64 Linux >= 5.18 with CONFIG_DEBUG_INFO_BTF=y";
+
+/// Parse an OS `errno` value embedded by `std::io::Error` formatting (e.g. `(os error 22)`).
+pub fn parse_os_error_from_display(err_msg: &str) -> Option<i32> {
+    let marker = "(os error ";
+    let idx = err_msg.rfind(marker)?;
+    let rest = &err_msg[idx + marker.len()..];
+    let digits_end = rest.find(')')?;
+    rest[..digits_end].trim().parse::<i32>().ok()
+}
+
+/// Returns `true` when `kernel_release` (from `uname -r`) is known to lack `bpf_spin_lock` (#93)
+/// inside `BPF_PROG_TYPE_TRACING` (`fentry`/`fexit`):
+/// - `aarch64`: Linux < 5.18 (lacks arm64 fentry/fexit BPF trampolines)
+/// - `x86_64` / other: Linux < 5.14, vanilla 5.14.x (non-EL9), or early RHEL 9.0–9.3 (`5.14.0-<427.el9`)
+pub fn is_likely_unbackported_kernel(kernel_release: &str, arch: &str) -> bool {
+    let mut parts = kernel_release.trim().split('.');
+    let Ok(major) = parts.next().unwrap_or_default().parse::<u32>() else {
+        return false;
+    };
+    let minor_raw = parts.next().unwrap_or_default();
+    let minor_digits: String = minor_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let Ok(minor) = minor_digits.parse::<u32>() else {
+        return false;
+    };
+
+    if arch == "aarch64" {
+        return (major, minor) < (5, 18);
+    }
+
+    if (major, minor) < (5, 14) {
+        return true;
+    }
+    if (major, minor) == (5, 14) {
+        if kernel_release.contains(".el9") {
+            // RHEL 9.4 (5.14.0-427.el9+) backported bpf_spin_lock support for BPF_PROG_TYPE_TRACING.
+            let rev = kernel_release
+                .split_once('-')
+                .and_then(|(_, after_dash)| {
+                    let digits: String = after_dash
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    digits.parse::<u32>().ok()
+                });
+            return rev.is_some_and(|r| r < 427);
+        }
+        // Vanilla upstream Linux 5.14 does not allow bpf_spin_lock in BPF_PROG_TYPE_TRACING.
+        return true;
+    }
+    false
+}
+
+/// Produce a categorized, actionable diagnostic message for `open_skel.load()` failures using
+/// the underlying error text, OS `errno`, `uname -r` kernel release, CPU architecture, and BTF presence.
+pub fn diagnose_bpf_load_error(
+    err_msg: &str,
+    raw_os_error: Option<i32>,
+    kernel_release: Option<&str>,
+    arch: &str,
+    btf_present: Option<bool>,
+) -> (BpfLoadFailureKind, String) {
+    const ERRNO_EPERM: i32 = 1;
+    const ERRNO_ENOENT: i32 = 2;
+    const ERRNO_EACCES: i32 = 13;
+    const ERRNO_EINVAL: i32 = 22;
+    const ERRNO_EOPNOTSUPP: i32 = 95;
+
+    let errno = raw_os_error.or_else(|| parse_os_error_from_display(err_msg));
+    let low = err_msg.to_ascii_lowercase();
+    let kernel_str = kernel_release
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+
+    // 1. Permission errors: never misdiagnose privilege failures as kernel incompatibility.
+    if matches!(errno, Some(ERRNO_EPERM | ERRNO_EACCES))
+        || low.contains("operation not permitted")
+        || low.contains("permission denied")
+    {
+        return (
+            BpfLoadFailureKind::PermissionDenied,
+            format!(
+                "failed to load eBPF programs on kernel {kernel_str} ({arch}): insufficient privileges \
+                 (errno={errno:?}). Grant CAP_BPF + CAP_PERFMON (or CAP_SYS_ADMIN / root) and verify \
+                 container seccomp/AppArmor policy. Underlying error: {err_msg}"
+            ),
+        );
+    }
+
+    // 2. Missing kernel BTF (/sys/kernel/btf/vmlinux).
+    if btf_present == Some(false)
+        || errno == Some(ERRNO_ENOENT)
+        || (low.contains("btf") && (low.contains("no such file") || low.contains("vmlinux")))
+    {
+        return (
+            BpfLoadFailureKind::MissingBtf,
+            format!(
+                "failed to load eBPF programs on kernel {kernel_str} ({arch}): kernel BTF \
+                 (/sys/kernel/btf/vmlinux) is unavailable (errno={errno:?}). Enable \
+                 CONFIG_DEBUG_INFO_BTF=y and mount host /sys/kernel/btf/vmlinux. Underlying error: {err_msg}"
+            ),
+        );
+    }
+
+    // 3. Kernel lacks BPF_PROG_TYPE_TRACING bpf_spin_lock (#93) / fentry trampoline support.
+    let explicit_spin_lock_err = low.contains("bpf_spin_lock")
+        || low.contains("spin_lock")
+        || low.contains("helper #93")
+        || low.contains("unknown func bpf_spin_lock");
+    let unbackported_kernel = kernel_release
+        .is_some_and(|kr| is_likely_unbackported_kernel(kr, arch));
+    let is_eopnotsupp = errno == Some(ERRNO_EOPNOTSUPP) || low.contains("operation not supported");
+    let is_einval = errno == Some(ERRNO_EINVAL)
+        || low.contains("invalid argument")
+        || low.contains("verifier");
+
+    if explicit_spin_lock_err || is_eopnotsupp || (is_einval && unbackported_kernel) {
+        return (
+            BpfLoadFailureKind::KernelTracingSpinLockUnsupported,
+            format!(
+                "failed to load eBPF programs on kernel {kernel_str} ({arch}): kernel rejected \
+                 BPF_PROG_TYPE_TRACING / bpf_spin_lock (#93) (errno={errno:?}). tls-xray requires \
+                 {MIN_KERNEL_REQUIREMENT_MSG}. Underlying error: {err_msg}"
+            ),
+        );
+    }
+
+    // 4. Other / unknown load error: preserve full original error, kernel release, and requirement hint.
+    (
+        BpfLoadFailureKind::Other,
+        format!(
+            "failed to load eBPF programs on kernel {kernel_str} ({arch}) (errno={errno:?}; \
+             requires {MIN_KERNEL_REQUIREMENT_MSG}). Underlying error: {err_msg}"
+        ),
+    )
+}
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use std::cell::RefCell;
@@ -13,7 +162,7 @@ mod linux_impl {
 
     use anyhow::{anyhow, bail, Context, Result};
     use libbpf_rs::skel::{OpenSkel, SkelBuilder};
-    use libbpf_rs::{Link, MapCore, MapFlags, OpenObject, RingBufferBuilder};
+    use libbpf_rs::{ErrorKind, Link, MapCore, MapFlags, OpenObject, RingBufferBuilder};
 
     use crate::events::{
         decode_ringbuf_event_ref, EventKind, KernelEvent, KernelEventRef, ProbeStats, STAT_COUNT,
@@ -23,6 +172,7 @@ mod linux_impl {
         process_discovery_candidates, DiscoveryCache, LibraryTarget, UprobeLinkRegistry,
         EVICT_AFTER_MISSED_ROUNDS, MAX_ATTACHED_INODES,
     };
+    use crate::probe::{diagnose_bpf_load_error, parse_os_error_from_display};
 
     mod skel {
         include!(concat!(env!("OUT_DIR"), "/tls_xray.skel.rs"));
@@ -31,25 +181,21 @@ mod linux_impl {
 
     const MAX_SCANNED_PIDS: usize = 4_096;
 
-    /// Probe whether the running kernel supports `bpf_spin_lock` inside `BPF_PROG_TYPE_TRACING`
-    /// (`fentry`/`fexit` trampolines). Upstream Linux added this in 5.15; RHEL 9.4+ / EL9 backports
-    /// it onto 5.14-el9, while vanilla 5.14 and early unbackported EL9 kernels reject it.
-    fn probe_tracing_spin_lock_support() -> Result<()> {
-        let supported = unsafe {
-            libbpf_rs::libbpf_sys::libbpf_probe_bpf_helper(
-                libbpf_rs::libbpf_sys::BPF_PROG_TYPE_TRACING,
-                libbpf_rs::libbpf_sys::BPF_FUNC_spin_lock,
-                std::ptr::null(),
-            )
-        };
-        if supported == 0 {
-            bail!(
-                "kernel does not support bpf_spin_lock in BPF_PROG_TYPE_TRACING (fentry/fexit); \
-                 tls-xray requires Linux >= 5.15 (x86_64) / >= 5.18 (aarch64) or an RHEL 9.4+ / EL9 \
-                 kernel with the tracing bpf_spin_lock backport"
-            );
-        }
-        Ok(())
+    fn read_kernel_release() -> Option<String> {
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn extract_libbpf_errno(err: &libbpf_rs::Error, err_chain: &str) -> Option<i32> {
+        parse_os_error_from_display(err_chain).or_else(|| match err.kind() {
+            ErrorKind::PermissionDenied => Some(libc::EPERM),
+            ErrorKind::NotFound => Some(libc::ENOENT),
+            ErrorKind::InvalidInput => Some(libc::EINVAL),
+            ErrorKind::Unsupported => Some(libc::EOPNOTSUPP),
+            _ => None,
+        })
     }
 
     /// Inspect `/sys/kernel/btf/vmlinux` to determine exact parameter count (`vlen`) of a kernel function.
@@ -129,8 +275,6 @@ mod linux_impl {
             open_obj: &'obj mut MaybeUninit<OpenObject>,
             cfg: ProbeConfig,
         ) -> Result<Self> {
-            probe_tracing_spin_lock_support()?;
-
             let tcp_vlen = detect_btf_func_vlen("tcp_recvmsg")?
                 .ok_or_else(|| anyhow!("BTF symbol `tcp_recvmsg` not found in vmlinux BTF"))?;
             if tcp_vlen != 5 && tcp_vlen != 6 {
@@ -211,9 +355,20 @@ mod linux_impl {
                 .udpv6_recvmsg_exit_v519
                 .set_autoload(udpv6_vlen == Some(5));
 
-            let skel = open_skel.load().context(
-                "failed to load eBPF programs (check CAP_BPF + CAP_PERFMON or root privileges)",
-            )?;
+            let skel = open_skel.load().map_err(|err| {
+                let kernel_rel = read_kernel_release();
+                let btf_present = std::path::Path::new("/sys/kernel/btf/vmlinux").exists();
+                let err_chain = format!("{err:#}");
+                let raw_errno = extract_libbpf_errno(&err, &err_chain);
+                let (_, diag) = diagnose_bpf_load_error(
+                    &err_chain,
+                    raw_errno,
+                    kernel_rel.as_deref(),
+                    std::env::consts::ARCH,
+                    Some(btf_present),
+                );
+                anyhow!("{diag}")
+            })?;
 
             let mut links = Vec::new();
             let attach_req = |res: libbpf_rs::Result<Link>, name: &str| -> Result<Link> {

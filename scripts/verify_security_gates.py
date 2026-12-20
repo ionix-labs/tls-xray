@@ -144,15 +144,16 @@ def strip_c_rust_comments(src: str, is_rust: bool) -> str:
     return "".join(out)
 
 
+GO_IDENT_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:on_go|go_|golang|go(?![A-Za-z0-9_]))[A-Za-z0-9_]*"
+)
+
+
 def _is_go_identifier(text: str) -> bool:
     low = text.lower()
-    if any(k in low for k in ("go_", "golang", "crypto/x509", "on_go")):
+    if "crypto/x509" in low:
         return True
-    for ident in re.findall(r"\b[a-z_][a-z0-9_]*\b", low):
-        if ident.startswith("go") and ident not in ("goto", "good"):
-            if ident == "go" or ident.startswith("go_") or ident.startswith("golang"):
-                return True
-    return False
+    return bool(GO_IDENT_WORD_RE.search(low))
 
 
 def _extract_balanced_parens(code: str, open_paren_idx: int) -> str | None:
@@ -252,19 +253,27 @@ def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
                 seen_ssl.add(sym)
                 errors.append(f"{rel_label}: forbidden '{sym}' reference in BPF code")
 
-    for m in GO_URET_SEC_C_RE.finditer(code):
-        sec, decl = m.group(1), m.group(2)
-        if _is_go_identifier(sec) or _is_go_identifier(decl):
-            errors.append(
-                f"{rel_label}: forbidden Go uretprobe in SEC(\"{sec}\") declaration"
-            )
+    seen_uret: set[tuple[str, str]] = set()
+    for view in (code, pasted):
+        for m in GO_URET_SEC_C_RE.finditer(view):
+            sec, decl = m.group(1), m.group(2)
+            if _is_go_identifier(sec) or _is_go_identifier(decl):
+                key = ("sec", sec)
+                if key not in seen_uret:
+                    seen_uret.add(key)
+                    errors.append(
+                        f"{rel_label}: forbidden Go uretprobe in SEC(\"{sec}\") declaration"
+                    )
 
-    for m in GO_BPF_URETPROBE_C_RE.finditer(code):
-        fn = m.group(1)
-        if _is_go_identifier(fn):
-            errors.append(
-                f"{rel_label}: forbidden Go BPF_URETPROBE('{fn}')"
-            )
+        for m in GO_BPF_URETPROBE_C_RE.finditer(view):
+            fn = m.group(1)
+            if _is_go_identifier(fn):
+                key = ("bpf_uretprobe", fn)
+                if key not in seen_uret:
+                    seen_uret.add(key)
+                    errors.append(
+                        f"{rel_label}: forbidden Go BPF_URETPROBE('{fn}')"
+                    )
 
     return errors
 
@@ -391,7 +400,7 @@ def inspect_single_bpf_elf(elf_path: pathlib.Path, label: str) -> tuple[list[str
             errors.append(
                 f"BPF ELF ({label}) section [{idx}] '{name}' references forbidden SSL plaintext API"
             )
-        if low.startswith("uretprobe") and any(k in low for k in ("go_", "golang", "crypto/x509")):
+        if low.startswith("uretprobe") and _is_go_identifier(name):
             errors.append(
                 f"BPF ELF ({label}) section [{idx}] '{name}' is a forbidden Go uretprobe"
             )
@@ -549,16 +558,31 @@ def run_self_test() -> list[str]:
         + scan_rust_source("doc.rs", "// Never hook SSL_read_ex or SSL_peek\nfn ok() {}"),
     )
 
-    # 4. Go uretprobe C variants (BPF_URETPROBE, static __noinline, SEC("uretprobe/..."))
+    # 4. Go uretprobe C variants (BPF_URETPROBE, BPF_##URETPROBE, static __noinline, SEC("uretprobe/..."))
     expect_reject(
         "C BPF_URETPROBE(on_go_x509)",
         scan_c_source("go1.c", "int BPF_URETPROBE(on_go_x509_parse_cert, int ret) { return 0; }"),
+    )
+    expect_reject(
+        "C token paste BPF_##URETPROBE(on_go_x509)",
+        scan_c_source("go_paste1.c", "#define MK(f) BPF_##URETPROBE(on_go_x509_parse_cert, int ret)\n"),
+    )
+    expect_reject(
+        "C spaced token paste BPF_ ## URETPROBE(on_go_x509)",
+        scan_c_source("go_paste2.c", "int BPF_ ## URETPROBE(on_go_x509_parse_cert, int ret) { return 0; }"),
     )
     expect_reject(
         "C static __noinline SEC(uretprobe)",
         scan_c_source(
             "go2.c",
             'SEC("uretprobe/crypto/x509.ParseCertificate")\nstatic __noinline int BPF_KRETPROBE(on_go_parse, int ret) { return 0; }',
+        ),
+    )
+    expect_pass(
+        "C non-Go uretprobe with algo_id parameter (no substring false positive)",
+        scan_c_source(
+            "algo_ok.c",
+            'SEC("uretprobe")\nint BPF_KRETPROBE(on_ssl_cipher_exit, int algo_id) { return algo_id; }',
         ),
     )
     expect_pass(

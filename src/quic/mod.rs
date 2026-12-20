@@ -947,6 +947,11 @@ impl QuicInitialTracker {
                             return;
                         }
                     } else {
+                        // RFC 9000 §7.2: Client SCID is fixed across a connection's Initial packets.
+                        // Reject spoofed packets reusing the public DCID with a mismatched SCID.
+                        if self.client_scid.as_deref() != Some(dec.scid.as_slice()) {
+                            return;
+                        }
                         out.authenticated = true;
                         self.largest_client_pn = Some(
                             self.largest_client_pn

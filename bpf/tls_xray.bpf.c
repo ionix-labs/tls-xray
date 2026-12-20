@@ -440,7 +440,7 @@ static __always_inline void stamp_l1_to_l2(__u64 cookie) {
     }
 }
 
-/* Global BPF subprogram (O(1) verifier complexity across 5.14-el9 through 6.12+) */
+/* Global BPF subprogram (O(1) verifier complexity across RHEL 9.4+ / Linux 5.15 through 6.12+) */
 __noinline int tls_xray_step_record(__u32 slot, __u64 cookie, __u64 base, __u32 len, __u32 off) {
     struct tls_xray_scratch_l1 *sc = bpf_map_lookup_elem(&scratch_map, &slot);
     if (!sc) return -1;
@@ -643,7 +643,10 @@ static __always_inline int is_tcp_stream_at_start(struct sock *sk, int is_rx) {
         __u64 bytes_rx = BPF_CORE_READ(tp, bytes_received);
         if (bytes_rx == 0)
             return 1;
-        __u64 unread = (__u64)(__u32)(rcv_nxt - copied);
+        __s32 diff = (__s32)(rcv_nxt - copied);
+        if (diff < 0)
+            return 0;
+        __u64 unread = (__u64)(__u32)diff;
         return bytes_rx <= unread;
     } else {
         /* Before the first tcp_sendmsg() queues or sends data, bytes_sent == 0 and write_seq == snd_nxt. */

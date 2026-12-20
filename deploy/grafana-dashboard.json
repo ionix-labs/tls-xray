@@ -610,6 +610,10 @@
           {
             "matcher": { "id": "byName", "options": "Fail-Closed Errors /s" },
             "properties": [{ "id": "color", "value": { "fixedColor": "orange", "mode": "fixed" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Uprobe Capacity Rejections /s" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "yellow", "mode": "fixed" } }]
           }
         ]
       },
@@ -649,6 +653,12 @@
           "expr": "sum(rate(tls_xray_ebpf_fail_closed_errors_total[5m]))",
           "legendFormat": "Fail-Closed Errors /s",
           "refId": "E"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(tls_xray_uprobe_capacity_rejections_total[5m]))",
+          "legendFormat": "Uprobe Capacity Rejections /s",
+          "refId": "F"
         }
       ],
       "title": "RingBuf Health (Emitted Events, Drops & Fail-Closed)",

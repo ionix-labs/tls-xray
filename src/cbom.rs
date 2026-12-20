@@ -320,10 +320,16 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
             });
         }
 
-        if !obs.offered_pqc_signature_algorithms.is_empty() {
+        let pqc_sigs: BTreeSet<&str> = obs
+            .offered_pqc_signature_algorithms
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !pqc_sigs.is_empty() {
             props.push(CbomProperty {
                 name: "tls-xray:offered_pqc_signature_algorithms".to_string(),
-                value: obs.offered_pqc_signature_algorithms.join(","),
+                value: pqc_sigs.into_iter().collect::<Vec<_>>().join(","),
             });
         }
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -343,6 +343,8 @@ impl ConnectionState {
             .copied()
             .filter(|&s| is_pqc_signature_scheme(s))
             .map(signature_scheme_display)
+            .collect::<BTreeSet<String>>()
+            .into_iter()
             .collect();
 
         let mut obs = TlsCryptoObservation {
@@ -686,7 +688,14 @@ impl Correlator {
                 .quic_cid_to_flow
                 .get(&cid_lookup)
                 .copied()
-                .filter(|k| self.connections.contains_key(k));
+                .filter(|k| {
+                    self.connections.get(k).is_some_and(|c| {
+                        c.quic_tracker.as_ref().is_some_and(|t| {
+                            t.client_is_tx() == Some(is_tx)
+                                && t.latest_client_initial_dcid() == Some(dec.dcid.as_slice())
+                        })
+                    })
+                });
 
             let retry_candidate = if existing_by_dcid.is_none() && !dec.token.is_empty() {
                 self.quic_active_flows.get(&base_key).and_then(|flows| {
@@ -726,31 +735,36 @@ impl Correlator {
                 base_key
             };
 
-            let conn = if self.connections.contains_key(&conn_key) {
-                let c = self.connections.get_mut(&conn_key).expect("key checked");
-                c.update_meta_ref(&ev);
-                c
-            } else {
+            let existed = self.connections.contains_key(&conn_key);
+            if !existed {
                 self.ensure_capacity(ev.ts_ns);
                 self.connections
                     .entry(conn_key)
-                    .or_insert_with(|| ConnectionState::from_event_ref(&ev, conn_key))
+                    .or_insert_with(|| ConnectionState::from_event_ref(&ev, conn_key));
+            }
+            let out = {
+                let conn = self.connections.get_mut(&conn_key).expect("key checked");
+                conn.transport = Transport::Quic;
+                let out = conn
+                    .quic_tracker
+                    .get_or_insert_with(QuicInitialTracker::new)
+                    .ingest(is_tx, ev.payload);
+                if out.authenticated {
+                    if existed {
+                        conn.update_meta_ref(&ev);
+                    }
+                    if out.retry_reset {
+                        conn.handshake = TlsHandshakeTracker::new();
+                    }
+                    if !out.client_crypto.is_empty() {
+                        conn.handshake.ingest_quic_tx(&out.client_crypto);
+                    }
+                    if !out.server_crypto.is_empty() {
+                        conn.handshake.ingest_quic_rx(&out.server_crypto);
+                    }
+                }
+                out
             };
-            conn.transport = Transport::Quic;
-
-            let out = conn
-                .quic_tracker
-                .get_or_insert_with(QuicInitialTracker::new)
-                .ingest(is_tx, ev.payload);
-            if out.retry_reset {
-                conn.handshake = TlsHandshakeTracker::new();
-            }
-            if !out.client_crypto.is_empty() {
-                conn.handshake.ingest_quic_tx(&out.client_crypto);
-            }
-            if !out.server_crypto.is_empty() {
-                conn.handshake.ingest_quic_rx(&out.server_crypto);
-            }
 
             if out.retry_reset {
                 self.clear_conn_quic_cids(conn_key);
