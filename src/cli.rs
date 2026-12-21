@@ -6,6 +6,7 @@ use comfy_table::modifiers::UTF8_ROUND_CORNERS;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table};
 
+use crate::cbom::CbomSpecVersion;
 use crate::events::ProbeStats;
 use crate::model::{RiskLevel, TlsCryptoObservation, Transport};
 use crate::tls::{named_group_display, tls_version_name};
@@ -56,9 +57,13 @@ pub struct ScanArgs {
     #[arg(short, long, value_parser = humantime::parse_duration)]
     pub duration: Option<Duration>,
 
-    /// Export CycloneDX 1.6 CBOM JSON to this file path
+    /// Export CycloneDX CBOM JSON (1.6 or 1.7) to this file path
     #[arg(long)]
     pub cbom: Option<PathBuf>,
+
+    /// CycloneDX CBOM specification version (`1.6` or `1.7`, default `1.6`)
+    #[arg(long, value_enum, default_value_t = CbomSpecVersion::V1_6)]
+    pub cbom_spec: CbomSpecVersion,
 
     /// Periodically flush CycloneDX CBOM atomically during long-running scans (e.g. 60s; requires --cbom and > 0)
     #[arg(long, requires = "cbom", value_parser = parse_positive_duration)]

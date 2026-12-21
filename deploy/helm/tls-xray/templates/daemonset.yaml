@@ -52,6 +52,9 @@ spec:
             {{- end }}
             {{- if .Values.cbom.enabled }}
             - --cbom={{ .Values.cbom.path }}
+            {{- if .Values.cbom.specVersion }}
+            - --cbom-spec={{ .Values.cbom.specVersion }}
+            {{- end }}
             {{- if .Values.cbom.interval }}
             - --cbom-interval={{ .Values.cbom.interval }}
             {{- end }}

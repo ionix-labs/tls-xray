@@ -14,7 +14,9 @@ use clap::Parser;
 use serde_json::Value;
 
 use tls_xray::cbom::{
-    atomic_tmp_path, build_cbom, export_cbom_json, write_bytes_atomic, write_cbom_atomic,
+    atomic_tmp_path, build_cbom, build_cbom_with_spec, export_cbom_json,
+    export_cbom_json_with_spec, write_bytes_atomic, write_cbom_atomic, write_cbom_atomic_with_spec,
+    CbomSpecVersion,
 };
 use tls_xray::cli::Cli;
 use tls_xray::correlator::{
@@ -105,6 +107,83 @@ fn validate_official_cyclonedx_16_cbom(root: &Value) {
             "CBOM failed official OWASP CycloneDX 1.6 schema validation:\n{}",
             msgs.join("\n")
         );
+    }
+}
+
+/// Validate a serialized CBOM JSON document against the official OWASP CycloneDX 1.7
+/// `bom-1.7.schema.json` + `cryptography-defs.schema.json` + `spdx.schema.json` + `jsf-0.82.schema.json`
+/// (100% offline), with strict format validation enabled (`should_validate_formats(true)`).
+fn try_validate_official_cyclonedx_17_cbom(root: &Value) -> Result<(), Vec<String>> {
+    static VALIDATOR: OnceLock<jsonschema::JSONSchema> = OnceLock::new();
+    let validator = VALIDATOR.get_or_init(|| {
+        let bom_schema: Value =
+            serde_json::from_str(include_str!("fixtures/cyclonedx-1.7/bom-1.7.schema.json"))
+                .expect("parse official bom-1.7.schema.json");
+        let crypto_defs: Value = serde_json::from_str(include_str!(
+            "fixtures/cyclonedx-1.7/cryptography-defs.schema.json"
+        ))
+        .expect("parse official cryptography-defs.schema.json");
+        let spdx_schema: Value =
+            serde_json::from_str(include_str!("fixtures/cyclonedx-1.7/spdx.schema.json"))
+                .expect("parse official spdx.schema.json");
+        let jsf_schema: Value =
+            serde_json::from_str(include_str!("fixtures/cyclonedx-1.7/jsf-0.82.schema.json"))
+                .expect("parse official jsf-0.82.schema.json");
+
+        jsonschema::JSONSchema::options()
+            .should_validate_formats(true)
+            .with_document(
+                "http://cyclonedx.org/schema/cryptography-defs.schema.json".to_string(),
+                crypto_defs.clone(),
+            )
+            .with_document("cryptography-defs.schema.json".to_string(), crypto_defs)
+            .with_document(
+                "http://cyclonedx.org/schema/spdx.schema.json".to_string(),
+                spdx_schema.clone(),
+            )
+            .with_document("spdx.schema.json".to_string(), spdx_schema)
+            .with_document(
+                "http://cyclonedx.org/schema/jsf-0.82.schema.json".to_string(),
+                jsf_schema.clone(),
+            )
+            .with_document("jsf-0.82.schema.json".to_string(), jsf_schema)
+            .compile(&bom_schema)
+            .expect("compile official OWASP CycloneDX 1.7 bom-1.7.schema.json")
+    });
+
+    if let Err(errors) = validator.validate(root) {
+        let msgs: Vec<String> = errors
+            .take(20)
+            .map(|e| format!("{} (at {})", e, e.instance_path))
+            .collect();
+        return Err(msgs);
+    }
+    Ok(())
+}
+
+fn validate_official_cyclonedx_17_cbom(root: &Value) {
+    if let Err(msgs) = try_validate_official_cyclonedx_17_cbom(root) {
+        panic!(
+            "CBOM failed official OWASP CycloneDX 1.7 schema validation:\n{}",
+            msgs.join("\n")
+        );
+    }
+}
+
+fn collect_object_keys_recursive(val: &Value, keys: &mut HashSet<String>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                keys.insert(k.clone());
+                collect_object_keys_recursive(v, keys);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_object_keys_recursive(item, keys);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -6187,4 +6266,547 @@ fn test_r4_p2_9_write_bytes_atomic_rename_failure_cleans_tmp() {
     );
 
     let _ = std::fs::remove_dir_all(&dir_target);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2 (v0.4.0): CycloneDX 1.7 (ECMA-424 2nd Edition) CBOM Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_cyclonedx_17_cbom_full_matrix_isolation_and_cli() {
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let nb = Utc.with_ymd_and_hms(2026, 5, 20, 0, 0, 0).unwrap();
+    let na_ok = nb + Duration::days(30);
+
+    // 1. TCP PQC (X25519MLKEM768) + ECDSA-P-256 cert + container metadata
+    let mut ec_cert = synthetic_cert(nb, na_ok, false, "1.2.840.10045.4.3.2");
+    ec_cert.sha256_fingerprint =
+        "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+    ec_cert.pubkey_oid = "1.2.840.10045.2.1".to_string();
+    ec_cert.pubkey_alg_name = "ECDSA-P-256".to_string();
+    ec_cert.pubkey_bits = Some(256);
+
+    let obs_tcp_pqc = TlsCryptoObservation {
+        sock_cookie: 0x1701,
+        transport: Transport::Tcp,
+        pid: 1001,
+        comm: "curl".to_string(),
+        cgroup_id: 9001,
+        container_id: Some("aabbccddeeff".to_string()),
+        pod_uid: Some("12345678-1234-1234-1234-123456789abc".to_string()),
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2))),
+        src_port: 51001,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        dst_port: 443,
+        first_seen_ns: 1_000,
+        last_seen_ns: 2_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("pqc-tcp.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x11EC, 0x001D],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![0x0904, 0x0403],
+        offered_pqc_signature_algorithms: vec!["ML-DSA-44".to_string()],
+        negotiated_group: Some(0x11EC),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        sc081: Some(evaluate_sc081(&ec_cert, CertSource::PeerD2i, 0, now)),
+        leaf_cert: Some(ec_cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        risk_level: RiskLevel::MediumHybridPartial,
+        risk_reasons: vec![],
+    };
+
+    // 2. QUIC/HTTP3 PQC (X25519MLKEM768) + Ed25519 cert
+    let mut ed_cert = synthetic_cert(nb, na_ok, false, "1.3.101.112");
+    ed_cert.sha256_fingerprint =
+        "2222222222222222222222222222222222222222222222222222222222222222".to_string();
+    ed_cert.subject_cn = Some("quic.example.com".to_string());
+    let obs_quic = TlsCryptoObservation {
+        sock_cookie: 0x1702,
+        transport: Transport::Quic,
+        pid: 1002,
+        comm: "caddy".to_string(),
+        cgroup_id: 9002,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 3))),
+        src_port: 51002,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        dst_port: 443,
+        first_seen_ns: 2_000,
+        last_seen_ns: 3_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("quic.example.com".to_string()),
+        alpn: vec!["h3".to_string()],
+        cipher_suite: Some(0x1303),
+        offered_groups: vec![0x11EC, 0x001D],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![0x0807],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EC),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        sc081: Some(evaluate_sc081(&ed_cert, CertSource::GoX509, 0, now)),
+        leaf_cert: Some(ed_cert),
+        cert_source: Some(CertSource::GoX509),
+        chain_len: 1,
+        cert_verify_ret: None,
+        risk_level: RiskLevel::MediumHybridPartial,
+        risk_reasons: vec![],
+    };
+
+    // 3. Classical RSA-2048 SPKI + RSA-SHA256 + TLS 1.2 weak 3DES-EDE-CBC-SHA + X25519
+    let mut rsa_cert = synthetic_cert(nb, na_ok, false, "1.2.840.113549.1.1.11");
+    rsa_cert.sha256_fingerprint =
+        "3333333333333333333333333333333333333333333333333333333333333333".to_string();
+    rsa_cert.subject_cn = Some("legacy-rsa.example.com".to_string());
+    rsa_cert.pubkey_oid = "1.2.840.113549.1.1.1".to_string();
+    rsa_cert.pubkey_alg_name = "RSA-2048".to_string();
+    rsa_cert.pubkey_bits = Some(2048);
+    let obs_legacy = TlsCryptoObservation {
+        sock_cookie: 0x1703,
+        transport: Transport::Tcp,
+        pid: 1003,
+        comm: "openssl".to_string(),
+        cgroup_id: 9003,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 4))),
+        src_port: 51003,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        dst_port: 443,
+        first_seen_ns: 3_000,
+        last_seen_ns: 4_000,
+        tls_version: Some(TLS_VERSION_1_2),
+        sni: Some("legacy-rsa.example.com".to_string()),
+        alpn: vec![],
+        cipher_suite: Some(0x000A), // TLS_RSA_WITH_3DES_EDE_CBC_SHA
+        offered_groups: vec![0x001D, 0x0100],
+        key_share_groups: vec![],
+        offered_signature_algorithms: vec![0x0401],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x001D), // X25519
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        sc081: Some(evaluate_sc081(&rsa_cert, CertSource::PeerD2i, 0, now)),
+        leaf_cert: Some(rsa_cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        risk_level: RiskLevel::Critical,
+        risk_reasons: vec![],
+    };
+
+    // 4. ML-DSA-65 cert + FFDHE2048 + draft PQC 0x6399 (separate obs)
+    let mut mldsa_cert = synthetic_cert(nb, na_ok, false, "2.16.840.1.101.3.4.3.18");
+    mldsa_cert.sha256_fingerprint =
+        "4444444444444444444444444444444444444444444444444444444444444444".to_string();
+    mldsa_cert.subject_cn = Some("mldsa.example.com".to_string());
+    let obs_mldsa = TlsCryptoObservation {
+        sock_cookie: 0x1704,
+        transport: Transport::Tcp,
+        pid: 1004,
+        comm: "pqc-srv".to_string(),
+        cgroup_id: 9004,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 5))),
+        src_port: 51004,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
+        dst_port: 443,
+        first_seen_ns: 4_000,
+        last_seen_ns: 5_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("mldsa.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1301),
+        offered_groups: vec![0x6399, 0x0100],
+        key_share_groups: vec![0x6399],
+        offered_signature_algorithms: vec![0x0905],
+        offered_pqc_signature_algorithms: vec!["ML-DSA-65".to_string()],
+        negotiated_group: Some(0x6399), // X25519Kyber768Draft00 -> algorithmFamily must be None
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: true,
+        sc081: Some(evaluate_sc081(&mldsa_cert, CertSource::PeerD2i, 0, now)),
+        leaf_cert: Some(mldsa_cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        risk_level: RiskLevel::MediumHybridPartial,
+        risk_reasons: vec![],
+    };
+
+    // 5. Composite ML-DSA cert + secp384r1 KEX
+    let mut comp_cert = synthetic_cert(nb, na_ok, false, "2.16.840.1.101.3.4.3.18");
+    comp_cert.sha256_fingerprint =
+        "5555555555555555555555555555555555555555555555555555555555555555".to_string();
+    comp_cert.subject_cn = Some("composite.example.com".to_string());
+    comp_cert.sig_alg_oid = "1.3.6.1.5.5.7.6.46".to_string();
+    comp_cert.sig_alg_name = "id-MLDSA65-ECDSA-P384-SHA512".to_string();
+    comp_cert.pubkey_oid = "1.3.6.1.5.5.7.6.46".to_string();
+    comp_cert.pubkey_alg_name = "id-MLDSA65-ECDSA-P384-SHA512".to_string();
+    let obs_comp = TlsCryptoObservation {
+        sock_cookie: 0x1705,
+        transport: Transport::Tcp,
+        pid: 1005,
+        comm: "comp-cli".to_string(),
+        cgroup_id: 9005,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 6))),
+        src_port: 51005,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))),
+        dst_port: 443,
+        first_seen_ns: 5_000,
+        last_seen_ns: 6_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("composite.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x0018, 0x0100],
+        key_share_groups: vec![0x0018],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x0018), // secp384r1 -> ECDH + nist/P-384
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        sc081: Some(evaluate_sc081(&comp_cert, CertSource::PeerD2i, 0, now)),
+        leaf_cert: Some(comp_cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        risk_level: RiskLevel::HighPqcVulnerable,
+        risk_reasons: vec![],
+    };
+
+    let all_obs = vec![obs_tcp_pqc, obs_quic, obs_legacy, obs_mldsa, obs_comp];
+
+    // --- Verify CycloneDX 1.6 strict schema + ZERO 1.7 key leaks ---
+    let json_16 = export_cbom_json_with_spec(&all_obs, CbomSpecVersion::V1_6).unwrap();
+    let root_16: Value = serde_json::from_str(&json_16).unwrap();
+    validate_official_cyclonedx_16_cbom(&root_16);
+    assert_eq!(root_16["specVersion"], "1.6");
+    assert!(root_16.get("$schema").is_none());
+
+    let mut keys_16 = HashSet::new();
+    collect_object_keys_recursive(&root_16, &mut keys_16);
+    for forbidden_17_key in [
+        "certificateFileExtension",
+        "relatedCryptographicAssets",
+        "ellipticCurve",
+        "algorithmFamily",
+    ] {
+        assert!(
+            !keys_16.contains(forbidden_17_key),
+            "CycloneDX 1.6 CBOM leaked 1.7 key `{forbidden_17_key}`"
+        );
+    }
+
+    // --- Verify CycloneDX 1.7 strict schema + ZERO deprecated 1.6 keys ---
+    let json_17 = export_cbom_json_with_spec(&all_obs, CbomSpecVersion::V1_7).unwrap();
+    let root_17: Value = serde_json::from_str(&json_17).unwrap();
+    validate_official_cyclonedx_17_cbom(&root_17);
+    assert_eq!(
+        root_17["$schema"],
+        "http://cyclonedx.org/schema/bom-1.7.schema.json"
+    );
+    assert_eq!(root_17["specVersion"], "1.7");
+
+    let mut keys_17 = HashSet::new();
+    collect_object_keys_recursive(&root_17, &mut keys_17);
+    for deprecated_16_key in [
+        "curve",
+        "signatureAlgorithmRef",
+        "subjectPublicKeyRef",
+        "certificateExtension",
+        "algorithmRef",
+        "cryptoRefArray",
+    ] {
+        assert!(
+            !keys_17.contains(deprecated_16_key),
+            "CycloneDX 1.7 CBOM emitted deprecated 1.6 key `{deprecated_16_key}`"
+        );
+    }
+
+    // Verify specific 1.7 field mappings
+    let comps = root_17["components"].as_array().unwrap();
+    let find_comp = |bom_ref: &str| {
+        comps
+            .iter()
+            .find(|c| c["bom-ref"] == bom_ref)
+            .unwrap_or_else(|| panic!("missing component {bom_ref}"))
+    };
+
+    // X25519MLKEM768 -> algorithmFamily="ML-KEM", ellipticCurve=None
+    let kex_mlkem = find_comp("alg:kem:x25519mlkem768");
+    assert_eq!(
+        kex_mlkem["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "ML-KEM"
+    );
+    assert!(kex_mlkem["cryptoProperties"]["algorithmProperties"]
+        .get("ellipticCurve")
+        .is_none());
+
+    // X25519Kyber768Draft00 -> algorithmFamily=None
+    let kex_draft = find_comp("alg:kem:x25519kyber768draft00");
+    assert!(kex_draft["cryptoProperties"]["algorithmProperties"]
+        .get("algorithmFamily")
+        .is_none());
+
+    // X25519 -> ECDH + other/Curve25519
+    let kex_x25519 = find_comp("alg:key-agree:x25519");
+    assert_eq!(
+        kex_x25519["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "ECDH"
+    );
+    assert_eq!(
+        kex_x25519["cryptoProperties"]["algorithmProperties"]["ellipticCurve"],
+        "other/Curve25519"
+    );
+
+    // secp384r1 -> ECDH + nist/P-384
+    let kex_p384 = find_comp("alg:key-agree:secp384r1");
+    assert_eq!(
+        kex_p384["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "ECDH"
+    );
+    assert_eq!(
+        kex_p384["cryptoProperties"]["algorithmProperties"]["ellipticCurve"],
+        "nist/P-384"
+    );
+
+    // ECDSA-P-256 pubkey -> ECDSA + nist/P-256
+    let pk_ecdsa = find_comp("alg:pubkey:ecdsa-p-256");
+    assert_eq!(
+        pk_ecdsa["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "ECDSA"
+    );
+    assert_eq!(
+        pk_ecdsa["cryptoProperties"]["algorithmProperties"]["ellipticCurve"],
+        "nist/P-256"
+    );
+
+    // Ed25519 pubkey -> EdDSA + other/Ed25519
+    let pk_ed = find_comp("alg:pubkey:ed25519");
+    assert_eq!(
+        pk_ed["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "EdDSA"
+    );
+    assert_eq!(
+        pk_ed["cryptoProperties"]["algorithmProperties"]["ellipticCurve"],
+        "other/Ed25519"
+    );
+
+    // Generic RSA-2048 SPKI -> algorithmFamily=None (no bare "RSA" in CycloneDX 1.7 enum!)
+    let pk_rsa = find_comp("alg:pubkey:rsa-2048");
+    assert!(pk_rsa["cryptoProperties"]["algorithmProperties"]
+        .get("algorithmFamily")
+        .is_none());
+
+    // RSA-SHA256 sig -> RSASSA-PKCS1
+    let sig_rsa = find_comp("alg:signature:rsa-sha256");
+    assert_eq!(
+        sig_rsa["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "RSASSA-PKCS1"
+    );
+
+    // Composite ML-DSA -> Composite-ML-DSA + no ellipticCurve
+    let sig_comp = find_comp("alg:signature:id-mldsa65-ecdsa-p384-sha512");
+    assert_eq!(
+        sig_comp["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "Composite-ML-DSA"
+    );
+    assert!(sig_comp["cryptoProperties"]["algorithmProperties"]
+        .get("ellipticCurve")
+        .is_none());
+
+    // Certificate 1.7 uses certificateFileExtension="der" and relatedCryptographicAssets
+    let cert_comp =
+        find_comp("cert:sha256:1111111111111111111111111111111111111111111111111111111111111111");
+    assert_eq!(
+        cert_comp["cryptoProperties"]["certificateProperties"]["certificateFileExtension"],
+        "der"
+    );
+    let cert_rel = cert_comp["cryptoProperties"]["certificateProperties"]
+        ["relatedCryptographicAssets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cert_rel.len(), 2);
+    assert_eq!(cert_rel[0]["type"], "algorithm");
+    assert_eq!(cert_rel[1]["type"], "publicKey");
+
+    // Protocol (including QUIC) stays protocolProperties.type="tls" and has relatedCryptographicAssets
+    for proto in comps
+        .iter()
+        .filter(|c| c["cryptoProperties"]["assetType"] == "protocol")
+    {
+        assert_eq!(
+            proto["cryptoProperties"]["protocolProperties"]["type"],
+            "tls"
+        );
+        assert!(
+            proto["cryptoProperties"]["protocolProperties"]["relatedCryptographicAssets"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
+    }
+
+    // Atomic writer + CLI `--cbom-spec` (allowed without `--cbom`!)
+    let tmp_17 = std::env::temp_dir().join(format!("tls_xray_cbom17_{}.json", std::process::id()));
+    write_cbom_atomic_with_spec(&tmp_17, &all_obs, CbomSpecVersion::V1_7).unwrap();
+    let disk_val: Value = serde_json::from_str(&std::fs::read_to_string(&tmp_17).unwrap()).unwrap();
+    validate_official_cyclonedx_17_cbom(&disk_val);
+    let _ = std::fs::remove_file(&tmp_17);
+
+    let cli_default = Cli::try_parse_from(["tls-xray", "scan"]).unwrap();
+    let tls_xray::cli::Commands::Scan(args_def) = cli_default.command;
+    assert_eq!(args_def.cbom_spec, CbomSpecVersion::V1_6);
+
+    let cli_17_no_cbom = Cli::try_parse_from(["tls-xray", "scan", "--cbom-spec", "1.7"])
+        .expect("--cbom-spec must not require --cbom");
+    let tls_xray::cli::Commands::Scan(args_17) = cli_17_no_cbom.command;
+    assert_eq!(args_17.cbom_spec, CbomSpecVersion::V1_7);
+
+    let doc_17 = build_cbom_with_spec(&all_obs, CbomSpecVersion::V1_7);
+    assert_eq!(doc_17.spec_version, "1.7");
+}
+
+#[test]
+fn test_cyclonedx_17_cbom_negative_schema_tampering_cases() {
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let nb = Utc.with_ymd_and_hms(2026, 5, 20, 0, 0, 0).unwrap();
+    let na = nb + Duration::days(30);
+    let mut cert = synthetic_cert(nb, na, false, "1.2.840.10045.4.3.2");
+    cert.pubkey_oid = "1.2.840.10045.2.1".to_string();
+    cert.pubkey_alg_name = "ECDSA-P-256".to_string();
+    cert.pubkey_bits = Some(256);
+
+    let obs = TlsCryptoObservation {
+        sock_cookie: 0x1799,
+        transport: Transport::Tcp,
+        pid: 1799,
+        comm: "curl".to_string(),
+        cgroup_id: 1,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+        src_port: 40000,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        dst_port: 443,
+        first_seen_ns: 1,
+        last_seen_ns: 2,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("neg17.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x001D],
+        key_share_groups: vec![0x001D],
+        offered_signature_algorithms: vec![0x0403],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x001D),
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        sc081: Some(evaluate_sc081(&cert, CertSource::PeerD2i, 0, now)),
+        leaf_cert: Some(cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        risk_level: RiskLevel::HighPqcVulnerable,
+        risk_reasons: vec![],
+    };
+
+    let base_json = export_cbom_json_with_spec(&[obs], CbomSpecVersion::V1_7).unwrap();
+    let base: Value = serde_json::from_str(&base_json).unwrap();
+    validate_official_cyclonedx_17_cbom(&base);
+
+    // 1. Invalid algorithmFamily = "RSA" (not in official closed enum)
+    let mut t1 = base.clone();
+    let alg = t1["components"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|c| c["cryptoProperties"]["assetType"] == "algorithm")
+        .unwrap();
+    alg["cryptoProperties"]["algorithmProperties"]["algorithmFamily"] =
+        Value::String("RSA".to_string());
+    assert!(
+        try_validate_official_cyclonedx_17_cbom(&t1).is_err(),
+        "invalid algorithmFamily='RSA' must fail 1.7 schema"
+    );
+
+    // 2. Unnamespaced ellipticCurve = "X25519" (must be "other/Curve25519")
+    let mut t2 = base.clone();
+    let alg2 = t2["components"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|c| c["bom-ref"] == "alg:key-agree:x25519")
+        .unwrap();
+    alg2["cryptoProperties"]["algorithmProperties"]["ellipticCurve"] =
+        Value::String("X25519".to_string());
+    assert!(
+        try_validate_official_cyclonedx_17_cbom(&t2).is_err(),
+        "unnamespaced ellipticCurve='X25519' must fail 1.7 schema"
+    );
+
+    // 3. Additional unknown field on relatedCryptographicAssets item
+    let mut t3 = base.clone();
+    let cert_c = t3["components"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|c| c["cryptoProperties"]["assetType"] == "certificate")
+        .unwrap();
+    cert_c["cryptoProperties"]["certificateProperties"]["relatedCryptographicAssets"][0]
+        .as_object_mut()
+        .unwrap()
+        .insert("extraBogus".to_string(), Value::Bool(true));
+    assert!(
+        try_validate_official_cyclonedx_17_cbom(&t3).is_err(),
+        "extra field on relatedCryptographicAssets must fail 1.7 schema"
+    );
+
+    // 4. Invalid bomFormat & invalid RFC3339 timestamp
+    let mut t4a = base.clone();
+    t4a["bomFormat"] = Value::String("NotCycloneDX".to_string());
+    assert!(
+        try_validate_official_cyclonedx_17_cbom(&t4a).is_err(),
+        "invalid bomFormat must fail 1.7 schema"
+    );
+    let mut t4b = base.clone();
+    t4b["metadata"]["timestamp"] = Value::String("not-a-timestamp".to_string());
+    assert!(
+        try_validate_official_cyclonedx_17_cbom(&t4b).is_err(),
+        "invalid metadata.timestamp must fail 1.7 schema format check"
+    );
+
+    // 5. Additional unknown field on cryptoProperties (additionalProperties: false)
+    let mut t5 = base.clone();
+    t5["components"][0]["cryptoProperties"]
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "bogusCryptoField".to_string(),
+            Value::String("bad".to_string()),
+        );
+    assert!(
+        try_validate_official_cyclonedx_17_cbom(&t5).is_err(),
+        "extra field on cryptoProperties must fail 1.7 schema"
+    );
 }

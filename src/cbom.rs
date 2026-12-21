@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use chrono::{SecondsFormat, Utc};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -11,9 +13,38 @@ use crate::tls::{
 };
 use crate::x509::{lookup_algorithm_oid, ParsedCertificate};
 
-/// Top-level CycloneDX 1.6 Cryptography Bill of Materials (CBOM) JSON document (ECMA-424).
+/// Supported OWASP CycloneDX CBOM specification versions (ECMA-424).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
+pub enum CbomSpecVersion {
+    /// CycloneDX 1.6 (ECMA-424 1st Edition; default for backward compatibility)
+    #[default]
+    #[value(name = "1.6")]
+    V1_6,
+    /// CycloneDX 1.7 (ECMA-424 2nd Edition)
+    #[value(name = "1.7")]
+    V1_7,
+}
+
+impl CbomSpecVersion {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CbomSpecVersion::V1_6 => "1.6",
+            CbomSpecVersion::V1_7 => "1.7",
+        }
+    }
+}
+
+impl fmt::Display for CbomSpecVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Top-level CycloneDX 1.6 / 1.7 Cryptography Bill of Materials (CBOM) JSON document (ECMA-424).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CbomDocument {
+    #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     #[serde(rename = "bomFormat")]
     pub bom_format: String,
     #[serde(rename = "specVersion")]
@@ -93,33 +124,56 @@ pub struct CryptoProperties {
     pub oid: Option<String>,
 }
 
-/// Strictly compliant CycloneDX 1.6 `relatedCryptoMaterialProperties` (`additionalProperties: false`).
+/// CycloneDX 1.7 `relatedCryptographicAsset` reference (`additionalProperties: false`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RelatedCryptographicAsset {
+    #[serde(rename = "type")]
+    pub asset_type: String,
+    #[serde(rename = "ref")]
+    pub asset_ref: String,
+}
+
+/// Strictly compliant CycloneDX 1.6 / 1.7 `relatedCryptoMaterialProperties` (`additionalProperties: false`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelatedCryptoMaterialProperties {
     #[serde(rename = "type")]
     pub material_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// CycloneDX 1.6 only (omitted in 1.7).
     #[serde(rename = "algorithmRef", skip_serializing_if = "Option::is_none")]
     pub algorithm_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// CycloneDX 1.7 only (omitted in 1.6).
+    #[serde(
+        rename = "relatedCryptographicAssets",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub related_cryptographic_assets: Option<Vec<RelatedCryptographicAsset>>,
 }
 
-/// Strictly compliant CycloneDX 1.6 `algorithmProperties`.
+/// Strictly compliant CycloneDX 1.6 / 1.7 `algorithmProperties`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlgorithmProperties {
-    /// Strict CycloneDX 1.6 enum values only: `"kem"`, `"key-agree"`, `"signature"`, `"ae"`, `"block-cipher"`, `"hash"`.
+    /// Strict CycloneDX enum values only: `"kem"`, `"key-agree"`, `"signature"`, `"ae"`, `"block-cipher"`, `"hash"`.
     pub primitive: String,
+    /// CycloneDX 1.7 only (`cryptography-defs.schema.json#/definitions/algorithmFamiliesEnum`; omitted in 1.6).
+    #[serde(rename = "algorithmFamily", skip_serializing_if = "Option::is_none")]
+    pub algorithm_family: Option<String>,
     #[serde(
         rename = "parameterSetIdentifier",
         skip_serializing_if = "Option::is_none"
     )]
     pub parameter_set_identifier: Option<String>,
+    /// CycloneDX 1.6 only (deprecated in 1.7; omitted in 1.7).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curve: Option<String>,
+    /// CycloneDX 1.7 only (`cryptography-defs.schema.json#/definitions/ellipticCurvesEnum`; omitted in 1.6).
+    #[serde(rename = "ellipticCurve", skip_serializing_if = "Option::is_none")]
+    pub elliptic_curve: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(rename = "cryptoFunctions", skip_serializing_if = "Option::is_none")]
@@ -136,7 +190,7 @@ pub struct AlgorithmProperties {
     pub nist_quantum_security_level: Option<u8>,
 }
 
-/// Strictly compliant CycloneDX 1.6 `certificateProperties`.
+/// Strictly compliant CycloneDX 1.6 / 1.7 `certificateProperties`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertificateProperties {
     #[serde(rename = "subjectName", skip_serializing_if = "Option::is_none")]
@@ -147,11 +201,13 @@ pub struct CertificateProperties {
     pub not_valid_before: Option<String>,
     #[serde(rename = "notValidAfter", skip_serializing_if = "Option::is_none")]
     pub not_valid_after: Option<String>,
+    /// CycloneDX 1.6 only (omitted in 1.7).
     #[serde(
         rename = "signatureAlgorithmRef",
         skip_serializing_if = "Option::is_none"
     )]
     pub signature_algorithm_ref: Option<String>,
+    /// CycloneDX 1.6 only (omitted in 1.7).
     #[serde(
         rename = "subjectPublicKeyRef",
         skip_serializing_if = "Option::is_none"
@@ -159,14 +215,27 @@ pub struct CertificateProperties {
     pub subject_public_key_ref: Option<String>,
     #[serde(rename = "certificateFormat", skip_serializing_if = "Option::is_none")]
     pub certificate_format: Option<String>,
+    /// CycloneDX 1.6 only (omitted in 1.7).
     #[serde(
         rename = "certificateExtension",
         skip_serializing_if = "Option::is_none"
     )]
     pub certificate_extension: Option<String>,
+    /// CycloneDX 1.7 only (omitted in 1.6).
+    #[serde(
+        rename = "certificateFileExtension",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub certificate_file_extension: Option<String>,
+    /// CycloneDX 1.7 only (omitted in 1.6).
+    #[serde(
+        rename = "relatedCryptographicAssets",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub related_cryptographic_assets: Option<Vec<RelatedCryptographicAsset>>,
 }
 
-/// Strictly compliant CycloneDX 1.6 `protocolProperties`.
+/// Strictly compliant CycloneDX 1.6 / 1.7 `protocolProperties`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolProperties {
     #[serde(rename = "type")]
@@ -175,8 +244,15 @@ pub struct ProtocolProperties {
     pub version: Option<String>,
     #[serde(rename = "cipherSuites", skip_serializing_if = "Option::is_none")]
     pub cipher_suites: Option<Vec<ProtocolCipherSuite>>,
+    /// CycloneDX 1.6 only (omitted in 1.7).
     #[serde(rename = "cryptoRefArray", skip_serializing_if = "Option::is_none")]
     pub crypto_ref_array: Option<Vec<String>>,
+    /// CycloneDX 1.7 only (omitted in 1.6).
+    #[serde(
+        rename = "relatedCryptographicAssets",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub related_cryptographic_assets: Option<Vec<RelatedCryptographicAsset>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +274,14 @@ pub struct CbomDependency {
 
 /// Build a deduplicated, strictly CycloneDX 1.6 compliant CBOM document from correlated observations.
 pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
+    build_cbom_with_spec(observations, CbomSpecVersion::V1_6)
+}
+
+/// Build a deduplicated, strictly CycloneDX 1.6 or 1.7 compliant CBOM document from correlated observations.
+pub fn build_cbom_with_spec(
+    observations: &[TlsCryptoObservation],
+    spec: CbomSpecVersion,
+) -> CbomDocument {
     let mut protocol_components: Vec<CbomComponent> = Vec::with_capacity(observations.len());
     let mut algorithm_components: BTreeMap<String, CbomComponent> = BTreeMap::new();
     let mut material_components: BTreeMap<String, CbomComponent> = BTreeMap::new();
@@ -207,12 +291,17 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
 
     for (idx, obs) in observations.iter().enumerate() {
         let mut proto_deps: BTreeSet<String> = BTreeSet::new();
+        let mut proto_related: BTreeSet<RelatedCryptographicAsset> = BTreeSet::new();
         let mut cipher_suites_out: Vec<ProtocolCipherSuite> = Vec::new();
 
         // 1. Key exchange algorithm component (KEM or classical key-agree)
         if let Some(group_id) = obs.negotiated_group {
-            let kex_ref = register_named_group_algorithm(group_id, &mut algorithm_components);
-            proto_deps.insert(kex_ref);
+            let kex_ref = register_named_group_algorithm(group_id, spec, &mut algorithm_components);
+            proto_deps.insert(kex_ref.clone());
+            proto_related.insert(RelatedCryptographicAsset {
+                asset_type: "algorithm".to_string(),
+                asset_ref: kex_ref,
+            });
         }
 
         // 2. Cipher suite AEAD & hash algorithm components
@@ -224,13 +313,23 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
                     cs_info.mode,
                     cs_info.symmetric_bits,
                     cs_info.nist_quantum_level,
+                    spec,
                     &mut algorithm_components,
                 );
                 proto_deps.insert(aead_ref.clone());
+                proto_related.insert(RelatedCryptographicAsset {
+                    asset_type: "algorithm".to_string(),
+                    asset_ref: aead_ref.clone(),
+                });
                 cs_alg_refs.push(aead_ref);
 
-                let hash_ref = register_hash_algorithm(cs_info.hash, &mut algorithm_components);
+                let hash_ref =
+                    register_hash_algorithm(cs_info.hash, spec, &mut algorithm_components);
                 proto_deps.insert(hash_ref.clone());
+                proto_related.insert(RelatedCryptographicAsset {
+                    asset_type: "algorithm".to_string(),
+                    asset_ref: hash_ref.clone(),
+                });
                 cs_alg_refs.push(hash_ref);
             }
 
@@ -248,11 +347,16 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
             let (cert_ref, sig_ref, pk_mat_ref, pk_alg_ref) = register_certificate_component(
                 cert,
                 obs.sc081.as_ref(),
+                spec,
                 &mut algorithm_components,
                 &mut material_components,
                 &mut cert_components,
             );
             proto_deps.insert(cert_ref.clone());
+            proto_related.insert(RelatedCryptographicAsset {
+                asset_type: "certificate".to_string(),
+                asset_ref: cert_ref.clone(),
+            });
 
             let cert_deps = dependencies.entry(cert_ref).or_default();
             cert_deps.insert(sig_ref);
@@ -378,7 +482,23 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
             }
         }
 
-        let crypto_ref_vec: Vec<String> = proto_deps.iter().cloned().collect();
+        let (crypto_ref_array, related_cryptographic_assets) = match spec {
+            CbomSpecVersion::V1_6 => {
+                let refs: Vec<String> = proto_deps.iter().cloned().collect();
+                (if refs.is_empty() { None } else { Some(refs) }, None)
+            }
+            CbomSpecVersion::V1_7 => {
+                let assets: Vec<RelatedCryptographicAsset> = proto_related.into_iter().collect();
+                (
+                    None,
+                    if assets.is_empty() {
+                        None
+                    } else {
+                        Some(assets)
+                    },
+                )
+            }
+        };
 
         protocol_components.push(CbomComponent {
             component_type: "cryptographic-asset".to_string(),
@@ -398,11 +518,8 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
                     } else {
                         Some(cipher_suites_out)
                     },
-                    crypto_ref_array: if crypto_ref_vec.is_empty() {
-                        None
-                    } else {
-                        Some(crypto_ref_vec)
-                    },
+                    crypto_ref_array,
+                    related_cryptographic_assets,
                 }),
                 oid: None,
             },
@@ -431,9 +548,17 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
         })
         .collect();
 
+    let schema = match spec {
+        CbomSpecVersion::V1_6 => None,
+        CbomSpecVersion::V1_7 => {
+            Some("http://cyclonedx.org/schema/bom-1.7.schema.json".to_string())
+        }
+    };
+
     CbomDocument {
+        schema,
         bom_format: "CycloneDX".to_string(),
-        spec_version: "1.6".to_string(),
+        spec_version: spec.as_str().to_string(),
         serial_number: format!("urn:uuid:{}", Uuid::new_v4()),
         version: 1,
         metadata: CbomMetadata {
@@ -453,7 +578,15 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
 
 /// Export correlated TLS observations as pretty-printed CycloneDX 1.6 CBOM JSON.
 pub fn export_cbom_json(observations: &[TlsCryptoObservation]) -> anyhow::Result<String> {
-    let doc = build_cbom(observations);
+    export_cbom_json_with_spec(observations, CbomSpecVersion::V1_6)
+}
+
+/// Export correlated TLS observations as pretty-printed CycloneDX 1.6 or 1.7 CBOM JSON.
+pub fn export_cbom_json_with_spec(
+    observations: &[TlsCryptoObservation],
+    spec: CbomSpecVersion,
+) -> anyhow::Result<String> {
+    let doc = build_cbom_with_spec(observations, spec);
     Ok(serde_json::to_string_pretty(&doc)?)
 }
 
@@ -491,15 +624,113 @@ pub fn write_cbom_atomic(
     cbom_path: &std::path::Path,
     observations: &[TlsCryptoObservation],
 ) -> anyhow::Result<()> {
+    write_cbom_atomic_with_spec(cbom_path, observations, CbomSpecVersion::V1_6)
+}
+
+/// Atomically serialize and write a CycloneDX 1.6 or 1.7 CBOM JSON document via `<path>.tmp.<pid>` + rename.
+pub fn write_cbom_atomic_with_spec(
+    cbom_path: &std::path::Path,
+    observations: &[TlsCryptoObservation],
+    spec: CbomSpecVersion,
+) -> anyhow::Result<()> {
     use anyhow::Context;
 
-    let json = export_cbom_json(observations).context("serialize CycloneDX 1.6 CBOM")?;
+    let json = export_cbom_json_with_spec(observations, spec)
+        .with_context(|| format!("serialize CycloneDX {spec} CBOM"))?;
     write_bytes_atomic(cbom_path, json.as_bytes())
         .with_context(|| format!("atomically write CBOM JSON to {}", cbom_path.display()))
 }
 
+/// Map curve / ECDSA algorithm names to CycloneDX 1.7 `cryptography-defs.schema.json`
+/// `ellipticCurvesEnum` values. Hybrid KEMs and composite signatures map to `None`.
+fn cbom17_elliptic_curve(name_or_curve: &str) -> Option<&'static str> {
+    match name_or_curve {
+        "secp256r1" | "ECDSA-P-256" => Some("nist/P-256"),
+        "secp384r1" | "ECDSA-P-384" => Some("nist/P-384"),
+        "secp521r1" | "ECDSA-P-521" => Some("nist/P-521"),
+        "X25519" => Some("other/Curve25519"),
+        "X448" => Some("other/Curve448"),
+        "Ed25519" => Some("other/Ed25519"),
+        "Ed448" => Some("other/Ed448"),
+        "brainpoolP256r1" | "ECDSA-brainpoolP256r1" => Some("brainpool/brainpoolP256r1"),
+        "brainpoolP384r1" | "ECDSA-brainpoolP384r1" => Some("brainpool/brainpoolP384r1"),
+        _ => None,
+    }
+}
+
+/// Map TLS NamedGroup metadata to CycloneDX 1.7 `cryptography-defs.schema.json`
+/// `algorithmFamiliesEnum` values.
+fn cbom17_kex_algorithm_family(kind: NamedGroupKind, name: &str) -> Option<&'static str> {
+    match kind {
+        NamedGroupKind::HybridPqc | NamedGroupKind::PurePqc => Some("ML-KEM"),
+        NamedGroupKind::DraftPqc | NamedGroupKind::Unknown => None,
+        NamedGroupKind::Classical => {
+            if name.starts_with("ffdhe") {
+                Some("FFDH")
+            } else if matches!(
+                name,
+                "X25519" | "X448" | "secp256r1" | "secp384r1" | "secp521r1"
+            ) || name.starts_with("secp")
+                || name.starts_with("brainpool")
+            {
+                Some("ECDH")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Map symmetric AEAD / block-cipher names to CycloneDX 1.7 `algorithmFamiliesEnum`.
+fn cbom17_cipher_algorithm_family(name: &str) -> Option<&'static str> {
+    if name.starts_with("AES-") {
+        Some("AES")
+    } else if name == "ChaCha20-Poly1305" {
+        Some("ChaCha20")
+    } else if name == "3DES-EDE-CBC" {
+        Some("3DES")
+    } else {
+        None
+    }
+}
+
+/// Map hash names to CycloneDX 1.7 `algorithmFamiliesEnum`.
+fn cbom17_hash_algorithm_family(hash_name: &str) -> Option<&'static str> {
+    match hash_name {
+        "SHA-256" | "SHA-384" | "SHA-512" => Some("SHA-2"),
+        "SHA-1" => Some("SHA-1"),
+        _ => None,
+    }
+}
+
+/// Map X.509 signature / public-key algorithm names to CycloneDX 1.7 `algorithmFamiliesEnum`.
+/// Generic RSA SPKI keys without a specified padding scheme map to `None` (no bare `"RSA"` in enum).
+fn cbom17_sig_or_pubkey_algorithm_family(alg_name: &str) -> Option<&'static str> {
+    if alg_name.starts_with("ML-DSA-") {
+        Some("ML-DSA")
+    } else if alg_name.starts_with("SLH-DSA-") {
+        Some("SLH-DSA")
+    } else if alg_name.starts_with("id-MLDSA")
+        || alg_name.starts_with("MLDSA")
+        || alg_name.starts_with("Composite-ML-DSA")
+    {
+        Some("Composite-ML-DSA")
+    } else if alg_name.starts_with("ECDSA") {
+        Some("ECDSA")
+    } else if alg_name == "Ed25519" || alg_name == "Ed448" {
+        Some("EdDSA")
+    } else if alg_name.starts_with("RSA-SHA") || alg_name.starts_with("RSA-MD") {
+        Some("RSASSA-PKCS1")
+    } else if alg_name == "RSASSA-PSS" {
+        Some("RSASSA-PSS")
+    } else {
+        None
+    }
+}
+
 fn register_named_group_algorithm(
     group_id: u16,
+    spec: CbomSpecVersion,
     algs: &mut BTreeMap<String, CbomComponent>,
 ) -> String {
     if let Some(info) = lookup_named_group(group_id) {
@@ -513,6 +744,16 @@ fn register_named_group_algorithm(
                     vec!["keygen".to_string(), "keyderive".to_string()]
                 }
             };
+            let (algorithm_family, curve, elliptic_curve) = match spec {
+                CbomSpecVersion::V1_6 => (None, info.curve.map(str::to_string), None),
+                CbomSpecVersion::V1_7 => (
+                    cbom17_kex_algorithm_family(info.kind, info.name).map(str::to_string),
+                    None,
+                    info.curve
+                        .and_then(cbom17_elliptic_curve)
+                        .map(str::to_string),
+                ),
+            };
             CbomComponent {
                 component_type: "cryptographic-asset".to_string(),
                 bom_ref: bom_ref.clone(),
@@ -522,8 +763,10 @@ fn register_named_group_algorithm(
                     asset_type: "algorithm".to_string(),
                     algorithm_properties: Some(AlgorithmProperties {
                         primitive: info.cbom_primitive.to_string(),
+                        algorithm_family,
                         parameter_set_identifier: info.parameter_set_identifier.map(str::to_string),
-                        curve: info.curve.map(str::to_string),
+                        curve,
+                        elliptic_curve,
                         mode: None,
                         crypto_functions: Some(funcs),
                         classical_security_level: None,
@@ -551,8 +794,10 @@ fn register_named_group_algorithm(
                     asset_type: "algorithm".to_string(),
                     algorithm_properties: Some(AlgorithmProperties {
                         primitive: "key-agree".to_string(),
+                        algorithm_family: None,
                         parameter_set_identifier: None,
                         curve: None,
+                        elliptic_curve: None,
                         mode: None,
                         crypto_functions: Some(vec!["keyderive".to_string()]),
                         classical_security_level: None,
@@ -574,6 +819,7 @@ fn register_aead_algorithm(
     mode: Option<&str>,
     bits: u16,
     quantum_level: u8,
+    spec: CbomSpecVersion,
     algs: &mut BTreeMap<String, CbomComponent>,
 ) -> String {
     let (primitive, ref_prefix) = if mode == Some("cbc") {
@@ -591,6 +837,10 @@ fn register_aead_algorithm(
         "3DES-EDE-CBC" => 0,
         _ => quantum_level,
     };
+    let algorithm_family = match spec {
+        CbomSpecVersion::V1_6 => None,
+        CbomSpecVersion::V1_7 => cbom17_cipher_algorithm_family(name).map(str::to_string),
+    };
     let bom_ref = format!("{ref_prefix}:{}", sanitize_ref(name));
     algs.entry(bom_ref.clone())
         .or_insert_with(|| CbomComponent {
@@ -602,8 +852,10 @@ fn register_aead_algorithm(
                 asset_type: "algorithm".to_string(),
                 algorithm_properties: Some(AlgorithmProperties {
                     primitive: primitive.to_string(),
+                    algorithm_family,
                     parameter_set_identifier: Some(bits.to_string()),
                     curve: None,
+                    elliptic_curve: None,
                     mode: mode.map(str::to_string),
                     crypto_functions: Some(vec!["encrypt".to_string(), "decrypt".to_string()]),
                     classical_security_level: Some(bits as u32),
@@ -619,7 +871,11 @@ fn register_aead_algorithm(
     bom_ref
 }
 
-fn register_hash_algorithm(hash_name: &str, algs: &mut BTreeMap<String, CbomComponent>) -> String {
+fn register_hash_algorithm(
+    hash_name: &str,
+    spec: CbomSpecVersion,
+    algs: &mut BTreeMap<String, CbomComponent>,
+) -> String {
     let bom_ref = format!("alg:hash:{}", sanitize_ref(hash_name));
     // NIST PQC Security Category mapping for collision resistance:
     // SHA-256 -> Level 2, SHA-384 -> Level 4, SHA-512 -> Level 5, SHA-1 -> Level 0.
@@ -629,6 +885,10 @@ fn register_hash_algorithm(hash_name: &str, algs: &mut BTreeMap<String, CbomComp
         "SHA-512" => (Some("512"), 5u8, Some("2.16.840.1.101.3.4.2.3")),
         "SHA-1" => (Some("160"), 0u8, Some("1.3.14.3.2.26")),
         _ => (None, 0u8, None),
+    };
+    let algorithm_family = match spec {
+        CbomSpecVersion::V1_6 => None,
+        CbomSpecVersion::V1_7 => cbom17_hash_algorithm_family(hash_name).map(str::to_string),
     };
     algs.entry(bom_ref.clone())
         .or_insert_with(|| CbomComponent {
@@ -640,8 +900,10 @@ fn register_hash_algorithm(hash_name: &str, algs: &mut BTreeMap<String, CbomComp
                 asset_type: "algorithm".to_string(),
                 algorithm_properties: Some(AlgorithmProperties {
                     primitive: "hash".to_string(),
+                    algorithm_family,
                     parameter_set_identifier: param_set.map(str::to_string),
                     curve: None,
+                    elliptic_curve: None,
                     mode: None,
                     crypto_functions: Some(vec!["digest".to_string()]),
                     classical_security_level: None,
@@ -662,6 +924,8 @@ fn ec_curve_for_cert_pubkey(cert: &ParsedCertificate) -> Option<&'static str> {
         "ECDSA-P-256" => Some("secp256r1"),
         "ECDSA-P-384" => Some("secp384r1"),
         "ECDSA-P-521" => Some("secp521r1"),
+        "ECDSA-brainpoolP256r1" => Some("brainpoolP256r1"),
+        "ECDSA-brainpoolP384r1" => Some("brainpoolP384r1"),
         "Ed25519" => Some("Ed25519"),
         "Ed448" => Some("Ed448"),
         _ if cert.pubkey_oid == "1.2.840.10045.2.1" => match cert.pubkey_bits {
@@ -677,6 +941,7 @@ fn ec_curve_for_cert_pubkey(cert: &ParsedCertificate) -> Option<&'static str> {
 fn register_certificate_component(
     cert: &ParsedCertificate,
     sc081: Option<&crate::x509::Sc081Assessment>,
+    spec: CbomSpecVersion,
     algs: &mut BTreeMap<String, CbomComponent>,
     materials: &mut BTreeMap<String, CbomComponent>,
     certs: &mut BTreeMap<String, CbomComponent>,
@@ -684,6 +949,12 @@ fn register_certificate_component(
     // Register signature algorithm component
     let sig_ref = format!("alg:signature:{}", sanitize_ref(&cert.sig_alg_name));
     let sig_meta = lookup_algorithm_oid(&cert.sig_alg_oid);
+    let sig_family = match spec {
+        CbomSpecVersion::V1_6 => None,
+        CbomSpecVersion::V1_7 => {
+            cbom17_sig_or_pubkey_algorithm_family(&cert.sig_alg_name).map(str::to_string)
+        }
+    };
     algs.entry(sig_ref.clone())
         .or_insert_with(|| CbomComponent {
             component_type: "cryptographic-asset".to_string(),
@@ -694,10 +965,12 @@ fn register_certificate_component(
                 asset_type: "algorithm".to_string(),
                 algorithm_properties: Some(AlgorithmProperties {
                     primitive: "signature".to_string(),
+                    algorithm_family: sig_family,
                     parameter_set_identifier: sig_meta
                         .and_then(|m| m.parameter_set)
                         .map(str::to_string),
                     curve: None,
+                    elliptic_curve: None,
                     mode: None,
                     crypto_functions: Some(vec!["sign".to_string(), "verify".to_string()]),
                     classical_security_level: None,
@@ -711,14 +984,24 @@ fn register_certificate_component(
             properties: Vec::new(),
         });
 
-    // Register subject public key algorithm component (primitive = "signature" per CycloneDX 1.6 enum)
+    // Register subject public key algorithm component (primitive = "signature" per CycloneDX enum)
     let pk_alg_ref = format!("alg:pubkey:{}", sanitize_ref(&cert.pubkey_alg_name));
     let pk_meta = lookup_algorithm_oid(&cert.pubkey_oid);
     let pk_param = cert
         .pubkey_bits
         .map(|b| b.to_string())
         .or_else(|| pk_meta.and_then(|m| m.parameter_set).map(str::to_string));
-    let pk_curve = ec_curve_for_cert_pubkey(cert).map(str::to_string);
+    let raw_pk_curve = ec_curve_for_cert_pubkey(cert);
+    let (pk_family, pk_curve, pk_elliptic_curve) = match spec {
+        CbomSpecVersion::V1_6 => (None, raw_pk_curve.map(str::to_string), None),
+        CbomSpecVersion::V1_7 => (
+            cbom17_sig_or_pubkey_algorithm_family(&cert.pubkey_alg_name).map(str::to_string),
+            None,
+            raw_pk_curve
+                .and_then(cbom17_elliptic_curve)
+                .map(str::to_string),
+        ),
+    };
 
     algs.entry(pk_alg_ref.clone())
         .or_insert_with(|| CbomComponent {
@@ -730,8 +1013,10 @@ fn register_certificate_component(
                 asset_type: "algorithm".to_string(),
                 algorithm_properties: Some(AlgorithmProperties {
                     primitive: "signature".to_string(),
+                    algorithm_family: pk_family,
                     parameter_set_identifier: pk_param,
                     curve: pk_curve,
+                    elliptic_curve: pk_elliptic_curve,
                     mode: None,
                     crypto_functions: Some(vec!["keygen".to_string(), "verify".to_string()]),
                     classical_security_level: None,
@@ -745,8 +1030,18 @@ fn register_certificate_component(
             properties: Vec::new(),
         });
 
-    // Register CycloneDX 1.6 `related-crypto-material` component for `certificateProperties.subjectPublicKeyRef`
+    // Register `related-crypto-material` public-key component
     let pk_mat_ref = format!("key:spki:sha256:{}", cert.sha256_fingerprint);
+    let (rcm_algorithm_ref, rcm_related_assets) = match spec {
+        CbomSpecVersion::V1_6 => (Some(pk_alg_ref.clone()), None),
+        CbomSpecVersion::V1_7 => (
+            None,
+            Some(vec![RelatedCryptographicAsset {
+                asset_type: "algorithm".to_string(),
+                asset_ref: pk_alg_ref.clone(),
+            }]),
+        ),
+    };
     materials
         .entry(pk_mat_ref.clone())
         .or_insert_with(|| CbomComponent {
@@ -761,9 +1056,10 @@ fn register_certificate_component(
                 related_crypto_material_properties: Some(RelatedCryptoMaterialProperties {
                     material_type: "public-key".to_string(),
                     state: Some("active".to_string()),
-                    algorithm_ref: Some(pk_alg_ref.clone()),
+                    algorithm_ref: rcm_algorithm_ref,
                     size: cert.pubkey_bits,
                     format: Some("SPKI".to_string()),
+                    related_cryptographic_assets: rcm_related_assets,
                 }),
                 protocol_properties: None,
                 oid: None,
@@ -814,6 +1110,38 @@ fn register_certificate_component(
                 format!("cert:{fp}")
             });
 
+        let (
+            signature_algorithm_ref,
+            subject_public_key_ref,
+            certificate_extension,
+            certificate_file_extension,
+            related_cryptographic_assets,
+        ) = match spec {
+            CbomSpecVersion::V1_6 => (
+                Some(sig_ref.clone()),
+                Some(pk_mat_ref.clone()),
+                Some("der".to_string()),
+                None,
+                None,
+            ),
+            CbomSpecVersion::V1_7 => (
+                None,
+                None,
+                None,
+                Some("der".to_string()),
+                Some(vec![
+                    RelatedCryptographicAsset {
+                        asset_type: "algorithm".to_string(),
+                        asset_ref: sig_ref.clone(),
+                    },
+                    RelatedCryptographicAsset {
+                        asset_type: "publicKey".to_string(),
+                        asset_ref: pk_mat_ref.clone(),
+                    },
+                ]),
+            ),
+        };
+
         CbomComponent {
             component_type: "cryptographic-asset".to_string(),
             bom_ref: cert_ref.clone(),
@@ -831,10 +1159,12 @@ fn register_certificate_component(
                     not_valid_after: Some(
                         cert.not_after.to_rfc3339_opts(SecondsFormat::Secs, true),
                     ),
-                    signature_algorithm_ref: Some(sig_ref.clone()),
-                    subject_public_key_ref: Some(pk_mat_ref.clone()),
+                    signature_algorithm_ref,
+                    subject_public_key_ref,
                     certificate_format: Some("X.509".to_string()),
-                    certificate_extension: Some("der".to_string()),
+                    certificate_extension,
+                    certificate_file_extension,
+                    related_cryptographic_assets,
                 }),
                 related_crypto_material_properties: None,
                 protocol_properties: None,

@@ -78,6 +78,7 @@ serviceMonitor:
 
 cbom:
   enabled: true
+  specVersion: "1.6"
   path: /var/run/tls-xray/cbom.json
   interval: 60s
   emptyDirSizeLimit: 16Mi

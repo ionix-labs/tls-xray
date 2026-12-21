@@ -111,7 +111,11 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
                 if let (Some(ref cbom_path), Some(interval)) = (&args.cbom, args.cbom_interval) {
                     if last_cbom_flush.elapsed() >= interval {
                         let obs = correlator.observations();
-                        if let Err(err) = tls_xray::cbom::write_cbom_atomic(cbom_path, &obs) {
+                        if let Err(err) = tls_xray::cbom::write_cbom_atomic_with_spec(
+                            cbom_path,
+                            &obs,
+                            args.cbom_spec,
+                        ) {
                             eprintln!(
                                 "tls-xray warning: periodic CBOM write to {} failed: {err:#}",
                                 cbom_path.display()
@@ -158,9 +162,13 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
     }
 
     if let Some(cbom_path) = &args.cbom {
-        tls_xray::cbom::write_cbom_atomic(cbom_path, &observations)?;
+        tls_xray::cbom::write_cbom_atomic_with_spec(cbom_path, &observations, args.cbom_spec)?;
         if !args.quiet {
-            eprintln!("Wrote CycloneDX 1.6 CBOM JSON to {}", cbom_path.display());
+            eprintln!(
+                "Wrote CycloneDX {} CBOM JSON to {}",
+                args.cbom_spec,
+                cbom_path.display()
+            );
         }
     }
 
