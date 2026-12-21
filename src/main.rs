@@ -48,7 +48,10 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
             let srv = MetricsServer::start(addr)
                 .with_context(|| format!("start Prometheus /metrics server on {addr}"))?;
             if !args.quiet {
-                eprintln!("Prometheus /metrics listening on http://{}/metrics", srv.local_addr());
+                eprintln!(
+                    "Prometheus /metrics listening on http://{}/metrics",
+                    srv.local_addr()
+                );
             }
             Some(srv)
         }
@@ -145,8 +148,8 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
             }
         }
         OutputFormat::Jsonl => {
-            let jsonl = render_observations_jsonl(&observations)
-                .context("serialize observations JSONL")?;
+            let jsonl =
+                render_observations_jsonl(&observations).context("serialize observations JSONL")?;
             print!("{jsonl}");
             if !args.quiet {
                 eprintln!("{}", render_summary(&observations, &stats));
@@ -164,8 +167,12 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<ExitCode> {
     if let Some(json_path) = &args.json {
         let raw =
             serde_json::to_string_pretty(&observations).context("serialize observations JSON")?;
-        tls_xray::cbom::write_bytes_atomic(json_path, raw.as_bytes())
-            .with_context(|| format!("atomically write observations JSON to {}", json_path.display()))?;
+        tls_xray::cbom::write_bytes_atomic(json_path, raw.as_bytes()).with_context(|| {
+            format!(
+                "atomically write observations JSON to {}",
+                json_path.display()
+            )
+        })?;
         if !args.quiet {
             eprintln!("Wrote observations JSON to {}", json_path.display());
         }

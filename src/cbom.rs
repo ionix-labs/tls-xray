@@ -72,9 +72,15 @@ pub struct CbomProperty {
 pub struct CryptoProperties {
     #[serde(rename = "assetType")]
     pub asset_type: String,
-    #[serde(rename = "algorithmProperties", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "algorithmProperties",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub algorithm_properties: Option<AlgorithmProperties>,
-    #[serde(rename = "certificateProperties", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "certificateProperties",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub certificate_properties: Option<CertificateProperties>,
     #[serde(
         rename = "relatedCryptoMaterialProperties",
@@ -107,7 +113,10 @@ pub struct RelatedCryptoMaterialProperties {
 pub struct AlgorithmProperties {
     /// Strict CycloneDX 1.6 enum values only: `"kem"`, `"key-agree"`, `"signature"`, `"ae"`, `"block-cipher"`, `"hash"`.
     pub primitive: String,
-    #[serde(rename = "parameterSetIdentifier", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "parameterSetIdentifier",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parameter_set_identifier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curve: Option<String>,
@@ -115,9 +124,15 @@ pub struct AlgorithmProperties {
     pub mode: Option<String>,
     #[serde(rename = "cryptoFunctions", skip_serializing_if = "Option::is_none")]
     pub crypto_functions: Option<Vec<String>>,
-    #[serde(rename = "classicalSecurityLevel", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "classicalSecurityLevel",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub classical_security_level: Option<u32>,
-    #[serde(rename = "nistQuantumSecurityLevel", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "nistQuantumSecurityLevel",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub nist_quantum_security_level: Option<u8>,
 }
 
@@ -132,13 +147,22 @@ pub struct CertificateProperties {
     pub not_valid_before: Option<String>,
     #[serde(rename = "notValidAfter", skip_serializing_if = "Option::is_none")]
     pub not_valid_after: Option<String>,
-    #[serde(rename = "signatureAlgorithmRef", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "signatureAlgorithmRef",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub signature_algorithm_ref: Option<String>,
-    #[serde(rename = "subjectPublicKeyRef", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "subjectPublicKeyRef",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub subject_public_key_ref: Option<String>,
     #[serde(rename = "certificateFormat", skip_serializing_if = "Option::is_none")]
     pub certificate_format: Option<String>,
-    #[serde(rename = "certificateExtension", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "certificateExtension",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub certificate_extension: Option<String>,
 }
 
@@ -242,7 +266,12 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
 
         // 4. Protocol component representing this observed runtime TLS connection
         let endpoint = obs.endpoint_display();
-        let base_proto_ref = format!("proto:tls:{}:{}:{}", obs.sock_cookie, obs.pid, sanitize_ref(&endpoint));
+        let base_proto_ref = format!(
+            "proto:tls:{}:{}:{}",
+            obs.sock_cookie,
+            obs.pid,
+            sanitize_ref(&endpoint)
+        );
         let proto_ref = if used_proto_refs.insert(base_proto_ref.clone()) {
             base_proto_ref
         } else {
@@ -251,7 +280,10 @@ pub fn build_cbom(observations: &[TlsCryptoObservation]) -> CbomDocument {
             dedup_ref
         };
 
-        let ver_short = obs.tls_version.and_then(tls_version_short).map(str::to_string);
+        let ver_short = obs
+            .tls_version
+            .and_then(tls_version_short)
+            .map(str::to_string);
         let target_label = obs.sni.as_deref().unwrap_or(endpoint.as_str());
         let proto_name = match (obs.transport, ver_short.as_deref()) {
             (Transport::Quic, Some(v)) => format!("TLS {v} / QUIC ({target_label})"),
@@ -439,8 +471,7 @@ pub fn write_bytes_atomic(target: &std::path::Path, data: &[u8]) -> anyhow::Resu
     let tmp_path = atomic_tmp_path(target);
     if let Err(err) = std::fs::write(&tmp_path, data) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("write temporary file to {}", tmp_path.display()));
+        return Err(err).with_context(|| format!("write temporary file to {}", tmp_path.display()));
     }
     if let Err(err) = std::fs::rename(&tmp_path, target) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -510,29 +541,30 @@ fn register_named_group_algorithm(
     } else {
         let name = named_group_display(group_id);
         let bom_ref = format!("alg:key-agree:{}", sanitize_ref(&name));
-        algs.entry(bom_ref.clone()).or_insert_with(|| CbomComponent {
-            component_type: "cryptographic-asset".to_string(),
-            bom_ref: bom_ref.clone(),
-            name,
-            version: None,
-            crypto_properties: CryptoProperties {
-                asset_type: "algorithm".to_string(),
-                algorithm_properties: Some(AlgorithmProperties {
-                    primitive: "key-agree".to_string(),
-                    parameter_set_identifier: None,
-                    curve: None,
-                    mode: None,
-                    crypto_functions: Some(vec!["keyderive".to_string()]),
-                    classical_security_level: None,
-                    nist_quantum_security_level: Some(0),
-                }),
-                certificate_properties: None,
-                related_crypto_material_properties: None,
-                protocol_properties: None,
-                oid: None,
-            },
-            properties: Vec::new(),
-        });
+        algs.entry(bom_ref.clone())
+            .or_insert_with(|| CbomComponent {
+                component_type: "cryptographic-asset".to_string(),
+                bom_ref: bom_ref.clone(),
+                name,
+                version: None,
+                crypto_properties: CryptoProperties {
+                    asset_type: "algorithm".to_string(),
+                    algorithm_properties: Some(AlgorithmProperties {
+                        primitive: "key-agree".to_string(),
+                        parameter_set_identifier: None,
+                        curve: None,
+                        mode: None,
+                        crypto_functions: Some(vec!["keyderive".to_string()]),
+                        classical_security_level: None,
+                        nist_quantum_security_level: Some(0),
+                    }),
+                    certificate_properties: None,
+                    related_crypto_material_properties: None,
+                    protocol_properties: None,
+                    oid: None,
+                },
+                properties: Vec::new(),
+            });
         bom_ref
     }
 }
@@ -560,36 +592,34 @@ fn register_aead_algorithm(
         _ => quantum_level,
     };
     let bom_ref = format!("{ref_prefix}:{}", sanitize_ref(name));
-    algs.entry(bom_ref.clone()).or_insert_with(|| CbomComponent {
-        component_type: "cryptographic-asset".to_string(),
-        bom_ref: bom_ref.clone(),
-        name: name.to_string(),
-        version: None,
-        crypto_properties: CryptoProperties {
-            asset_type: "algorithm".to_string(),
-            algorithm_properties: Some(AlgorithmProperties {
-                primitive: primitive.to_string(),
-                parameter_set_identifier: Some(bits.to_string()),
-                curve: None,
-                mode: mode.map(str::to_string),
-                crypto_functions: Some(vec!["encrypt".to_string(), "decrypt".to_string()]),
-                classical_security_level: Some(bits as u32),
-                nist_quantum_security_level: Some(canonical_quantum_level),
-            }),
-            certificate_properties: None,
-            related_crypto_material_properties: None,
-            protocol_properties: None,
-            oid: None,
-        },
-        properties: Vec::new(),
-    });
+    algs.entry(bom_ref.clone())
+        .or_insert_with(|| CbomComponent {
+            component_type: "cryptographic-asset".to_string(),
+            bom_ref: bom_ref.clone(),
+            name: name.to_string(),
+            version: None,
+            crypto_properties: CryptoProperties {
+                asset_type: "algorithm".to_string(),
+                algorithm_properties: Some(AlgorithmProperties {
+                    primitive: primitive.to_string(),
+                    parameter_set_identifier: Some(bits.to_string()),
+                    curve: None,
+                    mode: mode.map(str::to_string),
+                    crypto_functions: Some(vec!["encrypt".to_string(), "decrypt".to_string()]),
+                    classical_security_level: Some(bits as u32),
+                    nist_quantum_security_level: Some(canonical_quantum_level),
+                }),
+                certificate_properties: None,
+                related_crypto_material_properties: None,
+                protocol_properties: None,
+                oid: None,
+            },
+            properties: Vec::new(),
+        });
     bom_ref
 }
 
-fn register_hash_algorithm(
-    hash_name: &str,
-    algs: &mut BTreeMap<String, CbomComponent>,
-) -> String {
+fn register_hash_algorithm(hash_name: &str, algs: &mut BTreeMap<String, CbomComponent>) -> String {
     let bom_ref = format!("alg:hash:{}", sanitize_ref(hash_name));
     // NIST PQC Security Category mapping for collision resistance:
     // SHA-256 -> Level 2, SHA-384 -> Level 4, SHA-512 -> Level 5, SHA-1 -> Level 0.
@@ -600,29 +630,30 @@ fn register_hash_algorithm(
         "SHA-1" => (Some("160"), 0u8, Some("1.3.14.3.2.26")),
         _ => (None, 0u8, None),
     };
-    algs.entry(bom_ref.clone()).or_insert_with(|| CbomComponent {
-        component_type: "cryptographic-asset".to_string(),
-        bom_ref: bom_ref.clone(),
-        name: hash_name.to_string(),
-        version: None,
-        crypto_properties: CryptoProperties {
-            asset_type: "algorithm".to_string(),
-            algorithm_properties: Some(AlgorithmProperties {
-                primitive: "hash".to_string(),
-                parameter_set_identifier: param_set.map(str::to_string),
-                curve: None,
-                mode: None,
-                crypto_functions: Some(vec!["digest".to_string()]),
-                classical_security_level: None,
-                nist_quantum_security_level: Some(q_level),
-            }),
-            certificate_properties: None,
-            related_crypto_material_properties: None,
-            protocol_properties: None,
-            oid: oid.map(str::to_string),
-        },
-        properties: Vec::new(),
-    });
+    algs.entry(bom_ref.clone())
+        .or_insert_with(|| CbomComponent {
+            component_type: "cryptographic-asset".to_string(),
+            bom_ref: bom_ref.clone(),
+            name: hash_name.to_string(),
+            version: None,
+            crypto_properties: CryptoProperties {
+                asset_type: "algorithm".to_string(),
+                algorithm_properties: Some(AlgorithmProperties {
+                    primitive: "hash".to_string(),
+                    parameter_set_identifier: param_set.map(str::to_string),
+                    curve: None,
+                    mode: None,
+                    crypto_functions: Some(vec!["digest".to_string()]),
+                    classical_security_level: None,
+                    nist_quantum_security_level: Some(q_level),
+                }),
+                certificate_properties: None,
+                related_crypto_material_properties: None,
+                protocol_properties: None,
+                oid: oid.map(str::to_string),
+            },
+            properties: Vec::new(),
+        });
     bom_ref
 }
 
@@ -653,31 +684,32 @@ fn register_certificate_component(
     // Register signature algorithm component
     let sig_ref = format!("alg:signature:{}", sanitize_ref(&cert.sig_alg_name));
     let sig_meta = lookup_algorithm_oid(&cert.sig_alg_oid);
-    algs.entry(sig_ref.clone()).or_insert_with(|| CbomComponent {
-        component_type: "cryptographic-asset".to_string(),
-        bom_ref: sig_ref.clone(),
-        name: cert.sig_alg_name.clone(),
-        version: None,
-        crypto_properties: CryptoProperties {
-            asset_type: "algorithm".to_string(),
-            algorithm_properties: Some(AlgorithmProperties {
-                primitive: "signature".to_string(),
-                parameter_set_identifier: sig_meta
-                    .and_then(|m| m.parameter_set)
-                    .map(str::to_string),
-                curve: None,
-                mode: None,
-                crypto_functions: Some(vec!["sign".to_string(), "verify".to_string()]),
-                classical_security_level: None,
-                nist_quantum_security_level: Some(cert.sig_alg_quantum_level),
-            }),
-            certificate_properties: None,
-            related_crypto_material_properties: None,
-            protocol_properties: None,
-            oid: Some(cert.sig_alg_oid.clone()),
-        },
-        properties: Vec::new(),
-    });
+    algs.entry(sig_ref.clone())
+        .or_insert_with(|| CbomComponent {
+            component_type: "cryptographic-asset".to_string(),
+            bom_ref: sig_ref.clone(),
+            name: cert.sig_alg_name.clone(),
+            version: None,
+            crypto_properties: CryptoProperties {
+                asset_type: "algorithm".to_string(),
+                algorithm_properties: Some(AlgorithmProperties {
+                    primitive: "signature".to_string(),
+                    parameter_set_identifier: sig_meta
+                        .and_then(|m| m.parameter_set)
+                        .map(str::to_string),
+                    curve: None,
+                    mode: None,
+                    crypto_functions: Some(vec!["sign".to_string(), "verify".to_string()]),
+                    classical_security_level: None,
+                    nist_quantum_security_level: Some(cert.sig_alg_quantum_level),
+                }),
+                certificate_properties: None,
+                related_crypto_material_properties: None,
+                protocol_properties: None,
+                oid: Some(cert.sig_alg_oid.clone()),
+            },
+            properties: Vec::new(),
+        });
 
     // Register subject public key algorithm component (primitive = "signature" per CycloneDX 1.6 enum)
     let pk_alg_ref = format!("alg:pubkey:{}", sanitize_ref(&cert.pubkey_alg_name));
@@ -688,53 +720,56 @@ fn register_certificate_component(
         .or_else(|| pk_meta.and_then(|m| m.parameter_set).map(str::to_string));
     let pk_curve = ec_curve_for_cert_pubkey(cert).map(str::to_string);
 
-    algs.entry(pk_alg_ref.clone()).or_insert_with(|| CbomComponent {
-        component_type: "cryptographic-asset".to_string(),
-        bom_ref: pk_alg_ref.clone(),
-        name: cert.pubkey_alg_name.clone(),
-        version: None,
-        crypto_properties: CryptoProperties {
-            asset_type: "algorithm".to_string(),
-            algorithm_properties: Some(AlgorithmProperties {
-                primitive: "signature".to_string(),
-                parameter_set_identifier: pk_param,
-                curve: pk_curve,
-                mode: None,
-                crypto_functions: Some(vec!["keygen".to_string(), "verify".to_string()]),
-                classical_security_level: None,
-                nist_quantum_security_level: Some(cert.pubkey_quantum_level),
-            }),
-            certificate_properties: None,
-            related_crypto_material_properties: None,
-            protocol_properties: None,
-            oid: Some(cert.pubkey_oid.clone()),
-        },
-        properties: Vec::new(),
-    });
+    algs.entry(pk_alg_ref.clone())
+        .or_insert_with(|| CbomComponent {
+            component_type: "cryptographic-asset".to_string(),
+            bom_ref: pk_alg_ref.clone(),
+            name: cert.pubkey_alg_name.clone(),
+            version: None,
+            crypto_properties: CryptoProperties {
+                asset_type: "algorithm".to_string(),
+                algorithm_properties: Some(AlgorithmProperties {
+                    primitive: "signature".to_string(),
+                    parameter_set_identifier: pk_param,
+                    curve: pk_curve,
+                    mode: None,
+                    crypto_functions: Some(vec!["keygen".to_string(), "verify".to_string()]),
+                    classical_security_level: None,
+                    nist_quantum_security_level: Some(cert.pubkey_quantum_level),
+                }),
+                certificate_properties: None,
+                related_crypto_material_properties: None,
+                protocol_properties: None,
+                oid: Some(cert.pubkey_oid.clone()),
+            },
+            properties: Vec::new(),
+        });
 
     // Register CycloneDX 1.6 `related-crypto-material` component for `certificateProperties.subjectPublicKeyRef`
     let pk_mat_ref = format!("key:spki:sha256:{}", cert.sha256_fingerprint);
-    materials.entry(pk_mat_ref.clone()).or_insert_with(|| CbomComponent {
-        component_type: "cryptographic-asset".to_string(),
-        bom_ref: pk_mat_ref.clone(),
-        name: format!("{} public key", cert.pubkey_alg_name),
-        version: None,
-        crypto_properties: CryptoProperties {
-            asset_type: "related-crypto-material".to_string(),
-            algorithm_properties: None,
-            certificate_properties: None,
-            related_crypto_material_properties: Some(RelatedCryptoMaterialProperties {
-                material_type: "public-key".to_string(),
-                state: Some("active".to_string()),
-                algorithm_ref: Some(pk_alg_ref.clone()),
-                size: cert.pubkey_bits,
-                format: Some("SPKI".to_string()),
-            }),
-            protocol_properties: None,
-            oid: None,
-        },
-        properties: Vec::new(),
-    });
+    materials
+        .entry(pk_mat_ref.clone())
+        .or_insert_with(|| CbomComponent {
+            component_type: "cryptographic-asset".to_string(),
+            bom_ref: pk_mat_ref.clone(),
+            name: format!("{} public key", cert.pubkey_alg_name),
+            version: None,
+            crypto_properties: CryptoProperties {
+                asset_type: "related-crypto-material".to_string(),
+                algorithm_properties: None,
+                certificate_properties: None,
+                related_crypto_material_properties: Some(RelatedCryptoMaterialProperties {
+                    material_type: "public-key".to_string(),
+                    state: Some("active".to_string()),
+                    algorithm_ref: Some(pk_alg_ref.clone()),
+                    size: cert.pubkey_bits,
+                    format: Some("SPKI".to_string()),
+                }),
+                protocol_properties: None,
+                oid: None,
+            },
+            properties: Vec::new(),
+        });
 
     // Register deduplicated X.509 certificate component
     let cert_ref = format!("cert:sha256:{}", cert.sha256_fingerprint);

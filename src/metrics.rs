@@ -35,7 +35,10 @@ pub struct MetricsSnapshot {
 
 impl MetricsSnapshot {
     /// Aggregate metrics from a slice of correlated observations and kernel eBPF probe stats.
-    pub fn from_observations(observations: &[TlsCryptoObservation], probe_stats: ProbeStats) -> Self {
+    pub fn from_observations(
+        observations: &[TlsCryptoObservation],
+        probe_stats: ProbeStats,
+    ) -> Self {
         let mut snap = Self {
             total_connections: observations.len() as u64,
             probe_stats,
@@ -60,9 +63,7 @@ impl MetricsSnapshot {
                     Sc081Status::ActiveViolation { .. } | Sc081Status::InvalidDates => {
                         snap.sc081_active_violations += 1
                     }
-                    Sc081Status::FutureReadinessWarning { .. } => {
-                        snap.sc081_future_warnings += 1
-                    }
+                    Sc081Status::FutureReadinessWarning { .. } => snap.sc081_future_warnings += 1,
                     Sc081Status::Compliant47d | Sc081Status::NotApplicableCa => {}
                 }
             }
@@ -210,10 +211,7 @@ pub fn render_prometheus_metrics(snap: &MetricsSnapshot) -> String {
         out,
         "# HELP tls_xray_ebpf_fail_closed_errors_total Total eBPF fail-closed errors encountered during probe execution."
     );
-    let _ = writeln!(
-        out,
-        "# TYPE tls_xray_ebpf_fail_closed_errors_total counter"
-    );
+    let _ = writeln!(out, "# TYPE tls_xray_ebpf_fail_closed_errors_total counter");
     let _ = writeln!(
         out,
         "tls_xray_ebpf_fail_closed_errors_total {}",
@@ -402,12 +400,8 @@ fn handle_client(mut stream: TcpStream, snapshot: &RwLock<MetricsSnapshot>) {
             );
         }
         ("GET", "/healthz") => {
-            let _ = write_http_response(
-                &mut stream,
-                "200 OK",
-                "text/plain; charset=utf-8",
-                b"ok\n",
-            );
+            let _ =
+                write_http_response(&mut stream, "200 OK", "text/plain; charset=utf-8", b"ok\n");
         }
         _ => {
             let _ = write_http_response(

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::CertSource;
 use crate::tls::{
-    lookup_cipher_suite, lookup_named_group, named_group_display, tls_version_name,
-    NamedGroupKind, TLS_VERSION_1_1, TLS_VERSION_1_2, TLS_VERSION_1_3,
+    lookup_cipher_suite, lookup_named_group, named_group_display, tls_version_name, NamedGroupKind,
+    TLS_VERSION_1_1, TLS_VERSION_1_2, TLS_VERSION_1_3,
 };
 use crate::x509::{ParsedCertificate, Sc081Assessment, Sc081Status};
 
@@ -173,7 +173,9 @@ pub fn evaluate_risk(obs: &TlsCryptoObservation) -> (RiskLevel, Vec<String>) {
                 ));
             }
             Sc081Status::InvalidDates => {
-                critical_reasons.push("Certificate has invalid validity dates (not_after < not_before)".to_string());
+                critical_reasons.push(
+                    "Certificate has invalid validity dates (not_after < not_before)".to_string(),
+                );
             }
             Sc081Status::FutureReadinessWarning { exceeds_limit_days } => {
                 let days = sc.validity_days_ceil.unwrap_or(0);
@@ -187,10 +189,16 @@ pub fn evaluate_risk(obs: &TlsCryptoObservation) -> (RiskLevel, Vec<String>) {
 
     if let Some(ref cert) = obs.leaf_cert {
         if cert.sig_alg_is_weak {
-            critical_reasons.push(format!("Weak certificate signature algorithm: {}", cert.sig_alg_name));
+            critical_reasons.push(format!(
+                "Weak certificate signature algorithm: {}",
+                cert.sig_alg_name
+            ));
         }
         if cert.pubkey_is_weak {
-            critical_reasons.push(format!("Weak certificate public key: {}", cert.pubkey_alg_name));
+            critical_reasons.push(format!(
+                "Weak certificate public key: {}",
+                cert.pubkey_alg_name
+            ));
         }
     }
 
@@ -277,7 +285,8 @@ pub fn evaluate_risk(obs: &TlsCryptoObservation) -> (RiskLevel, Vec<String>) {
                 .push("Certificate verification result not observed (Go runtime)".to_string());
         } else {
             medium_reasons.push(
-                "Certificate verification not confirmed (X509_verify_cert not observed)".to_string(),
+                "Certificate verification not confirmed (X509_verify_cert not observed)"
+                    .to_string(),
             );
         }
     }

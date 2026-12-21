@@ -71,12 +71,12 @@ fn synthetic_quic_cid_flow_key(base_flow_key: u64, dcid: &[u8]) -> u64 {
 
 pub const DEFAULT_MAX_CONNECTIONS: usize = 16_384;
 pub const DEFAULT_MAX_CERTS_PER_CONN: usize = 10;
-pub const DEFAULT_INCOMPLETE_TTL_NS: u64 = 60_000_000_000;  // 60 seconds
-pub const DEFAULT_COMPLETED_TTL_NS: u64 = 300_000_000_000;  // 300 seconds
-pub const MEMORY_BIO_WINDOW_NS: u64 = 500_000_000;          // ±500 ms
+pub const DEFAULT_INCOMPLETE_TTL_NS: u64 = 60_000_000_000; // 60 seconds
+pub const DEFAULT_COMPLETED_TTL_NS: u64 = 300_000_000_000; // 300 seconds
+pub const MEMORY_BIO_WINDOW_NS: u64 = 500_000_000; // ±500 ms
 pub const MAX_EARLY_QUIC_PACKETS: usize = 256;
 pub const MAX_EARLY_QUIC_PACKETS_PER_FLOW: usize = 4;
-pub const EARLY_QUIC_TTL_NS: u64 = 2_000_000_000;           // 2 seconds
+pub const EARLY_QUIC_TTL_NS: u64 = 2_000_000_000; // 2 seconds
 pub const MAX_ACTIVE_QUIC_FLOWS_PER_BASE: usize = 16;
 pub const MAX_QUIC_CIDS_PER_CONN: usize = 4;
 const MAX_ORPHAN_DRAIN_PASSES: usize = 4;
@@ -250,10 +250,7 @@ impl ConnectionState {
         }
     }
 
-    fn select_leaf_ref_matching<F>(
-        &self,
-        pred: F,
-    ) -> Option<(&ParsedCertificate, CertSource, bool)>
+    fn select_leaf_ref_matching<F>(&self, pred: F) -> Option<(&ParsedCertificate, CertSource, bool)>
     where
         F: Fn(CertSource) -> bool,
     {
@@ -684,18 +681,14 @@ impl Correlator {
         // Authenticate Client Initial BEFORE allocating any ConnectionState.
         if let Some(dec) = try_authenticate_client_initial(ev.payload) {
             let cid_lookup = (base_key, dec.dcid.clone());
-            let existing_by_dcid = self
-                .quic_cid_to_flow
-                .get(&cid_lookup)
-                .copied()
-                .filter(|k| {
-                    self.connections.get(k).is_some_and(|c| {
-                        c.quic_tracker.as_ref().is_some_and(|t| {
-                            t.client_is_tx() == Some(is_tx)
-                                && t.latest_client_initial_dcid() == Some(dec.dcid.as_slice())
-                        })
+            let existing_by_dcid = self.quic_cid_to_flow.get(&cid_lookup).copied().filter(|k| {
+                self.connections.get(k).is_some_and(|c| {
+                    c.quic_tracker.as_ref().is_some_and(|t| {
+                        t.client_is_tx() == Some(is_tx)
+                            && t.latest_client_initial_dcid() == Some(dec.dcid.as_slice())
                     })
-                });
+                })
+            });
 
             let retry_candidate = if existing_by_dcid.is_none() && !dec.token.is_empty() {
                 self.quic_active_flows.get(&base_key).and_then(|flows| {
@@ -727,8 +720,8 @@ impl Correlator {
                 // Distinct concurrent/subsequent QUIC connection on same 5-tuple -> CID-scoped state
                 let mut candidate = synthetic_quic_cid_flow_key(base_key, &dec.dcid);
                 while self.connections.contains_key(&candidate) {
-                    candidate = 0x8000_0000_0000_0000
-                        | (candidate.wrapping_add(1) & 0x7fff_ffff_ffff_ffff);
+                    candidate =
+                        0x8000_0000_0000_0000 | (candidate.wrapping_add(1) & 0x7fff_ffff_ffff_ffff);
                 }
                 candidate
             } else {
@@ -1088,7 +1081,8 @@ impl Correlator {
         if ev.ssl_ptr == 0 && parsed.is_ca && parsed.subject_dn == parsed.issuer_dn {
             return;
         }
-        if let Some(cookie) = self.find_memory_bio_match(ev.pid, ev.ts_ns, ev.ssl_ptr, Some(&parsed))
+        if let Some(cookie) =
+            self.find_memory_bio_match(ev.pid, ev.ts_ns, ev.ssl_ptr, Some(&parsed))
         {
             let max_certs = self.max_certs_per_conn;
             if let Some(conn) = self.connections.get_mut(&cookie) {
@@ -1345,12 +1339,8 @@ impl Correlator {
         let max_entries = self.max_quic_cid_entries();
         if self.quic_cid_to_flow.len() > max_entries {
             let excess = self.quic_cid_to_flow.len() - max_entries;
-            let to_remove: Vec<(u64, Vec<u8>)> = self
-                .quic_cid_to_flow
-                .keys()
-                .take(excess)
-                .cloned()
-                .collect();
+            let to_remove: Vec<(u64, Vec<u8>)> =
+                self.quic_cid_to_flow.keys().take(excess).cloned().collect();
             for key in to_remove {
                 self.quic_cid_to_flow.remove(&key);
             }
@@ -1395,7 +1385,11 @@ impl Correlator {
         let cmp_ttl = self.completed_ttl_ns;
         self.connections.retain(|_, conn| {
             let age = now_ns.saturating_sub(conn.last_seen_ns);
-            let ttl = if conn.is_completed() { cmp_ttl } else { inc_ttl };
+            let ttl = if conn.is_completed() {
+                cmp_ttl
+            } else {
+                inc_ttl
+            };
             age <= ttl
         });
         self.prune_quic_indices();

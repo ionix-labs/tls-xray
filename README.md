@@ -13,7 +13,7 @@
    - **QUIC/HTTP3 Layer-1B**: Kernel `fentry`/`fexit` on `udp_sendmsg`/`udpv6_sendmsg`/`udp_recvmsg`/`udpv6_recvmsg` (verifying `ret >= 24` on send exit, scatter-gather `iovec` linearization, and 1-byte Short Header 1-RTT rejection) + pure-Rust RFC 9001/9369 Initial key derivation, pre-authenticated flow creation, bounded single-Retry RFC 9000 §8.1/§17.2.5 reset, and CID-scoped multi-connection tracking.
 2. **ABI-Stable OpenSSL/BoringSSL/AWS-LC & Stripped Go Runtime Certificate Capture**:
    - **OpenSSL / BoringSSL / AWS-LC / Netty / CPython**: Captures raw RFC 5280 ASN.1 DER (up to **16 KiB** for **NIST FIPS 204 ML-DSA-87**) at `d2i_X509`, `i2d_X509`, and `X509_verify_cert` (with `SSL_free`/`SSL_clear` state cleanup) via event-driven `/proc` discovery with streaming `O_NONBLOCK` `pread` ELF64 host-arch validation, a 48 MiB per-ELF read budget, and a bounded 256-inode `bpf_link` registry with evict-before-attach liveness reclamation and capacity-gated ELF inspection.
-   - **Go 1.18–1.25+ (`crypto/x509.ParseCertificate`)**: Entry-only `uprobe` via `.gopclntab` + `.rela.dyn` `R_*_RELATIVE` PIE validation with an atomic two-bucket DER token bucket and full-DN self-signed classifier (up to 256 B) so `SystemCertPool()` root CA loads never starve TLS 1.3 leaf certificates (**zero Go `uretprobe`** so `runtime.morestack` can never crash target services).
+   - **Go 1.18–1.25+ (`crypto/x509.ParseCertificate`)**: Entry-only `uprobe` via `.gopclntab` + `.rela.dyn` `R_*_RELATIVE` PIE validation with an atomic two-bucket DER token bucket and verifier-friendly global `__noinline` ASN.1 DER self-signed classifier (`tls_xray_der_read_tl`, branchless `tls_xray_der_cmp8`, `tls_xray_der_dn_equal`, `tls_xray_der_is_self_signed` — `< 2,000` verifier insns across Clang 14.0.0 / 14.0.6 / 23.1.3 on Linux 5.14 EL9 & 5.15 WSL2) so `SystemCertPool()` root CA loads never starve TLS 1.3 leaf certificates (**zero Go `uretprobe`** so `runtime.morestack` can never crash target services).
 3. **Zero-Plaintext Iron Law**:
    - **Zero hooks** on `SSL_read` / `SSL_write` and **zero Go `uretprobe`** (enforced by CI static source & BPF ELF section gates).
    - Fail-closed in-kernel TLS framing machine intercepts TCP `MSG_TRUNC (0x20)`, rejects mid-stream/non-TLS connections, and transitions `SK_STORAGE` monotonically to `STATE_DONE` before copying a single byte of `0x17` Application Data (`< 20 ns` post-handshake hot path).
@@ -56,6 +56,7 @@ Reproducible 5-round alternating A/B results from `bench/run_benchmark.sh` + C11
 
 ## Known Architectural Boundaries
 
+- **Non-Privileged Container Seccomp Requirement**: `tls-xray` never requires `privileged: true` or `CAP_SYS_ADMIN` — it runs read-only (`readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`) with `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE`, and `CAP_DAC_READ_SEARCH`. However, default OCI/Kubernetes `RuntimeDefault` seccomp profiles block `bpf()` and/or `perf_event_open()` with `-EPERM` when `CAP_SYS_ADMIN` is dropped (empirically verified on Podman 5.8.5 / EL9 `5.14.0-763`, where default seccomp allows `bpf()` via `CAP_BPF` but rejects `perf_event_open()` with `-EPERM`, leaving `0` Layer-2 uprobes attached). `deploy/daemonset.yaml` and the Helm chart therefore set `securityContext.seccompProfile: { type: Unconfined }` by default; clusters enforcing seccomp can switch to a `Localhost` profile that explicitly permits `bpf` and `perf_event_open`.
 - **Minimum Kernel Requirement (`bpf_spin_lock` in `BPF_PROG_TYPE_TRACING`)**: `tls-xray` requires `CONFIG_DEBUG_INFO_BTF=y` and kernel support for `bpf_spin_lock` inside `fentry`/`fexit` (`BPF_PROG_TYPE_TRACING`) — namely **x86_64 Linux >= 5.15** (or **RHEL 9.4+ / EL9 kernels with the tracing `bpf_spin_lock` backport**, e.g., `5.14.0-763.el9`) or **aarch64 Linux >= 5.18**. Vanilla upstream Linux 5.14 and early unbackported EL9 kernels reject `bpf_spin_lock` (#93) in tracing programs; on `open_skel.load()` failure, `tls-xray` diagnoses `uname -r`, OS `errno`, BTF availability, and verifier errors to surface an actionable privilege, BTF, or minimum-kernel diagnostic.
 - **`CONFIG_IPV6=m` kernels**: When IPv6 is compiled as a loadable kernel module rather than built into vmlinux BTF, `udpv6_sendmsg`/`udpv6_recvmsg` may be absent from `/sys/kernel/btf/vmlinux`; IPv6 QUIC capture is gracefully disabled with a stderr warning while IPv4 TCP/QUIC and IPv4-mapped `::ffff:` dual-stack TCP continue operating normally.
 - **Large TLS 1.2 certificate chains**: Layer-1 TCP handshake buffering is capped at 8 KiB per direction (`TLS_XRAY_MAX_HANDSHAKE_BYTES`), so exceptionally large TLS 1.2 Server `Certificate` chains may truncate before the final CA; Layer-2 `d2i_X509`/`i2d_X509` captures up to **16 KiB** per individual DER certificate (oversized DER such as large SLH-DSA certificates increments `ringbuf_drops_l2` and fails closed).
@@ -82,8 +83,16 @@ sudo ./target/release/tls-xray scan --format jsonl --metrics-addr 0.0.0.0:9464 \
 # CI security gate (exit code 2 if any CRITICAL finding is observed)
 sudo ./target/release/tls-xray scan --duration 60s --cbom cbom.json --fail-on critical
 
-# Deploy least-privilege Kubernetes DaemonSet via Helm (UID 0 + CAP_BPF/PERFMON/SYS_PTRACE/DAC_READ_SEARCH, limits.cpu=200m)
+# Deploy least-privilege Kubernetes DaemonSet via Helm (UID 0 + CAP_BPF/PERFMON/SYS_PTRACE/DAC_READ_SEARCH + seccompProfile=Unconfined, no CAP_SYS_ADMIN, limits.cpu=200m)
 helm install tls-xray deploy/helm/tls-xray -n observability --create-namespace
+
+# Non-privileged Podman/Docker live scan (zero --privileged, zero CAP_SYS_ADMIN)
+podman run --rm --security-opt seccomp=unconfined \
+  --cap-drop=ALL --cap-add=BPF --cap-add=PERFMON --cap-add=SYS_PTRACE --cap-add=DAC_READ_SEARCH \
+  --pid=host --network=host --read-only --memory=128m \
+  --tmpfs /var/run/tls-xray:rw,size=16m \
+  -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro \
+  ghcr.io/tls-xray/tls-xray:v0.3.0 scan --metrics-addr 0.0.0.0:9464 --cbom /var/run/tls-xray/cbom.json
 ```
 
 ---
@@ -91,9 +100,11 @@ helm install tls-xray deploy/helm/tls-xray -n observability --create-namespace
 ## Development, Benchmarks & Testing
 
 ```bash
+cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-python3 scripts/verify_security_gates.py --static --bpf-elf --version-tag v0.3.0
+python3 scripts/verify_security_gates.py --self-test --static --bpf-elf --version-tag v0.3.0
+helm lint deploy/helm/tls-xray && helm template tls-xray deploy/helm/tls-xray >/dev/null
 sudo ROUNDS=5 bash bench/run_benchmark.sh bench/results_el9.json
 sudo python3 scripts/scan_top50_images.py
 python3 scripts/generate_top50_report.py

@@ -91,7 +91,11 @@ spec:
             failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
           {{- end }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- $sc := deepCopy .Values.securityContext }}
+            {{- if not (hasKey $sc "seccompProfile") }}
+            {{- $_ := set $sc "seccompProfile" (dict "type" "Unconfined") }}
+            {{- end }}
+            {{- toYaml $sc | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:

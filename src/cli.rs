@@ -112,7 +112,11 @@ fn format_kex(obs: &TlsCryptoObservation) -> String {
     if let Some(g) = obs.negotiated_group {
         parts.push(named_group_display(g));
     } else if !obs.key_share_groups.is_empty() {
-        let offered: Vec<String> = obs.key_share_groups.iter().map(|&g| named_group_display(g)).collect();
+        let offered: Vec<String> = obs
+            .key_share_groups
+            .iter()
+            .map(|&g| named_group_display(g))
+            .collect();
         parts.push(format!("offered({})", offered.join(",")));
     } else {
         parts.push("-".to_string());
@@ -140,15 +144,27 @@ fn format_cert_and_sc081(obs: &TlsCryptoObservation) -> String {
         .unwrap_or("(no CN)");
     let sc_str = match obs.sc081.as_ref().map(|s| &s.status) {
         Some(Sc081Status::Compliant47d) => {
-            let d = obs.sc081.as_ref().and_then(|s| s.validity_days_ceil).unwrap_or(0);
+            let d = obs
+                .sc081
+                .as_ref()
+                .and_then(|s| s.validity_days_ceil)
+                .unwrap_or(0);
             format!("{d}d SC081-OK")
         }
         Some(Sc081Status::FutureReadinessWarning { exceeds_limit_days }) => {
-            let d = obs.sc081.as_ref().and_then(|s| s.validity_days_ceil).unwrap_or(0);
+            let d = obs
+                .sc081
+                .as_ref()
+                .and_then(|s| s.validity_days_ceil)
+                .unwrap_or(0);
             format!("{d}d >{exceeds_limit_days}d-WARN")
         }
         Some(Sc081Status::ActiveViolation { active_limit_days }) => {
-            let d = obs.sc081.as_ref().and_then(|s| s.validity_days_ceil).unwrap_or(0);
+            let d = obs
+                .sc081
+                .as_ref()
+                .and_then(|s| s.validity_days_ceil)
+                .unwrap_or(0);
             format!("{d}d >{active_limit_days}d-VIOLATION!")
         }
         Some(Sc081Status::NotApplicableCa) => "CA/non-leaf (SC-081 N/A)".to_string(),
@@ -192,10 +208,7 @@ pub fn render_observations_table(observations: &[TlsCryptoObservation]) -> Strin
             Some(sni) => format!("{sni} ({})", obs.endpoint_display()),
             None => obs.endpoint_display(),
         };
-        let base_tls = obs
-            .tls_version
-            .map(tls_version_name)
-            .unwrap_or("unknown");
+        let base_tls = obs.tls_version.map(tls_version_name).unwrap_or("unknown");
         let tls_str = match obs.transport {
             Transport::Tcp => base_tls.to_string(),
             Transport::Quic => format!("{base_tls} (QUIC)"),
@@ -214,7 +227,9 @@ pub fn render_observations_table(observations: &[TlsCryptoObservation]) -> Strin
     table.to_string()
 }
 
-pub fn render_observations_jsonl(observations: &[TlsCryptoObservation]) -> serde_json::Result<String> {
+pub fn render_observations_jsonl(
+    observations: &[TlsCryptoObservation],
+) -> serde_json::Result<String> {
     let mut out = String::new();
     for obs in observations {
         out.push_str(&serde_json::to_string(obs)?);
@@ -225,10 +240,22 @@ pub fn render_observations_jsonl(observations: &[TlsCryptoObservation]) -> serde
 
 pub fn render_summary(observations: &[TlsCryptoObservation], stats: &ProbeStats) -> String {
     let total = observations.len();
-    let crit = observations.iter().filter(|o| o.risk_level == RiskLevel::Critical).count();
-    let high = observations.iter().filter(|o| o.risk_level == RiskLevel::HighPqcVulnerable).count();
-    let med = observations.iter().filter(|o| o.risk_level == RiskLevel::MediumHybridPartial).count();
-    let safe = observations.iter().filter(|o| o.risk_level == RiskLevel::QuantumSafe).count();
+    let crit = observations
+        .iter()
+        .filter(|o| o.risk_level == RiskLevel::Critical)
+        .count();
+    let high = observations
+        .iter()
+        .filter(|o| o.risk_level == RiskLevel::HighPqcVulnerable)
+        .count();
+    let med = observations
+        .iter()
+        .filter(|o| o.risk_level == RiskLevel::MediumHybridPartial)
+        .count();
+    let safe = observations
+        .iter()
+        .filter(|o| o.risk_level == RiskLevel::QuantumSafe)
+        .count();
     let downgrades = observations.iter().filter(|o| o.pqc_downgrade).count();
     let hrrs = observations.iter().filter(|o| o.hrr_triggered).count();
 
@@ -246,9 +273,15 @@ pub fn render_summary(observations: &[TlsCryptoObservation], stats: &ProbeStats)
     )
 }
 
-pub fn check_fail_threshold(observations: &[TlsCryptoObservation], threshold: FailThreshold) -> bool {
+pub fn check_fail_threshold(
+    observations: &[TlsCryptoObservation],
+    threshold: FailThreshold,
+) -> bool {
     observations.iter().any(|o| match threshold {
         FailThreshold::Critical => o.risk_level == RiskLevel::Critical,
-        FailThreshold::High => matches!(o.risk_level, RiskLevel::Critical | RiskLevel::HighPqcVulnerable),
+        FailThreshold::High => matches!(
+            o.risk_level,
+            RiskLevel::Critical | RiskLevel::HighPqcVulnerable
+        ),
     })
 }

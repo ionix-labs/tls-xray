@@ -1428,98 +1428,171 @@ int BPF_KRETPROBE(on_x509_verify_exit, int ret) {
  * Gated by per-tgid L1 TLS/QUIC active window + two-bucket atomic token rate limiter:
  * self-signed root CAs (e.g. ~140 SystemCertPool() loads) draw from `go_selfsigned_budget`
  * so they can NEVER starve CA-issued TLS 1.3 leaf/intermediate certificates (`go_cert_budget`). */
-static __always_inline int der_read_tl(const __u8 *buf, __u32 buf_len, __u32 off,
-                                       __u8 *tag_out, __u32 *hdr_sz_out, __u32 *val_len_out) {
-    if (off + 2 > buf_len) return -1;
-    __u8 tag = buf[off & (TLS_XRAY_MAX_DER - 1)];
-    __u8 b1 = buf[(off + 1) & (TLS_XRAY_MAX_DER - 1)];
+#define DER_TL_VAL_OFF(r)     ((__u32)(r) & 0x3FFFU)
+#define DER_TL_VAL_LEN(r)     (((__u32)(r) >> 14) & 0x3FFFU)
+#define DER_TL_MATCHED_OPT(r) (((__u32)(r) >> 28) & 1U)
+
+/* Opaque-mask byte load into `sc->data[TLS_XRAY_MAX_DER]`: prevents LLVM 19+/23 from eliding
+ * `& (TLS_XRAY_MAX_DER - 1)` after reordering scalar comparisons, keeping Linux 5.14/5.15 verifier happy. */
+static __always_inline __u8 der_byte_at(const __u8 *buf, __u32 idx) {
+    asm volatile("" : "+r"(idx));
+    return buf[idx & (TLS_XRAY_MAX_DER - 1)];
+}
+
+/* Global BPF subprogram (pure scalar args, Linux 5.14 EL9 & 5.15 WSL2 compatible):
+ * Parse one ASN.1 DER Tag-Length at `off` inside `scratch_map[slot]->data[0..der_len)`.
+ * Returns -1 on bounds/encoding/tag failure, else packed non-negative 32-bit int:
+ *   bit 28      = matched_opt (1 if tag == opt_tag, 0 if tag == req_tag)
+ *   bits 14..27 = vlen (0..16383)
+ *   bits 0..13  = val_off (0..16383) */
+__noinline int tls_xray_der_read_tl(__u32 slot, __u32 der_len, __u32 off,
+                                    __u32 req_tag, __u32 opt_tag) {
+    struct tls_xray_scratch_l1 *sc = bpf_map_lookup_elem(&scratch_map, &slot);
+    if (!sc || der_len < 32 || der_len >= TLS_XRAY_MAX_DER)
+        return -1;
+    if (off >= der_len || der_len - off < 2)
+        return -1;
+
+    const __u8 *buf = sc->data;
+    __u8 tag = der_byte_at(buf, off);
+    __u32 matched_opt = 0;
+    if (tag == (__u8)req_tag) {
+        matched_opt = 0;
+    } else if (opt_tag != 0 && tag == (__u8)opt_tag) {
+        matched_opt = 1;
+    } else {
+        return -1;
+    }
+
+    __u8 b1 = der_byte_at(buf, off + 1);
     __u32 hdr_sz = 2;
     __u32 vlen = 0;
     if (b1 < 0x80) {
         vlen = b1;
     } else if (b1 == 0x81) {
-        if (off + 3 > buf_len) return -1;
+        if (der_len - off < 3)
+            return -1;
         hdr_sz = 3;
-        vlen = buf[(off + 2) & (TLS_XRAY_MAX_DER - 1)];
+        vlen = der_byte_at(buf, off + 2);
     } else if (b1 == 0x82) {
-        if (off + 4 > buf_len) return -1;
+        if (der_len - off < 4)
+            return -1;
         hdr_sz = 4;
-        vlen = ((__u32)buf[(off + 2) & (TLS_XRAY_MAX_DER - 1)] << 8) |
-               buf[(off + 3) & (TLS_XRAY_MAX_DER - 1)];
+        vlen = ((__u32)der_byte_at(buf, off + 2) << 8) |
+               (__u32)der_byte_at(buf, off + 3);
     } else {
         return -1;
     }
-    if (off + hdr_sz + vlen > buf_len) return -1;
-    *tag_out = tag;
-    *hdr_sz_out = hdr_sz;
-    *val_len_out = vlen;
-    return 0;
+
+    __u32 val_off = off + hdr_sz;
+    if (val_off > der_len || vlen > der_len - val_off)
+        return -1;
+    if (val_off >= TLS_XRAY_MAX_DER || vlen >= TLS_XRAY_MAX_DER)
+        return -1;
+
+    return (int)((matched_opt << 28) | ((vlen & 0x3FFFU) << 14) | (val_off & 0x3FFFU));
 }
 
-__noinline int tls_xray_der_is_self_signed(__u32 slot, __u32 der_len) {
+/* Branchless 1..8-byte slice equality helper (eliminates 8-way per-iteration verifier branching).
+ * Returns 0 if equal, 1 if different, -1 on invalid arguments or map lookup failure. */
+__noinline int tls_xray_der_cmp8(__u32 slot, __u32 a_off, __u32 b_off, __u32 chunk_len) {
+    if (chunk_len < 1 || chunk_len > 8)
+        return -1;
     struct tls_xray_scratch_l1 *sc = bpf_map_lookup_elem(&scratch_map, &slot);
-    if (!sc || der_len < 32 || der_len >= TLS_XRAY_MAX_DER)
-        return 0;
+    if (!sc)
+        return -1;
+
     const __u8 *buf = sc->data;
-    __u8 tag = 0;
-    __u32 hsz = 0, vlen = 0;
-    __u32 pos = 0;
-
-    /* Outer Certificate SEQUENCE */
-    if (der_read_tl(buf, der_len, pos, &tag, &hsz, &vlen) < 0 || tag != 0x30) return 0;
-    pos += hsz;
-    /* tbsCertificate SEQUENCE */
-    if (der_read_tl(buf, der_len, pos, &tag, &hsz, &vlen) < 0 || tag != 0x30) return 0;
-    pos += hsz;
-    /* Optional [0] EXPLICIT Version */
-    if (der_read_tl(buf, der_len, pos, &tag, &hsz, &vlen) < 0) return 0;
-    if (tag == 0xA0) {
-        pos += hsz + vlen;
-        if (der_read_tl(buf, der_len, pos, &tag, &hsz, &vlen) < 0) return 0;
+    __u32 diff = 0;
+#pragma unroll
+    for (__u32 j = 0; j < 8; j++) {
+        __u8 va = der_byte_at(buf, a_off + j);
+        __u8 vb = der_byte_at(buf, b_off + j);
+        __u32 active = ((__u32)(j - chunk_len)) >> 31;
+        asm volatile("" : "+r"(active));
+        __u32 mask = 0U - active;
+        diff |= ((__u32)(va ^ vb)) & mask;
     }
-    /* serialNumber INTEGER */
-    if (tag != 0x02) return 0;
-    pos += hsz + vlen;
-    /* signature AlgorithmIdentifier SEQUENCE */
-    if (der_read_tl(buf, der_len, pos, &tag, &hsz, &vlen) < 0 || tag != 0x30) return 0;
-    pos += hsz + vlen;
-    /* issuer Name SEQUENCE */
-    if (der_read_tl(buf, der_len, pos, &tag, &hsz, &vlen) < 0 || tag != 0x30) return 0;
-    __u32 issuer_off = pos + hsz;
-    __u32 issuer_len = vlen;
-    pos += hsz + vlen;
-    /* validity Validity SEQUENCE */
-    if (der_read_tl(buf, der_len, pos, &tag, &hsz, &vlen) < 0 || tag != 0x30) return 0;
-    pos += hsz + vlen;
-    /* subject Name SEQUENCE */
-    if (der_read_tl(buf, der_len, pos, &tag, &hsz, &vlen) < 0 || tag != 0x30) return 0;
-    __u32 subject_off = pos + hsz;
-    __u32 subject_len = vlen;
+    return diff != 0 ? 1 : 0;
+}
 
-    /* Full DN comparison up to 256 bytes (8 bytes/step, exact tail guard).
-     * DNs > 256 bytes conservatively return 0 so normal leaf certs are never
-     * misclassified into the 4-slot self-signed root CA bucket. */
-    if (issuer_len != subject_len || issuer_len < 4 || issuer_len > 256)
+/* Linear O(len/8) full DN comparison for 4..256-byte DER Name slices.
+ * Returns 1 if equal, 0 if unequal or out of supported range. */
+__noinline int tls_xray_der_dn_equal(__u32 slot, __u32 a_off, __u32 b_off, __u32 len) {
+    if (len < 4 || len > 256)
         return 0;
 
-    for (int i = 0; i < 32; i++) {
-        __u32 base = (__u32)i * 8;
-        if (base >= issuer_len)
-            break;
-        __u32 diff = 0;
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            __u32 off = base + (__u32)j;
-            if (off < issuer_len) {
-                __u8 a = buf[(issuer_off + off) & (TLS_XRAY_MAX_DER - 1)];
-                __u8 b = buf[(subject_off + off) & (TLS_XRAY_MAX_DER - 1)];
-                diff |= (__u32)(a ^ b);
-            }
-        }
-        if (diff != 0)
+    for (__u32 i = 0; i < 32; i++) {
+        __u32 base = i * 8;
+        if (base >= len)
+            return 1;
+        __u32 rem = len - base;
+        if (rem <= 8)
+            return tls_xray_der_cmp8(slot, a_off + base, b_off + base, rem) == 0 ? 1 : 0;
+        if (tls_xray_der_cmp8(slot, a_off + base, b_off + base, 8) != 0)
             return 0;
     }
     return 1;
+}
+
+/* Check whether DER X.509 certificate in `scratch_map[slot]->data[0..der_len)` is self-signed
+ * (issuer DN == subject DN, 4..256 bytes). DNs > 256 bytes conservatively return 0 so normal
+ * leaf certs are never misclassified into the 4-slot self-signed root CA bucket. */
+__noinline int tls_xray_der_is_self_signed(__u32 slot, __u32 der_len) {
+    if (der_len < 32 || der_len >= TLS_XRAY_MAX_DER)
+        return 0;
+
+    int tl;
+    __u32 pos = 0;
+
+    /* Outer Certificate SEQUENCE */
+    tl = tls_xray_der_read_tl(slot, der_len, pos, 0x30, 0);
+    if (tl < 0) return 0;
+    pos = DER_TL_VAL_OFF(tl);
+
+    /* tbsCertificate SEQUENCE */
+    tl = tls_xray_der_read_tl(slot, der_len, pos, 0x30, 0);
+    if (tl < 0) return 0;
+    pos = DER_TL_VAL_OFF(tl);
+
+    /* serialNumber INTEGER (0x02) or optional [0] EXPLICIT Version (0xA0) */
+    tl = tls_xray_der_read_tl(slot, der_len, pos, 0x02, 0xA0);
+    if (tl < 0) return 0;
+    if (DER_TL_MATCHED_OPT(tl)) {
+        pos = DER_TL_VAL_OFF(tl) + DER_TL_VAL_LEN(tl);
+        tl = tls_xray_der_read_tl(slot, der_len, pos, 0x02, 0);
+        if (tl < 0) return 0;
+    }
+    /* Skip serialNumber INTEGER */
+    pos = DER_TL_VAL_OFF(tl) + DER_TL_VAL_LEN(tl);
+
+    /* signature AlgorithmIdentifier SEQUENCE */
+    tl = tls_xray_der_read_tl(slot, der_len, pos, 0x30, 0);
+    if (tl < 0) return 0;
+    pos = DER_TL_VAL_OFF(tl) + DER_TL_VAL_LEN(tl);
+
+    /* issuer Name SEQUENCE */
+    tl = tls_xray_der_read_tl(slot, der_len, pos, 0x30, 0);
+    if (tl < 0) return 0;
+    __u32 issuer_off = DER_TL_VAL_OFF(tl);
+    __u32 issuer_len = DER_TL_VAL_LEN(tl);
+    pos = issuer_off + issuer_len;
+
+    /* validity Validity SEQUENCE */
+    tl = tls_xray_der_read_tl(slot, der_len, pos, 0x30, 0);
+    if (tl < 0) return 0;
+    pos = DER_TL_VAL_OFF(tl) + DER_TL_VAL_LEN(tl);
+
+    /* subject Name SEQUENCE */
+    tl = tls_xray_der_read_tl(slot, der_len, pos, 0x30, 0);
+    if (tl < 0) return 0;
+    __u32 subject_off = DER_TL_VAL_OFF(tl);
+    __u32 subject_len = DER_TL_VAL_LEN(tl);
+
+    if (issuer_len != subject_len || issuer_len < 4 || issuer_len > 256)
+        return 0;
+
+    return tls_xray_der_dn_equal(slot, issuer_off, subject_off, issuer_len);
 }
 
 SEC("uprobe")

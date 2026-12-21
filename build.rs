@@ -12,17 +12,30 @@ fn main() {
     let skel_out = out_dir.join("tls_xray.skel.rs");
 
     println!("cargo:rerun-if-changed={}", bpf_src.display());
-    println!("cargo:rerun-if-changed={}", bpf_dir.join("tls_xray.h").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        bpf_dir.join("tls_xray.h").display()
+    );
     println!("cargo:rerun-if-env-changed=TLS_XRAY_VMLINUX_H");
 
     // Generate vmlinux.h into OUT_DIR from host BTF if not explicitly provided.
     let vmlinux_out = out_dir.join("vmlinux.h");
-    if let Some(custom) = env::var("TLS_XRAY_VMLINUX_H").ok().filter(|v| !v.is_empty()) {
+    if let Some(custom) = env::var("TLS_XRAY_VMLINUX_H")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
         std::fs::copy(&custom, &vmlinux_out)
             .unwrap_or_else(|e| panic!("failed to copy TLS_XRAY_VMLINUX_H ({custom}): {e}"));
     } else if Path::new("/sys/kernel/btf/vmlinux").exists() {
         let status = Command::new("bpftool")
-            .args(["btf", "dump", "file", "/sys/kernel/btf/vmlinux", "format", "c"])
+            .args([
+                "btf",
+                "dump",
+                "file",
+                "/sys/kernel/btf/vmlinux",
+                "format",
+                "c",
+            ])
             .output()
             .expect("failed to execute bpftool; ensure bpftool is installed in PATH");
         assert!(

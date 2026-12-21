@@ -37,6 +37,12 @@ securityContext:
   privileged: false
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
+  # Default RuntimeDefault seccomp profiles block bpf() and/or perf_event_open() with -EPERM when
+  # CAP_SYS_ADMIN is dropped (even with CAP_BPF + CAP_PERFMON; e.g. Podman 5.8.5 default seccomp
+  # blocks perf_event_open() for Layer-2 uprobes). Production clusters enforcing seccomp can override
+  # this with type: Localhost and a custom localhostProfile explicitly allowing bpf() and perf_event_open().
+  seccompProfile:
+    type: Unconfined
   capabilities:
     drop:
       - ALL

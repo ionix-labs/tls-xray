@@ -6,9 +6,9 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{bail, Result};
 #[cfg(target_os = "linux")]
 use anyhow::Context;
+use anyhow::{bail, Result};
 #[cfg(target_os = "linux")]
 use object::elf::{
     FileHeader64, ProgramHeader64, Rela64, SectionHeader64, Sym64, PF_X, PT_INTERP, PT_LOAD,
@@ -75,9 +75,7 @@ pub fn validate_elf_host_header(
         other => bail!("unknown ELF endianness: {other}"),
     };
     if is_le != expected_little_endian {
-        bail!(
-            "ELF endianness mismatch (file_le={is_le}, host_le={expected_little_endian})"
-        );
+        bail!("ELF endianness mismatch (file_le={is_le}, host_le={expected_little_endian})");
     }
     let e_machine = if is_le {
         u16::from_le_bytes([ehdr_bytes[18], ehdr_bytes[19]])
@@ -85,9 +83,7 @@ pub fn validate_elf_host_header(
         u16::from_be_bytes([ehdr_bytes[18], ehdr_bytes[19]])
     };
     if e_machine != expected_machine {
-        bail!(
-            "ELF e_machine mismatch (file={e_machine}, expected={expected_machine})"
-        );
+        bail!("ELF e_machine mismatch (file={e_machine}, expected={expected_machine})");
     }
     Ok(())
 }
@@ -658,7 +654,9 @@ pub fn inspect_elf_streaming(
                                    out_go: &mut Option<u64>,
                                    want_go_sym: bool| {
         let link_idx = sym_sh.sh_link(endian) as usize;
-        let Some(str_sh) = sheaders.get(link_idx) else { return };
+        let Some(str_sh) = sheaders.get(link_idx) else {
+            return;
+        };
         let sym_sz = sym_sh.sh_size(endian);
         let str_sz = str_sh.sh_size(endian);
         let entsize = sym_sh.sh_entsize(endian);
@@ -987,7 +985,9 @@ pub fn collect_discovery_candidates(
             "/opt/openssl-3.5/lib64",
         ];
         for dir in SYS_DIRS {
-            let Ok(entries) = fs::read_dir(dir) else { continue };
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let p = entry.path();
                 if is_tls_lib_filename(&p) {
@@ -1009,7 +1009,9 @@ pub fn collect_discovery_candidates(
         for entry in proc_entries.flatten() {
             let fname = entry.file_name();
             let pid_str = fname.to_string_lossy();
-            let Ok(pid) = pid_str.parse::<u32>() else { continue };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
             collect_candidates_for_pid_with_seen(
                 pid,
                 cache,

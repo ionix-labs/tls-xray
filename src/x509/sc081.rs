@@ -9,7 +9,7 @@ pub const SECS_PER_DAY: i64 = 86_400;
 /// Exact CA/B Forum Ballot SC-081v3 inclusive second thresholds.
 pub const SC081_LIMIT_200D_SECS: i64 = 200 * SECS_PER_DAY; // 17,280,000s (effective 2026-03-15)
 pub const SC081_LIMIT_100D_SECS: i64 = 100 * SECS_PER_DAY; //  8,640,000s (effective 2027-03-15)
-pub const SC081_LIMIT_47D_SECS: i64 = 47 * SECS_PER_DAY;   //  4,060,800s (effective 2029-03-15)
+pub const SC081_LIMIT_47D_SECS: i64 = 47 * SECS_PER_DAY; //  4,060,800s (effective 2029-03-15)
 
 /// CA/B Forum Ballot SC-081v3 compliance status.
 ///
@@ -120,11 +120,7 @@ pub fn evaluate_sc081_leaf(
 ) -> Sc081Assessment {
     let is_expired = now > cert.not_after;
     let is_not_yet_valid = now < cert.not_before;
-    let days_remaining = cert
-        .not_after
-        .timestamp()
-        .saturating_sub(now.timestamp())
-        / SECS_PER_DAY;
+    let days_remaining = cert.not_after.timestamp().saturating_sub(now.timestamp()) / SECS_PER_DAY;
 
     let inclusive_secs = cert
         .not_after

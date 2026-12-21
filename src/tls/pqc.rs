@@ -246,7 +246,10 @@ pub fn named_group_display(id: u16) -> String {
 #[inline]
 pub const fn is_standardized_pqc_group(id: u16) -> bool {
     match lookup_named_group(id) {
-        Some(info) => matches!(info.kind, NamedGroupKind::HybridPqc | NamedGroupKind::PurePqc),
+        Some(info) => matches!(
+            info.kind,
+            NamedGroupKind::HybridPqc | NamedGroupKind::PurePqc
+        ),
         None => false,
     }
 }

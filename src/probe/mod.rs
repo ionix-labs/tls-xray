@@ -34,7 +34,10 @@ pub fn is_likely_unbackported_kernel(kernel_release: &str, arch: &str) -> bool {
         return false;
     };
     let minor_raw = parts.next().unwrap_or_default();
-    let minor_digits: String = minor_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let minor_digits: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     let Ok(minor) = minor_digits.parse::<u32>() else {
         return false;
     };
@@ -49,15 +52,13 @@ pub fn is_likely_unbackported_kernel(kernel_release: &str, arch: &str) -> bool {
     if (major, minor) == (5, 14) {
         if kernel_release.contains(".el9") {
             // RHEL 9.4 (5.14.0-427.el9+) backported bpf_spin_lock support for BPF_PROG_TYPE_TRACING.
-            let rev = kernel_release
-                .split_once('-')
-                .and_then(|(_, after_dash)| {
-                    let digits: String = after_dash
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-                    digits.parse::<u32>().ok()
-                });
+            let rev = kernel_release.split_once('-').and_then(|(_, after_dash)| {
+                let digits: String = after_dash
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                digits.parse::<u32>().ok()
+            });
             return rev.is_some_and(|r| r < 427);
         }
         // Vanilla upstream Linux 5.14 does not allow bpf_spin_lock in BPF_PROG_TYPE_TRACING.
@@ -123,12 +124,11 @@ pub fn diagnose_bpf_load_error(
         || low.contains("spin_lock")
         || low.contains("helper #93")
         || low.contains("unknown func bpf_spin_lock");
-    let unbackported_kernel = kernel_release
-        .is_some_and(|kr| is_likely_unbackported_kernel(kr, arch));
+    let unbackported_kernel =
+        kernel_release.is_some_and(|kr| is_likely_unbackported_kernel(kr, arch));
     let is_eopnotsupp = errno == Some(ERRNO_EOPNOTSUPP) || low.contains("operation not supported");
-    let is_einval = errno == Some(ERRNO_EINVAL)
-        || low.contains("invalid argument")
-        || low.contains("verifier");
+    let is_einval =
+        errno == Some(ERRNO_EINVAL) || low.contains("invalid argument") || low.contains("verifier");
 
     if explicit_spin_lock_err || is_eopnotsupp || (is_einval && unbackported_kernel) {
         return (
@@ -304,14 +304,29 @@ mod linux_impl {
 
             // TCP recvmsg variant selection
             let tcp_v515 = tcp_vlen == 6;
-            open_skel.progs.tcp_recvmsg_enter_v515.set_autoload(tcp_v515);
+            open_skel
+                .progs
+                .tcp_recvmsg_enter_v515
+                .set_autoload(tcp_v515);
             open_skel.progs.tcp_recvmsg_exit_v515.set_autoload(tcp_v515);
-            open_skel.progs.tcp_recvmsg_enter_v519.set_autoload(!tcp_v515);
-            open_skel.progs.tcp_recvmsg_exit_v519.set_autoload(!tcp_v515);
+            open_skel
+                .progs
+                .tcp_recvmsg_enter_v519
+                .set_autoload(!tcp_v515);
+            open_skel
+                .progs
+                .tcp_recvmsg_exit_v519
+                .set_autoload(!tcp_v515);
 
             // QUIC UDP v4/v6 autoload selection (fentry + fexit for both sendmsg and recvmsg)
-            open_skel.progs.udp_sendmsg_enter.set_autoload(cfg.enable_quic);
-            open_skel.progs.udp_sendmsg_exit.set_autoload(cfg.enable_quic);
+            open_skel
+                .progs
+                .udp_sendmsg_enter
+                .set_autoload(cfg.enable_quic);
+            open_skel
+                .progs
+                .udp_sendmsg_exit
+                .set_autoload(cfg.enable_quic);
             open_skel
                 .progs
                 .udpv6_sendmsg_enter
@@ -630,9 +645,10 @@ mod linux_impl {
 
             // Go >= 1.18 entry-only uprobe (NEVER uretprobe on Go!)
             if let Some(go_off) = target.go_parse_cert_offset {
-                if let Ok(l) = progs
-                    .on_go_x509_parse_cert
-                    .attach_uprobe(false, -1, p, go_off as usize)
+                if let Ok(l) =
+                    progs
+                        .on_go_x509_parse_cert
+                        .attach_uprobe(false, -1, p, go_off as usize)
                 {
                     target_links.push(l);
                 }
@@ -666,9 +682,7 @@ mod linux_impl {
                 use std::os::unix::fs::MetadataExt;
                 for extra in &self.cfg.extra_libs {
                     let attached = match std::fs::metadata(extra) {
-                        Ok(meta) => self
-                            .uprobe_registry
-                            .contains(&(meta.dev(), meta.ino())),
+                        Ok(meta) => self.uprobe_registry.contains(&(meta.dev(), meta.ino())),
                         Err(_) => false,
                     };
                     if !attached {
@@ -704,11 +718,7 @@ mod linux_impl {
 
         /// Zero-copy RingBuf event loop with event-driven on-demand uprobe attachment for
         /// newly spawned ephemeral containers (< 0.5 ms before WAN ServerHello returns!).
-        pub fn run_loop_ref<F, S>(
-            &mut self,
-            on_event: F,
-            mut should_stop: S,
-        ) -> Result<ProbeStats>
+        pub fn run_loop_ref<F, S>(&mut self, on_event: F, mut should_stop: S) -> Result<ProbeStats>
         where
             F: FnMut(LoopEvent<'_>),
             S: FnMut() -> bool,
@@ -761,8 +771,7 @@ mod linux_impl {
                             self.scanned_pids.clear();
                         }
                         if self.scanned_pids.insert((pid, cgroup_id)) {
-                            let candidates =
-                                collect_candidates_for_pid(pid, &self.discovery_cache);
+                            let candidates = collect_candidates_for_pid(pid, &self.discovery_cache);
                             let progs = &mut self.skel.progs;
                             let newly_attached = process_discovery_candidates(
                                 &candidates,
@@ -800,11 +809,7 @@ mod linux_impl {
             Ok(final_stats)
         }
 
-        pub fn run_loop<F, S>(
-            &mut self,
-            mut on_event: F,
-            should_stop: S,
-        ) -> Result<ProbeStats>
+        pub fn run_loop<F, S>(&mut self, mut on_event: F, should_stop: S) -> Result<ProbeStats>
         where
             F: FnMut(KernelEvent),
             S: FnMut() -> bool,

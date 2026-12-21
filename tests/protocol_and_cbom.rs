@@ -30,14 +30,14 @@ use tls_xray::model::{
     classify_risk_level_ref, evaluate_risk, RiskLevel, TlsCryptoObservation, Transport,
 };
 use tls_xray::probe::cgroup::parse_proc_cgroup;
-use tls_xray::probe::{
-    diagnose_bpf_load_error, is_likely_unbackported_kernel, parse_os_error_from_display,
-    BpfLoadFailureKind,
-};
 use tls_xray::probe::discovery::{
     is_tls_lib_filename, is_tls_lib_name, process_discovery_candidates, validate_elf_host_header,
     CandidateInspection, DiscoveryCache, DiscoveryCandidate, ElfReadBudget, UprobeLinkRegistry,
     ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, MAX_ATTACHED_INODES, MAX_ELF_TOTAL_READ_BYTES,
+};
+use tls_xray::probe::{
+    diagnose_bpf_load_error, is_likely_unbackported_kernel, parse_os_error_from_display,
+    BpfLoadFailureKind,
 };
 use tls_xray::quic::{
     decode_packet_number, decrypt_initial_packet, derive_initial_keys, parse_initial_crypto_frames,
@@ -63,18 +63,15 @@ use tls_xray::x509::{
 fn try_validate_official_cyclonedx_16_cbom(root: &Value) -> Result<(), Vec<String>> {
     static VALIDATOR: OnceLock<jsonschema::JSONSchema> = OnceLock::new();
     let validator = VALIDATOR.get_or_init(|| {
-        let bom_schema: Value = serde_json::from_str(include_str!(
-            "fixtures/cyclonedx-1.6/bom-1.6.schema.json"
-        ))
-        .expect("parse official bom-1.6.schema.json");
-        let spdx_schema: Value = serde_json::from_str(include_str!(
-            "fixtures/cyclonedx-1.6/spdx.schema.json"
-        ))
-        .expect("parse official spdx.schema.json");
-        let jsf_schema: Value = serde_json::from_str(include_str!(
-            "fixtures/cyclonedx-1.6/jsf-0.82.schema.json"
-        ))
-        .expect("parse official jsf-0.82.schema.json");
+        let bom_schema: Value =
+            serde_json::from_str(include_str!("fixtures/cyclonedx-1.6/bom-1.6.schema.json"))
+                .expect("parse official bom-1.6.schema.json");
+        let spdx_schema: Value =
+            serde_json::from_str(include_str!("fixtures/cyclonedx-1.6/spdx.schema.json"))
+                .expect("parse official spdx.schema.json");
+        let jsf_schema: Value =
+            serde_json::from_str(include_str!("fixtures/cyclonedx-1.6/jsf-0.82.schema.json"))
+                .expect("parse official jsf-0.82.schema.json");
 
         jsonschema::JSONSchema::options()
             .should_validate_formats(true)
@@ -309,23 +306,15 @@ fn make_event(
     }
 }
 
-fn generate_test_cert_der(
-    cn: &str,
-    san_dns: &[&str],
-    san_ips: &[IpAddr],
-    is_ca: bool,
-) -> Vec<u8> {
-    let mut params = rcgen::CertificateParams::new(
-        san_dns.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
-    )
-    .expect("valid cert params");
+fn generate_test_cert_der(cn: &str, san_dns: &[&str], san_ips: &[IpAddr], is_ca: bool) -> Vec<u8> {
+    let mut params =
+        rcgen::CertificateParams::new(san_dns.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+            .expect("valid cert params");
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, cn);
     for &ip in san_ips {
-        params
-            .subject_alt_names
-            .push(rcgen::SanType::IpAddress(ip));
+        params.subject_alt_names.push(rcgen::SanType::IpAddress(ip));
     }
     if is_ca {
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -396,7 +385,8 @@ fn test_fragmented_mlkem_client_hello_and_server_hello() {
     assert!(wire_tx.len() > 1410);
 
     // Build ServerHello with X25519MLKEM768 server share (32 + 1088 = 1120 bytes)
-    let sh_body = build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120)));
+    let sh_body =
+        build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120)));
     let sh_hs = wrap_handshake_msg(0x02, &sh_body);
     let wire_rx = wrap_tls_record(0x16, 0x0303, &sh_hs);
 
@@ -563,7 +553,13 @@ fn test_pqc_silent_downgrade_tls13_and_tls12_fallback() {
     );
 
     let mut corr = Correlator::new();
-    corr.ingest(make_event(100_000, 0x4001, 3000, EventKind::TlsTx, ch.clone()));
+    corr.ingest(make_event(
+        100_000,
+        0x4001,
+        3000,
+        EventKind::TlsTx,
+        ch.clone(),
+    ));
     corr.ingest(make_event(110_000, 0x4001, 3000, EventKind::TlsRx, sh));
 
     let obs = corr.observations();
@@ -606,7 +602,13 @@ fn test_pqc_silent_downgrade_tls13_and_tls12_fallback() {
 
     let mut corr12 = Correlator::new();
     corr12.ingest(make_event(200_000, 0x4002, 3001, EventKind::TlsTx, ch));
-    corr12.ingest(make_event(210_000, 0x4002, 3001, EventKind::TlsRx, combined_rec));
+    corr12.ingest(make_event(
+        210_000,
+        0x4002,
+        3001,
+        EventKind::TlsRx,
+        combined_rec,
+    ));
 
     let obs12 = corr12.observations();
     assert_eq!(obs12.len(), 1);
@@ -834,7 +836,12 @@ fn test_sc081_exact_boundaries_and_exemptions() {
     );
 
     // CA exemption (`is_ca = true`) and VerifyStore exemption
-    let ca_cert = synthetic_cert(nb_2029, nb_2029 + Duration::days(3650), true, "1.2.840.10045.4.3.2");
+    let ca_cert = synthetic_cert(
+        nb_2029,
+        nb_2029 + Duration::days(3650),
+        true,
+        "1.2.840.10045.4.3.2",
+    );
     assert_eq!(
         evaluate_sc081(&ca_cert, CertSource::PeerD2i, 0, now_2029).status,
         Sc081Status::NotApplicableCa
@@ -845,7 +852,12 @@ fn test_sc081_exact_boundaries_and_exemptions() {
     );
 
     // Invalid dates (`not_after < not_before`)
-    let bad_dates = synthetic_cert(nb_2029, nb_2029 - Duration::seconds(10), false, "1.2.840.10045.4.3.2");
+    let bad_dates = synthetic_cert(
+        nb_2029,
+        nb_2029 - Duration::seconds(10),
+        false,
+        "1.2.840.10045.4.3.2",
+    );
     assert_eq!(
         evaluate_sc081(&bad_dates, CertSource::PeerD2i, 0, now_2029).status,
         Sc081Status::InvalidDates
@@ -940,7 +952,13 @@ fn test_memory_bio_fallback_matching_by_pid_window_and_sni() {
     );
 
     corr.ingest(make_event(base_ts, 0xA001, pid, EventKind::TlsTx, ch_alpha));
-    corr.ingest(make_event(base_ts + 10_000_000, 0xA002, pid, EventKind::TlsTx, ch_beta));
+    corr.ingest(make_event(
+        base_ts + 10_000_000,
+        0xA002,
+        pid,
+        EventKind::TlsTx,
+        ch_beta,
+    ));
 
     // Orphan Memory BIO X509Der (`sock_cookie == 0`) for `*.beta.example.com` within 100ms
     let beta_der = generate_test_cert_der("beta", &["*.beta.example.com"], &[], false);
@@ -950,7 +968,13 @@ fn test_memory_bio_fallback_matching_by_pid_window_and_sni() {
 
     // Another orphan outside ±500ms window (+2s) must NOT attach to alpha
     let alpha_der = generate_test_cert_der("alpha", &["alpha.example.com"], &[], false);
-    let mut late_orphan = make_event(base_ts + 2_000_000_000, 0, pid, EventKind::X509Der, alpha_der);
+    let mut late_orphan = make_event(
+        base_ts + 2_000_000_000,
+        0,
+        pid,
+        EventKind::X509Der,
+        alpha_der,
+    );
     late_orphan.ssl_ptr = 0;
     corr.ingest(late_orphan);
 
@@ -965,7 +989,10 @@ fn test_memory_bio_fallback_matching_by_pid_window_and_sni() {
         "late orphan outside ±500ms must not match alpha"
     );
     assert_eq!(
-        beta_obs.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        beta_obs
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
         Some("beta"),
         "Memory BIO cert must match beta connection via SNI ↔ SAN"
     );
@@ -981,7 +1008,12 @@ fn test_cyclonedx_16_cbom_strict_schema_and_quantum_levels() {
     let now = Utc.with_ymd_and_hms(2029, 4, 10, 0, 0, 0).unwrap();
 
     // Obs 1: QUANTUM-SAFE (TLS 1.3 + X25519MLKEM768 + AES-256-GCM + ML-DSA-65 + 45d SC-081 + verified)
-    let cert_pqc = synthetic_cert(nb, nb + Duration::days(45), false, "2.16.840.1.101.3.4.3.18");
+    let cert_pqc = synthetic_cert(
+        nb,
+        nb + Duration::days(45),
+        false,
+        "2.16.840.1.101.3.4.3.18",
+    );
     let sc_pqc = evaluate_sc081(&cert_pqc, CertSource::PeerD2i, 0, now);
     let mut obs_qs = TlsCryptoObservation {
         sock_cookie: 0x9001,
@@ -1038,7 +1070,12 @@ fn test_cyclonedx_16_cbom_strict_schema_and_quantum_levels() {
     assert_eq!(obs_high.risk_level, RiskLevel::HighPqcVulnerable);
 
     // Obs 3: SecP384r1MLKEM1024 (L5) + ML-DSA-87 (L5)
-    let mut cert_l5 = synthetic_cert(nb, nb + Duration::days(30), false, "2.16.840.1.101.3.4.3.19");
+    let mut cert_l5 = synthetic_cert(
+        nb,
+        nb + Duration::days(30),
+        false,
+        "2.16.840.1.101.3.4.3.19",
+    );
     cert_l5.sha256_fingerprint =
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
     let sc_l5 = evaluate_sc081(&cert_l5, CertSource::PeerD2i, 0, now);
@@ -1059,7 +1096,10 @@ fn test_cyclonedx_16_cbom_strict_schema_and_quantum_levels() {
     // Top-level CycloneDX 1.6 checks
     assert_eq!(root["bomFormat"], "CycloneDX");
     assert_eq!(root["specVersion"], "1.6");
-    assert!(root["serialNumber"].as_str().unwrap().starts_with("urn:uuid:"));
+    assert!(root["serialNumber"]
+        .as_str()
+        .unwrap()
+        .starts_with("urn:uuid:"));
     assert_eq!(root["version"], 1);
     assert!(root["metadata"]["timestamp"].is_string());
 
@@ -1122,7 +1162,11 @@ fn test_cyclonedx_16_cbom_strict_schema_and_quantum_levels() {
 
     // Verify every dependency ref & dependsOn target exists in components
     for dep in &doc.dependencies {
-        assert!(seen_refs.contains(&dep.dep_ref), "dangling dep ref {}", dep.dep_ref);
+        assert!(
+            seen_refs.contains(&dep.dep_ref),
+            "dangling dep ref {}",
+            dep.dep_ref
+        );
         for target in &dep.depends_on {
             assert!(
                 seen_refs.contains(target),
@@ -1144,7 +1188,12 @@ fn test_critical_risk_rules_and_bounded_correlator_eviction() {
     let expired_now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
 
     // Verify failed X509_verify_cert (ret == 0) => Critical
-    let cert_ok = synthetic_cert(nb, nb + Duration::days(30), false, "2.16.840.1.101.3.4.3.17"); // ML-DSA-44
+    let cert_ok = synthetic_cert(
+        nb,
+        nb + Duration::days(30),
+        false,
+        "2.16.840.1.101.3.4.3.17",
+    ); // ML-DSA-44
     let sc_ok = evaluate_sc081(&cert_ok, CertSource::PeerD2i, 0, now);
     let mut obs = TlsCryptoObservation {
         sock_cookie: 0xC001,
@@ -1191,7 +1240,12 @@ fn test_critical_risk_rules_and_bounded_correlator_eviction() {
 
     // Expired cert => Critical
     let mut obs_expired = obs.clone();
-    obs_expired.sc081 = Some(evaluate_sc081(&cert_ok, CertSource::PeerD2i, 0, expired_now));
+    obs_expired.sc081 = Some(evaluate_sc081(
+        &cert_ok,
+        CertSource::PeerD2i,
+        0,
+        expired_now,
+    ));
     obs_expired.recompute_risk();
     assert_eq!(obs_expired.risk_level, RiskLevel::Critical);
 
@@ -1262,7 +1316,13 @@ fn test_critical_risk_rules_and_bounded_correlator_eviction() {
     let mut orphan = make_event(1_000_000_000, 0, 555, EventKind::X509Der, ooo_der);
     orphan.ssl_ptr = 0;
     bounded.ingest(orphan);
-    bounded.ingest(make_event(1_050_000_000, 0xE001, 555, EventKind::TlsTx, ch.clone()));
+    bounded.ingest(make_event(
+        1_050_000_000,
+        0xE001,
+        555,
+        EventKind::TlsTx,
+        ch.clone(),
+    ));
     let after_first = bounded.observations();
     assert_eq!(after_first.len(), 1);
     assert_eq!(
@@ -1273,9 +1333,19 @@ fn test_critical_risk_rules_and_bounded_correlator_eviction() {
         Some("ooo.example.com"),
         "out-of-order Memory BIO orphan must attach once Layer-1 TlsTx arrives"
     );
-    bounded.ingest(make_event(1_060_000_000, 0xE002, 556, EventKind::TlsTx, ch.clone()));
+    bounded.ingest(make_event(
+        1_060_000_000,
+        0xE002,
+        556,
+        EventKind::TlsTx,
+        ch.clone(),
+    ));
     bounded.ingest(make_event(1_070_000_000, 0xE003, 557, EventKind::TlsTx, ch));
-    assert_eq!(bounded.active_count(), 2, "must enforce max_connections cap");
+    assert_eq!(
+        bounded.active_count(),
+        2,
+        "must enforce max_connections cap"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1286,7 +1356,12 @@ fn test_critical_risk_rules_and_bounded_correlator_eviction() {
 fn test_verify_ret_negative_is_critical_and_local_i2d_server_is_quantum_safe() {
     let nb = Utc.with_ymd_and_hms(2029, 4, 1, 0, 0, 0).unwrap();
     let now = Utc.with_ymd_and_hms(2029, 4, 10, 0, 0, 0).unwrap();
-    let cert_pqc = synthetic_cert(nb, nb + Duration::days(30), false, "2.16.840.1.101.3.4.3.18");
+    let cert_pqc = synthetic_cert(
+        nb,
+        nb + Duration::days(30),
+        false,
+        "2.16.840.1.101.3.4.3.18",
+    );
     let sc_local = evaluate_sc081(&cert_pqc, CertSource::LocalI2d, 0, now);
 
     // Non-mTLS local server serving ML-DSA-65 + SecP256r1MLKEM768 + 30d SC-081 + cert_verify_ret=None
@@ -1337,7 +1412,10 @@ fn test_verify_ret_negative_is_critical_and_local_i2d_server_is_quantum_safe() {
     obs_peer_unverified.cert_source = Some(CertSource::PeerD2i);
     obs_peer_unverified.cert_verify_ret = None;
     obs_peer_unverified.recompute_risk();
-    assert_eq!(obs_peer_unverified.risk_level, RiskLevel::MediumHybridPartial);
+    assert_eq!(
+        obs_peer_unverified.risk_level,
+        RiskLevel::MediumHybridPartial
+    );
 
     // OpenSSL X509_verify_cert < 0 (e.g. -1 or -2) must classify as Critical for both PeerD2i and LocalI2d
     for neg_ret in [-1, -2, i32::MIN] {
@@ -1420,7 +1498,13 @@ fn test_memory_bio_rejects_sni_mismatch_on_same_pid() {
             ),
         ),
     );
-    let mut tx_alpha = make_event(base_ts + 40_000_000, 0xB002, pid, EventKind::TlsTx, ch_alpha);
+    let mut tx_alpha = make_event(
+        base_ts + 40_000_000,
+        0xB002,
+        pid,
+        EventKind::TlsTx,
+        ch_alpha,
+    );
     tx_alpha.ssl_ptr = 0;
     corr.ingest(tx_alpha);
 
@@ -1430,7 +1514,10 @@ fn test_memory_bio_rejects_sni_mismatch_on_same_pid() {
     let alpha_obs = obs_after.iter().find(|o| o.sock_cookie == 0xB002).unwrap();
     assert!(beta_obs.leaf_cert.is_none());
     assert_eq!(
-        alpha_obs.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        alpha_obs
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
         Some("alpha.example.com")
     );
 }
@@ -1461,7 +1548,12 @@ fn test_verify_store_certs_ignored_and_mtls_chain_len_not_double_counted() {
     assert!(corr.observations().is_empty());
 
     // Now ingest the real PeerD2i leaf cert — must NOT be blocked by the 5 VerifyStore certs!
-    let leaf_der = generate_test_cert_der("real-leaf.example.com", &["real-leaf.example.com"], &[], false);
+    let leaf_der = generate_test_cert_der(
+        "real-leaf.example.com",
+        &["real-leaf.example.com"],
+        &[],
+        false,
+    );
     let mut leaf_ev = make_event(base_ts + 10_000, cookie, 9001, EventKind::X509Der, leaf_der);
     leaf_ev.cert_source = CertSource::PeerD2i;
     leaf_ev.cert_index = 0;
@@ -1472,7 +1564,10 @@ fn test_verify_store_certs_ignored_and_mtls_chain_len_not_double_counted() {
     assert_eq!(obs[0].chain_len, 1);
     assert_eq!(obs[0].cert_source, Some(CertSource::PeerD2i));
     assert_eq!(
-        obs[0].leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        obs[0]
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
         Some("real-leaf.example.com")
     );
 
@@ -1502,10 +1597,16 @@ fn test_verify_store_certs_ignored_and_mtls_chain_len_not_double_counted() {
     }
     let mtls_obs = mtls_corr.observations();
     assert_eq!(mtls_obs.len(), 1);
-    assert_eq!(mtls_obs[0].chain_len, 2, "mTLS must not double-count PeerD2i + LocalI2d chains");
+    assert_eq!(
+        mtls_obs[0].chain_len, 2,
+        "mTLS must not double-count PeerD2i + LocalI2d chains"
+    );
     assert_eq!(mtls_obs[0].cert_source, Some(CertSource::PeerD2i));
     assert_eq!(
-        mtls_obs[0].leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        mtls_obs[0]
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
         Some("client-leaf.internal")
     );
 }
@@ -1516,7 +1617,8 @@ fn test_cbom_cbc_block_cipher_and_san_only_cert_strict_schema() {
     let now = Utc.with_ymd_and_hms(2026, 4, 10, 0, 0, 0).unwrap();
 
     // RFC 5280 SAN-only certificate: empty subject_dn and subject_cn = None
-    let mut san_only_cert = synthetic_cert(nb, nb + Duration::days(30), false, "1.2.840.10045.4.3.2");
+    let mut san_only_cert =
+        synthetic_cert(nb, nb + Duration::days(30), false, "1.2.840.10045.4.3.2");
     san_only_cert.subject_cn = None;
     san_only_cert.subject_dn = String::new();
     san_only_cert.san_dns = vec!["san-only.example.com".to_string()];
@@ -1678,9 +1780,21 @@ fn build_minimal_ecdsa_x509_der(curve_oid_bytes: &[u8], ec_point: &[u8]) -> Vec<
 
     let tbs = der_tlv(
         0x30,
-        &[version, serial, sig_alg.clone(), name.clone(), validity, name, spki].concat(),
+        &[
+            version,
+            serial,
+            sig_alg.clone(),
+            name.clone(),
+            validity,
+            name,
+            spki,
+        ]
+        .concat(),
     );
-    let sig_val = der_tlv(0x03, &[0x00, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+    let sig_val = der_tlv(
+        0x03,
+        &[0x00, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+    );
     der_tlv(0x30, &[tbs, sig_alg, sig_val].concat())
 }
 
@@ -1691,7 +1805,8 @@ fn test_ecdsa_p521_and_compressed_point_exact_curve_bits() {
     let mut p521_uncompressed = Vec::with_capacity(133);
     p521_uncompressed.push(0x04);
     p521_uncompressed.extend(std::iter::repeat_n(0x01u8, 132));
-    let p521_der = build_minimal_ecdsa_x509_der(&[0x2B, 0x81, 0x04, 0x00, 0x23], &p521_uncompressed);
+    let p521_der =
+        build_minimal_ecdsa_x509_der(&[0x2B, 0x81, 0x04, 0x00, 0x23], &p521_uncompressed);
     let parsed_p521 = parse_x509_der(&p521_der).expect("parse P-521 DER");
     assert_eq!(parsed_p521.pubkey_alg_name, "ECDSA-P-521");
     assert_eq!(
@@ -1927,15 +2042,43 @@ fn test_zero_copy_ringbuf_decode_ref_and_ingest_ref_equivalence() {
             &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
         ),
     );
-    let cert_der =
-        generate_test_cert_der("zerocopy.example.com", &["zerocopy.example.com"], &[], false);
+    let cert_der = generate_test_cert_der(
+        "zerocopy.example.com",
+        &["zerocopy.example.com"],
+        &[],
+        false,
+    );
 
     let cgroup_id = 0xCAFE_1234u64;
     let frames = vec![
-        encode_raw_ringbuf_frame(1_000_000, 0x5555, cgroup_id, 3333, EV_TLS_TX, 0, &ch_wire[..200]),
-        encode_raw_ringbuf_frame(1_001_000, 0x5555, cgroup_id, 3333, EV_TLS_TX, 0, &ch_wire[200..]),
+        encode_raw_ringbuf_frame(
+            1_000_000,
+            0x5555,
+            cgroup_id,
+            3333,
+            EV_TLS_TX,
+            0,
+            &ch_wire[..200],
+        ),
+        encode_raw_ringbuf_frame(
+            1_001_000,
+            0x5555,
+            cgroup_id,
+            3333,
+            EV_TLS_TX,
+            0,
+            &ch_wire[200..],
+        ),
         encode_raw_ringbuf_frame(1_002_000, 0x5555, cgroup_id, 3333, EV_TLS_RX, 0, &sh_wire),
-        encode_raw_ringbuf_frame(1_003_000, 0x5555, cgroup_id, 3333, EV_X509_DER, 0, &cert_der),
+        encode_raw_ringbuf_frame(
+            1_003_000,
+            0x5555,
+            cgroup_id,
+            3333,
+            EV_X509_DER,
+            0,
+            &cert_der,
+        ),
         encode_raw_ringbuf_frame(1_004_000, 0x5555, cgroup_id, 3333, EV_X509_VFY, 1, &[]),
     ];
 
@@ -2029,9 +2172,13 @@ fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
         .set_write_timeout(Some(StdDuration::from_secs(2)))
         .expect("set write timeout");
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).expect("write HTTP request");
+    stream
+        .write_all(req.as_bytes())
+        .expect("write HTTP request");
     let mut resp = String::new();
-    stream.read_to_string(&mut resp).expect("read HTTP response");
+    stream
+        .read_to_string(&mut resp)
+        .expect("read HTTP response");
     resp
 }
 
@@ -2157,7 +2304,12 @@ fn test_prometheus_metrics_rendering_and_live_http_server() {
 fn test_cbom_container_id_and_pod_uid_strict_cyclonedx_16() {
     let nb = Utc.with_ymd_and_hms(2029, 4, 1, 0, 0, 0).unwrap();
     let now = Utc.with_ymd_and_hms(2029, 4, 10, 0, 0, 0).unwrap();
-    let cert = synthetic_cert(nb, nb + Duration::days(30), false, "2.16.840.1.101.3.4.3.18");
+    let cert = synthetic_cert(
+        nb,
+        nb + Duration::days(30),
+        false,
+        "2.16.840.1.101.3.4.3.18",
+    );
     let sc = evaluate_sc081(&cert, CertSource::PeerD2i, 0, now);
 
     let mut obs = TlsCryptoObservation {
@@ -2219,13 +2371,11 @@ fn test_cbom_container_id_and_pod_uid_strict_cyclonedx_16() {
     );
     assert!(
         props.iter().any(|p| {
-            p["name"] == "tls-xray:pod_uid"
-                && p["value"] == "12345678-9abc-def0-1234-56789abcdef0"
+            p["name"] == "tls-xray:pod_uid" && p["value"] == "12345678-9abc-def0-1234-56789abcdef0"
         }),
         "protocol component missing tls-xray:pod_uid property"
     );
 }
-
 
 // ---------------------------------------------------------------------------
 // 12. v0.2: Pure-Rust QUIC v1 (RFC 9001) & v2 (RFC 9369) Initial decryption,
@@ -2234,10 +2384,7 @@ fn test_cbom_container_id_and_pod_uid_strict_cyclonedx_16() {
 // ---------------------------------------------------------------------------
 
 fn hex_to_bytes(hex: &str) -> Vec<u8> {
-    let clean: Vec<u8> = hex
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     assert_eq!(clean.len() % 2, 0, "hex string must have even length");
     (0..clean.len())
         .step_by(2)
@@ -2382,7 +2529,10 @@ fn test_quic_v1_rfc9001_appendix_a_official_vectors() {
     );
 
     // RFC 9000 Appendix A.3: packet number reconstruction vector
-    assert_eq!(decode_packet_number(Some(0xa82f_30ea), 0x9b32, 2), 0xa82f_9b32);
+    assert_eq!(
+        decode_packet_number(Some(0xa82f_30ea), 0x9b32, 2),
+        0xa82f_9b32
+    );
 
     // RFC 9001 Appendix A.2: exact 1200-byte protected Client Initial packet
     let rfc9001_client_initial = hex_to_bytes(
@@ -2651,7 +2801,10 @@ fn test_quic_mlkem_ooo_reassembly_ack_retry_server_role_and_unconnected_udp() {
             true,
         ),
     );
-    assert!(ch_hs.len() > 1350, "ML-KEM-768 QUIC ClientHello must exceed 1350B");
+    assert!(
+        ch_hs.len() > 1350,
+        "ML-KEM-768 QUIC ClientHello must exceed 1350B"
+    );
 
     let sh_hs = wrap_handshake_msg(
         0x02,
@@ -2687,7 +2840,7 @@ fn test_quic_mlkem_ooo_reassembly_ack_retry_server_role_and_unconnected_udp() {
 
     // Server Initial carries PADDING + ACK (with 1 range) + ACK_ECN + PING BEFORE CRYPTO!
     let mut srv_payload = vec![0x00, 0x00, 0x01]; // PADDING, PADDING, PING
-    // ACK (0x02): largest=1, delay=5, range_count=1, first_range=0, gap=0, range_len=0
+                                                  // ACK (0x02): largest=1, delay=5, range_count=1, first_range=0, gap=0, range_len=0
     srv_payload.extend_from_slice(&[0x02, 0x01, 0x05, 0x01, 0x00, 0x00, 0x00]);
     // ACK_ECN (0x03): largest=1, delay=2, range_count=0, first_range=1, ect0=3, ect1=0, ce=0
     srv_payload.extend_from_slice(&[0x03, 0x01, 0x02, 0x00, 0x01, 0x03, 0x00, 0x00]);
@@ -2785,8 +2938,20 @@ fn test_quic_mlkem_ooo_reassembly_ack_retry_server_role_and_unconnected_udp() {
 
     let mut corr_retry = Correlator::new();
     corr_retry.ingest(make_event(200_000, 0x5102, 6101, EventKind::QuicTx, init1));
-    corr_retry.ingest(make_event(201_000, 0x5102, 6101, EventKind::QuicTx, init2_p1));
-    corr_retry.ingest(make_event(202_000, 0x5102, 6101, EventKind::QuicTx, init2_p2));
+    corr_retry.ingest(make_event(
+        201_000,
+        0x5102,
+        6101,
+        EventKind::QuicTx,
+        init2_p1,
+    ));
+    corr_retry.ingest(make_event(
+        202_000,
+        0x5102,
+        6101,
+        EventKind::QuicTx,
+        init2_p2,
+    ));
     corr_retry.ingest(make_event(
         203_000,
         0x5102,
@@ -2847,7 +3012,10 @@ fn test_quic_mlkem_ooo_reassembly_ack_retry_server_role_and_unconnected_udp() {
     assert!(out_early.server_crypto.is_empty());
     let out_replay = tracker.ingest(false, &c_rx_pkt);
     assert_eq!(tracker.client_is_tx(), Some(false));
-    assert_eq!(tracker.latest_client_initial_dcid(), Some(dcid_srv.as_slice()));
+    assert_eq!(
+        tracker.latest_client_initial_dcid(),
+        Some(dcid_srv.as_slice())
+    );
     assert_eq!(out_replay.client_crypto, ch_srv_role);
     assert_eq!(out_replay.server_crypto, sh_srv_role);
 
@@ -3014,7 +3182,9 @@ fn test_quic_mlkem_ooo_reassembly_ack_retry_server_role_and_unconnected_udp() {
         Err(QuicError::NotInitialPacket)
     );
     // Adversarial huge ACK range count must terminate immediately without panicking
-    let bad_ack = [0x02, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+    let bad_ack = [
+        0x02, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+    ];
     assert!(parse_initial_crypto_frames(&bad_ack).is_empty());
 }
 
@@ -3124,13 +3294,7 @@ fn test_go_x509_140_root_ca_flood_and_concurrent_handshakes_immunity() {
         }
     }
 
-    let mut leaf_b = make_event(
-        base_ts + 20_000_000,
-        0,
-        pid,
-        EventKind::X509Der,
-        beta_der,
-    );
+    let mut leaf_b = make_event(base_ts + 20_000_000, 0, pid, EventKind::X509Der, beta_der);
     leaf_b.ssl_ptr = 0;
     leaf_b.cert_source = CertSource::GoX509;
     corr.ingest(leaf_b);
@@ -3138,11 +3302,20 @@ fn test_go_x509_140_root_ca_flood_and_concurrent_handshakes_immunity() {
     let obs = corr.observations();
     assert_eq!(obs.len(), 2);
 
-    let obs_a = obs.iter().find(|o| o.sock_cookie == 0x7001).expect("alpha obs");
-    let obs_b = obs.iter().find(|o| o.sock_cookie == 0x7002).expect("beta obs");
+    let obs_a = obs
+        .iter()
+        .find(|o| o.sock_cookie == 0x7001)
+        .expect("alpha obs");
+    let obs_b = obs
+        .iter()
+        .find(|o| o.sock_cookie == 0x7002)
+        .expect("beta obs");
 
     assert_eq!(
-        obs_a.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        obs_a
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
         Some("alpha.go.internal"),
         "alpha leaf cert must not be displaced or misattributed by 140 Go root CAs"
     );
@@ -3159,7 +3332,10 @@ fn test_go_x509_140_root_ca_flood_and_concurrent_handshakes_immunity() {
     );
 
     assert_eq!(
-        obs_b.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        obs_b
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
         Some("beta.go.internal"),
         "beta leaf cert must not be displaced or misattributed by 140 Go root CAs"
     );
@@ -3171,7 +3347,13 @@ fn test_go_x509_140_root_ca_flood_and_concurrent_handshakes_immunity() {
     let mut corr_cap = Correlator::with_limits(8, 2);
     for i in 0..2u8 {
         let ca_der = generate_test_cert_der(&format!("Intermediate CA {i}"), &[], &[], true);
-        let mut ev = make_event(base_ts + (i as u64) * 1_000, 0x7099, pid, EventKind::X509Der, ca_der);
+        let mut ev = make_event(
+            base_ts + (i as u64) * 1_000,
+            0x7099,
+            pid,
+            EventKind::X509Der,
+            ca_der,
+        );
         ev.cert_source = CertSource::GoX509;
         ev.cert_index = i;
         corr_cap.ingest(ev);
@@ -3184,7 +3366,10 @@ fn test_go_x509_140_root_ca_flood_and_concurrent_handshakes_immunity() {
     let cap_obs = corr_cap.observations();
     assert_eq!(cap_obs.len(), 1);
     assert_eq!(
-        cap_obs[0].leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        cap_obs[0]
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
         Some("alpha.go.internal"),
         "leaf cert must replace an existing CA slot when max_certs_per_conn is reached"
     );
@@ -3194,7 +3379,12 @@ fn test_go_x509_140_root_ca_flood_and_concurrent_handshakes_immunity() {
 fn test_cyclonedx_16_cbom_quic_mlkem_strict_schema() {
     let nb = Utc.with_ymd_and_hms(2029, 4, 1, 0, 0, 0).unwrap();
     let now = Utc.with_ymd_and_hms(2029, 4, 10, 0, 0, 0).unwrap();
-    let cert_pqc = synthetic_cert(nb, nb + Duration::days(45), false, "2.16.840.1.101.3.4.3.18");
+    let cert_pqc = synthetic_cert(
+        nb,
+        nb + Duration::days(45),
+        false,
+        "2.16.840.1.101.3.4.3.18",
+    );
     let sc_pqc = evaluate_sc081(&cert_pqc, CertSource::PeerD2i, 0, now);
 
     let mut obs_quic = TlsCryptoObservation {
@@ -3248,8 +3438,14 @@ fn test_cyclonedx_16_cbom_quic_mlkem_strict_schema() {
         .find(|c| c["cryptoProperties"]["assetType"] == "protocol")
         .expect("protocol component");
     assert_eq!(proto["name"], "TLS 1.3 / QUIC (quic-pqc.example.com)");
-    assert_eq!(proto["cryptoProperties"]["protocolProperties"]["type"], "tls");
-    assert_eq!(proto["cryptoProperties"]["protocolProperties"]["version"], "1.3");
+    assert_eq!(
+        proto["cryptoProperties"]["protocolProperties"]["type"],
+        "tls"
+    );
+    assert_eq!(
+        proto["cryptoProperties"]["protocolProperties"]["version"],
+        "1.3"
+    );
 
     let props = proto["properties"].as_array().unwrap();
     assert!(
@@ -3260,11 +3456,7 @@ fn test_cyclonedx_16_cbom_quic_mlkem_strict_schema() {
     );
 }
 
-fn build_synthetic_gopclntab(
-    magic: u32,
-    text_start: u64,
-    funcs: &[(&str, u32)],
-) -> Vec<u8> {
+fn build_synthetic_gopclntab(magic: u32, text_start: u64, funcs: &[(&str, u32)]) -> Vec<u8> {
     let ptr_size = 8usize;
     let header_len = 8 + 8 * ptr_size; // 72 bytes
     let mut funcnames = Vec::new();
@@ -3468,7 +3660,11 @@ fn test_p1_2_uprobe_link_registry_cap_and_liveness_eviction() {
         vec![TrackedLink(Arc::clone(&dropped))],
     ));
     assert_eq!(reg.len(), 2);
-    assert_eq!(dropped.load(Ordering::SeqCst), 1, "rejected link dropped immediately");
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "rejected link dropped immediately"
+    );
 
     // 2. Miss 2 rounds -> not evicted yet; re-appearing on round 3 resets missed counter.
     let empty_live = HashSet::new();
@@ -3486,7 +3682,10 @@ fn test_p1_2_uprobe_link_registry_cap_and_liveness_eviction() {
     let evicted = reg.record_scan_round(&empty_live);
     assert_eq!(evicted, vec![(2, 200)]);
     assert_eq!(dropped.load(Ordering::SeqCst), 3, "2 evicted links dropped");
-    assert!(reg.contains(&(1, 100)), "system library must not be evicted");
+    assert!(
+        reg.contains(&(1, 100)),
+        "system library must not be evicted"
+    );
     assert!(!reg.contains(&(2, 200)));
 
     cache.evict_inodes(&evicted, &empty_live);
@@ -3571,8 +3770,20 @@ fn test_p1_3_quic_retry_variable_length_and_same_5tuple_second_connection() {
 
     let mut corr = Correlator::new();
     corr.ingest(make_event(10_000, 0x7001, 7000, EventKind::QuicTx, pkt_pre));
-    corr.ingest(make_event(11_000, 0x7001, 7000, EventKind::QuicTx, pkt_post));
-    corr.ingest(make_event(12_000, 0x7001, 7000, EventKind::QuicRx, pkt_srv_retry));
+    corr.ingest(make_event(
+        11_000,
+        0x7001,
+        7000,
+        EventKind::QuicTx,
+        pkt_post,
+    ));
+    corr.ingest(make_event(
+        12_000,
+        0x7001,
+        7000,
+        EventKind::QuicRx,
+        pkt_srv_retry,
+    ));
 
     let obs = corr.observations();
     assert_eq!(obs.len(), 1, "Retry must reuse same connection");
@@ -3688,7 +3899,11 @@ fn test_p1_3_quic_retry_variable_length_and_same_5tuple_second_connection() {
     ));
 
     let obs2 = corr2.observations();
-    assert_eq!(obs2.len(), 2, "second new QUIC connection on same 5-tuple must be distinct");
+    assert_eq!(
+        obs2.len(),
+        2,
+        "second new QUIC connection on same 5-tuple must be distinct"
+    );
     assert_eq!(obs2[0].sni.as_deref(), Some("first-conn.quic.example"));
     assert_eq!(obs2[0].negotiated_group, Some(0x11EC));
     assert_eq!(obs2[1].sni.as_deref(), Some("second-conn.quic.example"));
@@ -3736,7 +3951,13 @@ fn test_p1_4_quic_crypto_buffer_coalesce_cap_unauth_reject_and_early_cache_cap()
         forged.push(0); // token_len = 0
         forged.push(40); // length = 40 (>= 20)
         forged.extend(std::iter::repeat_n(0xab, 40));
-        corr.ingest(make_event(1000 + i, 0x8000 + i, 8000, EventKind::QuicTx, forged));
+        corr.ingest(make_event(
+            1000 + i,
+            0x8000 + i,
+            8000,
+            EventKind::QuicTx,
+            forged,
+        ));
     }
     assert_eq!(
         corr.active_count(),
@@ -3776,7 +3997,8 @@ fn test_p1_7_memory_bio_ssl_ptr_conflict_bare_ip_and_intermediate_ca_chain() {
     corr.ingest(ev_a);
 
     // 1. Hard reject ssl_ptr mismatch: orphan cert with ssl_ptr = 0xBBB2 must NOT attach to conn A (0xAAA1)
-    let cert_alpha = generate_test_cert_der("alpha.example.com", &["alpha.example.com"], &[], false);
+    let cert_alpha =
+        generate_test_cert_der("alpha.example.com", &["alpha.example.com"], &[], false);
     let mut ev_conflict = make_event(1_001_000, 0, 9100, EventKind::X509Der, cert_alpha.clone());
     ev_conflict.ssl_ptr = 0xBBB2;
     corr.ingest(ev_conflict);
@@ -3845,7 +4067,10 @@ fn test_p1_7_memory_bio_ssl_ptr_conflict_bare_ip_and_intermediate_ca_chain() {
         .find(|o| o.sock_cookie == 0x9102)
         .expect("bare-ip conn");
     assert_eq!(
-        bare_obs2.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        bare_obs2
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
         Some("right-ip")
     );
 
@@ -3955,8 +4180,14 @@ fn test_p1_7_memory_bio_ssl_ptr_conflict_bare_ip_and_intermediate_ca_chain() {
     let obs_ca = corr_ca.observations();
     let o1 = obs_ca.iter().find(|o| o.sock_cookie == 0x9201).expect("o1");
     let o2 = obs_ca.iter().find(|o| o.sock_cookie == 0x9202).expect("o2");
-    assert_eq!(o1.chain_len, 2, "intermediate CA must attach to owning chain1 connection");
-    assert_eq!(o2.chain_len, 0, "intermediate CA must NOT bleed into unrelated same-PID connection");
+    assert_eq!(
+        o1.chain_len, 2,
+        "intermediate CA must attach to owning chain1 connection"
+    );
+    assert_eq!(
+        o2.chain_len, 0,
+        "intermediate CA must NOT bleed into unrelated same-PID connection"
+    );
 }
 
 #[test]
@@ -3979,12 +4210,20 @@ fn test_p1_8_write_cbom_atomic_tmp_paths_and_replacement() {
     let tmp_dir = std::env::temp_dir().join(format!("tls_xray_p1_8_test_{pid}"));
     std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
 
-    for fname in ["cbom_noext", "multi.dot.cbom.json", "same.json", "same.cbom"] {
+    for fname in [
+        "cbom_noext",
+        "multi.dot.cbom.json",
+        "same.json",
+        "same.cbom",
+    ] {
         let p = tmp_dir.join(fname);
         // First write
         write_cbom_atomic(&p, &[]).expect("initial atomic write");
         assert!(p.exists());
-        assert!(!atomic_tmp_path(&p).exists(), "no stale tmp file left behind");
+        assert!(
+            !atomic_tmp_path(&p).exists(),
+            "no stale tmp file left behind"
+        );
         // Second write (atomic replacement over existing file)
         write_cbom_atomic(&p, &[]).expect("replacement atomic write");
         let parsed: Value =
@@ -4266,7 +4505,13 @@ fn test_p2_3_orphan_pid_bucketing_and_metrics_slowloris_resilience() {
             ),
         ),
     );
-    corr.ingest(make_event(10_001_500, 0xABCD_5555, 55_555, EventKind::TlsTx, ch));
+    corr.ingest(make_event(
+        10_001_500,
+        0xABCD_5555,
+        55_555,
+        EventKind::TlsTx,
+        ch,
+    ));
     assert_eq!(corr.pending_orphan_count(), 600);
 
     let target_obs = corr
@@ -4275,7 +4520,10 @@ fn test_p2_3_orphan_pid_bucketing_and_metrics_slowloris_resilience() {
         .find(|o| o.sock_cookie == 0xABCD_5555)
         .expect("target conn");
     assert_eq!(
-        target_obs.leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        target_obs
+            .leaf_cert
+            .as_ref()
+            .and_then(|c| c.subject_cn.as_deref()),
         Some("bucket-target.example.com")
     );
 
@@ -4292,12 +4540,16 @@ fn test_p2_3_orphan_pid_bucketing_and_metrics_slowloris_resilience() {
 
     let start = std::time::Instant::now();
     let mut fast = TcpStream::connect(addr).expect("connect healthz");
-    fast.set_read_timeout(Some(StdDuration::from_secs(1))).unwrap();
+    fast.set_read_timeout(Some(StdDuration::from_secs(1)))
+        .unwrap();
     fast.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut resp = String::new();
     fast.read_to_string(&mut resp).unwrap();
-    assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected /healthz response: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "unexpected /healthz response: {resp}"
+    );
     assert!(
         start.elapsed() < StdDuration::from_millis(450),
         "/healthz was blocked by slowloris connections ({:?})",
@@ -4390,8 +4642,7 @@ fn test_p2_4_cyclonedx_16_quantum_levels_rcm_and_ecdsa_curve() {
         Some(5)
     );
     assert_eq!(
-        find_comp("SHA-384")["cryptoProperties"]["algorithmProperties"]
-            ["nistQuantumSecurityLevel"]
+        find_comp("SHA-384")["cryptoProperties"]["algorithmProperties"]["nistQuantumSecurityLevel"]
             .as_u64(),
         Some(4)
     );
@@ -4572,13 +4823,27 @@ fn test_p2_6_truncated_event_counter_and_cli_cbom_interval_validation() {
         "--cbom-interval without --cbom must fail"
     );
     assert!(
-        Cli::try_parse_from(["tls-xray", "scan", "--cbom", "out.json", "--cbom-interval", "0s"])
-            .is_err(),
+        Cli::try_parse_from([
+            "tls-xray",
+            "scan",
+            "--cbom",
+            "out.json",
+            "--cbom-interval",
+            "0s"
+        ])
+        .is_err(),
         "--cbom-interval 0s must fail"
     );
     assert!(
-        Cli::try_parse_from(["tls-xray", "scan", "--cbom", "out.json", "--cbom-interval", "30s"])
-            .is_ok(),
+        Cli::try_parse_from([
+            "tls-xray",
+            "scan",
+            "--cbom",
+            "out.json",
+            "--cbom-interval",
+            "30s"
+        ])
+        .is_ok(),
         "valid --cbom + --cbom-interval must succeed"
     );
 }
@@ -4712,7 +4977,10 @@ fn test_r3_p1_1_quic_forged_retry_loop_cid_map_bounded() {
     let out2 = tracker.ingest(true, &retry2);
     assert!(!out2.authenticated);
     assert!(!out2.retry_reset);
-    assert_eq!(tracker.latest_client_initial_dcid(), Some([0x31u8; 8].as_slice()));
+    assert_eq!(
+        tracker.latest_client_initial_dcid(),
+        Some([0x31u8; 8].as_slice())
+    );
 }
 
 #[test]
@@ -4785,9 +5053,21 @@ fn test_r3_p1_3_quic_early_server_initial_0b_scid_and_new_token() {
         &make_sh(0x11EC),
     );
 
-    corr.ingest(make_event(1_000_000, 0x8801, 6001, EventKind::QuicTx, c1_cli));
+    corr.ingest(make_event(
+        1_000_000,
+        0x8801,
+        6001,
+        EventKind::QuicTx,
+        c1_cli,
+    ));
     // Conn 2 Server Initial arrives EARLY before Conn 2 Client Initial!
-    corr.ingest(make_event(5_000_000, 0x8801, 6001, EventKind::QuicRx, c2_srv));
+    corr.ingest(make_event(
+        5_000_000,
+        0x8801,
+        6001,
+        EventKind::QuicRx,
+        c2_srv,
+    ));
 
     // Conn 1's last_seen_ns must NOT have been refreshed to 5_000_000 by Conn 2's unauthenticated Server Initial!
     let obs_mid = corr.observations();
@@ -4797,7 +5077,13 @@ fn test_r3_p1_3_quic_early_server_initial_0b_scid_and_new_token() {
     assert_eq!(corr.early_quic_cache_len(), 1);
 
     // Now Conn 2 Client Initial arrives -> replays buffered early Server Initial cleanly!
-    corr.ingest(make_event(5_500_000, 0x8801, 6001, EventKind::QuicTx, c2_cli));
+    corr.ingest(make_event(
+        5_500_000,
+        0x8801,
+        6001,
+        EventKind::QuicTx,
+        c2_cli,
+    ));
     let obs_after = corr.observations();
     assert_eq!(obs_after.len(), 2);
     let o2 = obs_after
@@ -4939,7 +5225,11 @@ fn test_r3_p1_3_quic_early_server_initial_0b_scid_and_new_token() {
     corr_nt.ingest(make_event(40_000, 0x8803, 6003, EventKind::QuicRx, n2_srv));
 
     let obs_nt = corr_nt.observations();
-    assert_eq!(obs_nt.len(), 2, "NEW_TOKEN flow must stay separate from Conn 1");
+    assert_eq!(
+        obs_nt.len(),
+        2,
+        "NEW_TOKEN flow must stay separate from Conn 1"
+    );
     let on1 = obs_nt
         .iter()
         .find(|o| o.sni.as_deref() == Some("first-conn.example.com"))
@@ -5268,7 +5558,13 @@ fn test_r3_p2_8_orphan_multipass_fixed_point_and_cookie_x509_drain() {
     corr1.ingest(ev_leaf);
     assert_eq!(corr1.pending_orphan_count(), 2);
 
-    corr1.ingest(make_event(102_000, 0xAAAA, 8100, EventKind::TlsTx, ch.clone()));
+    corr1.ingest(make_event(
+        102_000,
+        0xAAAA,
+        8100,
+        EventKind::TlsTx,
+        ch.clone(),
+    ));
     assert_eq!(
         corr1.pending_orphan_count(),
         0,
@@ -5288,7 +5584,13 @@ fn test_r3_p2_8_orphan_multipass_fixed_point_and_cookie_x509_drain() {
     assert_eq!(corr2.pending_orphan_count(), 1);
 
     // Cookie-bound X509Der leaf arrives -> must trigger drain_matching_orphans and pull in intermediate CA!
-    corr2.ingest(make_event(202_000, 0xBBBB, 8200, EventKind::X509Der, leaf_der));
+    corr2.ingest(make_event(
+        202_000,
+        0xBBBB,
+        8200,
+        EventKind::X509Der,
+        leaf_der,
+    ));
     assert_eq!(
         corr2.pending_orphan_count(),
         0,
@@ -5474,10 +5776,22 @@ fn test_r4_p1_1_bpf_load_error_diagnostics_matrix() {
 
     // Kernel backport heuristics
     assert!(is_likely_unbackported_kernel("5.14.0", "x86_64"));
-    assert!(is_likely_unbackported_kernel("5.14.0-284.el9.x86_64", "x86_64"));
-    assert!(!is_likely_unbackported_kernel("5.14.0-427.el9.x86_64", "x86_64"));
-    assert!(!is_likely_unbackported_kernel("5.14.0-763.el9.x86_64", "x86_64"));
-    assert!(!is_likely_unbackported_kernel("5.15.167.4-microsoft-standard-WSL2", "x86_64"));
+    assert!(is_likely_unbackported_kernel(
+        "5.14.0-284.el9.x86_64",
+        "x86_64"
+    ));
+    assert!(!is_likely_unbackported_kernel(
+        "5.14.0-427.el9.x86_64",
+        "x86_64"
+    ));
+    assert!(!is_likely_unbackported_kernel(
+        "5.14.0-763.el9.x86_64",
+        "x86_64"
+    ));
+    assert!(!is_likely_unbackported_kernel(
+        "5.15.167.4-microsoft-standard-WSL2",
+        "x86_64"
+    ));
     assert!(is_likely_unbackported_kernel("5.15.0-generic", "aarch64"));
     assert!(!is_likely_unbackported_kernel("5.18.0-generic", "aarch64"));
 
@@ -5619,9 +5933,7 @@ fn test_r4_p2_2_grafana_dashboard_and_metrics_100pct_parity() {
     while let Some(pos) = dash_txt[i..].find("tls_xray_") {
         let start = i + pos;
         let mut end = start;
-        while end < bytes.len()
-            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-        {
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
             end += 1;
         }
         let ident = &dash_txt[start..end];
@@ -5765,7 +6077,13 @@ fn test_r4_p2_4_and_p2_5_quic_scid_spoof_rejection_and_dcid_direction_guard() {
         2,
         &make_ch("real-quic.example.com"),
     );
-    corr.ingest(make_event(10_000, 0x9101, 9101, EventKind::QuicTx, real_cli));
+    corr.ingest(make_event(
+        10_000,
+        0x9101,
+        9101,
+        EventKind::QuicTx,
+        real_cli,
+    ));
 
     // Flood 10 spoofed Client Initials reusing public `dcid` with bogus SCIDs
     for i in 1u8..=10 {
@@ -5808,7 +6126,13 @@ fn test_r4_p2_4_and_p2_5_quic_scid_spoof_rejection_and_dcid_direction_guard() {
         2,
         &make_sh(0x11EC),
     );
-    corr.ingest(make_event(80_000, 0x9101, 9101, EventKind::QuicRx, real_srv));
+    corr.ingest(make_event(
+        80_000,
+        0x9101,
+        9101,
+        EventKind::QuicRx,
+        real_srv,
+    ));
     let obs_after = corr.observations();
     assert_eq!(obs_after.len(), 1);
     assert_eq!(obs_after[0].negotiated_group, Some(0x11EC));
@@ -5828,7 +6152,11 @@ fn test_r4_p2_4_and_p2_5_quic_scid_spoof_rejection_and_dcid_direction_guard() {
     );
     corr.ingest(make_event(90_000, 0x9101, 9101, EventKind::QuicRx, opp_cli));
     let obs_both = corr.observations();
-    assert_eq!(obs_both.len(), 2, "opposite-direction Client Initial must not hijack Conn 1");
+    assert_eq!(
+        obs_both.len(),
+        2,
+        "opposite-direction Client Initial must not hijack Conn 1"
+    );
     let orig = obs_both
         .iter()
         .find(|o| o.sni.as_deref() == Some("real-quic.example.com"))
@@ -5838,10 +6166,8 @@ fn test_r4_p2_4_and_p2_5_quic_scid_spoof_rejection_and_dcid_direction_guard() {
 
 #[test]
 fn test_r4_p2_9_write_bytes_atomic_rename_failure_cleans_tmp() {
-    let dir_target = std::env::temp_dir().join(format!(
-        "tls_xray_r4_p2_9_dir_{}",
-        std::process::id()
-    ));
+    let dir_target =
+        std::env::temp_dir().join(format!("tls_xray_r4_p2_9_dir_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir_target);
     std::fs::create_dir_all(&dir_target).expect("create target directory");
 

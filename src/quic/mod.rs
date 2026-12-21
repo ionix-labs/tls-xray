@@ -420,9 +420,7 @@ pub fn decrypt_initial_packet(
     largest_pn: Option<u64>,
 ) -> Result<DecryptedInitialPacket, QuicError> {
     let prefix = parse_initial_header_prefix(datagram)?;
-    let pkt = datagram
-        .get(..prefix.pkt_end)
-        .ok_or(QuicError::Truncated)?;
+    let pkt = datagram.get(..prefix.pkt_end).ok_or(QuicError::Truncated)?;
 
     let derivation_dcid = key_dcid.unwrap_or(prefix.dcid);
     let keys = derive_initial_keys(prefix.version, derivation_dcid, role)?;
@@ -471,10 +469,7 @@ pub fn decrypt_initial_packet(
     let packet_number = decode_packet_number(largest_pn, truncated_pn, pn_len);
 
     // Build unmasked header AAD (`0..pn_offset + pn_len`).
-    let mut header = pkt
-        .get(..pn_end)
-        .ok_or(QuicError::Truncated)?
-        .to_vec();
+    let mut header = pkt.get(..pn_end).ok_or(QuicError::Truncated)?.to_vec();
     if let Some(first_slot) = header.first_mut() {
         *first_slot = unmasked_first;
     }
@@ -906,19 +901,15 @@ impl QuicInitialTracker {
             Some(c_tx) if c_tx == is_tx => {
                 // Client direction: always decrypt using the packet's own DCID so post-Retry
                 // Client Initials with a new Retry SCID seamlessly update `latest_client_initial_dcid`.
-                let dec_res = decrypt_initial_packet(
-                    pkt,
-                    QuicRole::Client,
-                    None,
-                    self.largest_client_pn,
-                )
-                .or_else(|_| {
-                    if self.largest_client_pn.is_some() {
-                        decrypt_initial_packet(pkt, QuicRole::Client, None, None)
-                    } else {
-                        Err(QuicError::DecryptionFailed)
-                    }
-                });
+                let dec_res =
+                    decrypt_initial_packet(pkt, QuicRole::Client, None, self.largest_client_pn)
+                        .or_else(|_| {
+                            if self.largest_client_pn.is_some() {
+                                decrypt_initial_packet(pkt, QuicRole::Client, None, None)
+                            } else {
+                                Err(QuicError::DecryptionFailed)
+                            }
+                        });
 
                 if let Ok(dec) = dec_res {
                     let dcid_changed =

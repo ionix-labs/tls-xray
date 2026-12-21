@@ -376,7 +376,11 @@ impl ParsedCertificate {
         if host_lc.is_empty() {
             return false;
         }
-        if self.san_ips.iter().any(|ip| ip.eq_ignore_ascii_case(&host_lc)) {
+        if self
+            .san_ips
+            .iter()
+            .any(|ip| ip.eq_ignore_ascii_case(&host_lc))
+        {
             return true;
         }
         if !self.san_dns.is_empty() {
@@ -426,8 +430,8 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedCertificate, X509Error> {
         return Err(X509Error::TooLarge(der.len()));
     }
 
-    let (_, cert) = X509Certificate::from_der(der)
-        .map_err(|e| X509Error::ParseFailed(e.to_string()))?;
+    let (_, cert) =
+        X509Certificate::from_der(der).map_err(|e| X509Error::ParseFailed(e.to_string()))?;
 
     let digest = Sha256::digest(der);
     let sha256_fingerprint = to_lower_hex(&digest);
@@ -450,10 +454,9 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedCertificate, X509Error> {
 
     let not_before_ts = cert.validity().not_before.timestamp();
     let not_after_ts = cert.validity().not_after.timestamp();
-    let not_before = DateTime::from_timestamp(not_before_ts, 0)
-        .ok_or(X509Error::InvalidTimestamp)?;
-    let not_after = DateTime::from_timestamp(not_after_ts, 0)
-        .ok_or(X509Error::InvalidTimestamp)?;
+    let not_before =
+        DateTime::from_timestamp(not_before_ts, 0).ok_or(X509Error::InvalidTimestamp)?;
+    let not_after = DateTime::from_timestamp(not_after_ts, 0).ok_or(X509Error::InvalidTimestamp)?;
 
     let is_ca = cert
         .basic_constraints()

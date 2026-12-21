@@ -47,6 +47,9 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Format check (rustfmt)
+        run: cargo fmt --all -- --check
+
       - name: Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -91,6 +94,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Format check (rustfmt) (aarch64)
+        run: cargo fmt --all -- --check
 
       - name: Clippy (-D warnings) (aarch64)
         run: cargo clippy --locked --all-targets -- -D warnings

@@ -98,8 +98,14 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     fn read_exact(&mut self, n: usize) -> Result<&'a [u8], TlsParseError> {
-        let end = self.pos.checked_add(n).ok_or(TlsParseError::InvalidLength)?;
-        let slice = self.buf.get(self.pos..end).ok_or(TlsParseError::Truncated)?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(TlsParseError::InvalidLength)?;
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or(TlsParseError::Truncated)?;
         self.pos = end;
         Ok(slice)
     }

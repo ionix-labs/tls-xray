@@ -14,7 +14,9 @@ pub struct ContainerMeta {
 /// and optional Kubernetes Pod UID. Pure & cross-platform testable.
 pub fn parse_proc_cgroup(content: &str) -> Option<ContainerMeta> {
     for line in content.lines() {
-        let Some(path) = line.splitn(3, ':').nth(2) else { continue };
+        let Some(path) = line.splitn(3, ':').nth(2) else {
+            continue;
+        };
         let path = path.trim();
         if path.is_empty() || path == "/" {
             continue;
@@ -75,7 +77,8 @@ fn is_hex_id(s: &str) -> bool {
 fn extract_k8s_pod_uid(path: &str) -> Option<String> {
     for seg in path.split('/') {
         let trimmed = seg.strip_suffix(".slice").unwrap_or(seg);
-        if let Some(rest) = trimmed.strip_prefix("kubepods-burstable-pod")
+        if let Some(rest) = trimmed
+            .strip_prefix("kubepods-burstable-pod")
             .or_else(|| trimmed.strip_prefix("kubepods-besteffort-pod"))
             .or_else(|| trimmed.strip_prefix("kubepods-pod"))
             .or_else(|| trimmed.strip_prefix("pod"))

@@ -143,11 +143,7 @@ pub fn find_go_func_vaddr_with_override(
 }
 
 /// Convenience wrapper for pure-Go PIE binaries where `.text` `sh_addr` equals `runtime.text`.
-pub fn find_go_func_vaddr(
-    gopclntab: &[u8],
-    text_sh_addr: u64,
-    target_func: &str,
-) -> Option<u64> {
+pub fn find_go_func_vaddr(gopclntab: &[u8], text_sh_addr: u64, target_func: &str) -> Option<u64> {
     find_go_func_vaddr_with_override(gopclntab, Some(text_sh_addr), target_func)
 }
 
