@@ -87,6 +87,10 @@ pub struct TlsCryptoObservation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offered_pqc_signature_algorithms: Vec<String>,
     pub negotiated_group: Option<u16>,
+    #[serde(default)]
+    pub ech_offered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_config_id: Option<u8>,
     pub hrr_triggered: bool,
     pub hrr_requested_group: Option<u16>,
     pub pqc_downgrade: bool,

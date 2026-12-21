@@ -231,12 +231,7 @@ def _extract_rust_receiver(code: str, dot_idx: int) -> str:
 
 
 def _receiver_targets_go_probe(receiver: str) -> bool:
-    idents = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", receiver)
-    for ident in idents:
-        low = ident.lower()
-        if low.startswith("on_go") or low.startswith("go_") or "golang" in low or "go_x509" in low:
-            return True
-    return False
+    return _is_go_identifier(receiver)
 
 
 def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
@@ -420,8 +415,7 @@ def inspect_single_bpf_elf(elf_path: pathlib.Path, label: str) -> tuple[list[str
                 f"BPF ELF ({label}) symbol '{sym_name}' (section '{sec_name}') references forbidden SSL plaintext API"
             )
 
-        low_sym = sym_name.lower()
-        is_go_sym = low_sym.startswith("on_go") or "go_x509" in low_sym or "golang" in low_sym
+        is_go_sym = _is_go_identifier(sym_name)
         if is_go_sym and sym_type == "FUNC":
             if sec_name.lower().startswith("uretprobe"):
                 errors.append(
@@ -507,15 +501,25 @@ def run_version_parity_gate(repo_root: pathlib.Path, git_tag: str) -> list[str]:
     chart_ver = m_cver.group(1) if m_cver else None
     app_ver = m_aver.group(1) if m_aver else None
 
+    ds_txt = (repo_root / "deploy/daemonset.yaml").read_text(encoding="utf-8")
+    m_ds = re.search(r"(?m)^\s*image\s*:\s*\S+:(v[^\s\"']+)", ds_txt)
+    ds_tag = m_ds.group(1) if m_ds else None
+    expected_tag = f"v{expected}"
+
     if cargo_ver != expected:
         errors.append(f"Version mismatch: tag '{git_tag}' ({expected}) != Cargo.toml version '{cargo_ver}'")
     if chart_ver != expected:
         errors.append(f"Version mismatch: tag '{git_tag}' ({expected}) != Chart.yaml version '{chart_ver}'")
     if app_ver != expected:
         errors.append(f"Version mismatch: tag '{git_tag}' ({expected}) != Chart.yaml appVersion '{app_ver}'")
+    if ds_tag != expected_tag:
+        errors.append(f"Version mismatch: tag '{git_tag}' ({expected_tag}) != deploy/daemonset.yaml image tag '{ds_tag}'")
 
     if not errors:
-        print(f"Release version parity passed: tag={git_tag} == Cargo.toml={cargo_ver} == Chart.yaml={chart_ver}/{app_ver}.")
+        print(
+            f"Release version parity passed: tag={git_tag} == Cargo.toml={cargo_ver} == "
+            f"Chart.yaml={chart_ver}/{app_ver} == daemonset.yaml={ds_tag}."
+        )
     return errors
 
 
@@ -570,6 +574,14 @@ def run_self_test() -> list[str]:
     expect_reject(
         "C spaced token paste BPF_ ## URETPROBE(on_go_x509)",
         scan_c_source("go_paste2.c", "int BPF_ ## URETPROBE(on_go_x509_parse_cert, int ret) { return 0; }"),
+    )
+    expect_reject(
+        "C BPF_URETPROBE(go_custom_parse)",
+        scan_c_source("go_custom.c", "int BPF_URETPROBE(go_custom_parse, int ret) { return 0; }"),
+    )
+    expect_reject(
+        "Rust go_custom_parse attach_uprobe(true)",
+        scan_rust_source("r_go_custom.rs", "progs.go_custom_parse.attach_uprobe(true, -1, p, off);"),
     )
     expect_reject(
         "C static __noinline SEC(uretprobe)",

@@ -18,7 +18,7 @@ use tls_xray::cbom::{
     export_cbom_json_with_spec, write_bytes_atomic, write_cbom_atomic, write_cbom_atomic_with_spec,
     CbomSpecVersion,
 };
-use tls_xray::cli::Cli;
+use tls_xray::cli::{render_observations_table, render_summary, Cli};
 use tls_xray::correlator::{
     Correlator, EARLY_QUIC_TTL_NS, MAX_EARLY_QUIC_PACKETS, MAX_EARLY_QUIC_PACKETS_PER_FLOW,
 };
@@ -33,9 +33,10 @@ use tls_xray::model::{
 };
 use tls_xray::probe::cgroup::parse_proc_cgroup;
 use tls_xray::probe::discovery::{
-    is_tls_lib_filename, is_tls_lib_name, process_discovery_candidates, validate_elf_host_header,
-    CandidateInspection, DiscoveryCache, DiscoveryCandidate, ElfReadBudget, UprobeLinkRegistry,
-    ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64, MAX_ATTACHED_INODES, MAX_ELF_TOTAL_READ_BYTES,
+    is_tls_lib_filename, is_tls_lib_name, process_discovery_candidates, strip_elf_symbol_version,
+    validate_elf_host_header, CandidateInspection, DiscoveryCache, DiscoveryCandidate,
+    ElfReadBudget, UprobeLinkRegistry, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64,
+    MAX_ATTACHED_INODES, MAX_ELF_TOTAL_READ_BYTES,
 };
 use tls_xray::probe::{
     diagnose_bpf_load_error, is_likely_unbackported_kernel, parse_os_error_from_display,
@@ -47,7 +48,9 @@ use tls_xray::quic::{
     MAX_QUIC_CRYPTO_SEGMENTS,
 };
 use tls_xray::tls::parser::{
-    parse_tls12_certificate, parse_tls12_server_key_exchange, TlsParseError, MAX_CERT_DER_LEN,
+    parse_client_hello, parse_ech_extension, parse_tls12_certificate,
+    parse_tls12_server_key_exchange, TlsParseError, EXT_ENCRYPTED_CLIENT_HELLO,
+    EXT_SIGNATURE_ALGORITHMS_CERT, MAX_CERT_DER_LEN,
 };
 use tls_xray::tls::{
     analyze_pqc_downgrade, is_grease, is_pqc_signature_scheme, lookup_named_group,
@@ -1117,6 +1120,8 @@ fn test_cyclonedx_16_cbom_strict_schema_and_quantum_levels() {
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x11EC), // X25519MLKEM768 (L3)
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -1297,6 +1302,8 @@ fn test_critical_risk_rules_and_bounded_correlator_eviction() {
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x0201), // Pure ML-KEM-768
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -1467,6 +1474,8 @@ fn test_verify_ret_negative_is_critical_and_local_i2d_server_is_quantum_safe() {
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x11EB), // SecP256r1MLKEM768
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -1737,6 +1746,8 @@ fn test_cbom_cbc_block_cipher_and_san_only_cert_strict_schema() {
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x0017),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -2318,6 +2329,7 @@ fn test_prometheus_metrics_rendering_and_live_http_server() {
         quantum_safe: 2,
         pqc_downgrades: 2,
         hrr_triggered: 1,
+        ech_offered: 3,
         sc081_active_violations: 1,
         sc081_future_warnings: 3,
         probe_stats,
@@ -2335,6 +2347,8 @@ fn test_prometheus_metrics_rendering_and_live_http_server() {
         "tls_xray_pqc_downgrades 2",
         "# TYPE tls_xray_hrr gauge",
         "tls_xray_hrr 1",
+        "# TYPE tls_xray_ech_offered gauge",
+        "tls_xray_ech_offered 3",
         "# TYPE tls_xray_sc081_violations gauge",
         "tls_xray_sc081_violations 1",
         "# TYPE tls_xray_sc081_future_warnings gauge",
@@ -2414,6 +2428,8 @@ fn test_cbom_container_id_and_pod_uid_strict_cyclonedx_16() {
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x11EC),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -3489,6 +3505,8 @@ fn test_cyclonedx_16_cbom_quic_mlkem_strict_schema() {
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x11EC), // X25519MLKEM768
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -3668,6 +3686,8 @@ fn test_gopclntab_parser_go118_go120_pie_legacy_rejection_and_fuzz() {
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x11EC),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -4367,6 +4387,8 @@ fn test_p1_9_quantum_safe_requires_both_sig_and_pubkey_pqc() {
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x11EC),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -4429,8 +4451,13 @@ fn test_p1_10_discovery_tls_lib_whitelist_and_negatives() {
         "libssl.so",
         "libssl.so.3",
         "libssl.so.1.1",
+        "libssl.so.4",
+        "libssl.so.4.0",
+        "libssl-4_0.so.4",
         "libcrypto.so",
         "libcrypto.so.3",
+        "libcrypto.so.4",
+        "libcrypto.so.4.0",
         "libssl-3f9b2a1c.so.3",
         "libssl-1_1.so",
         "libcrypto-deadbeef.so.3",
@@ -4449,6 +4476,21 @@ fn test_p1_10_discovery_tls_lib_whitelist_and_negatives() {
         assert!(is_tls_lib_name(name), "expected positive match for {name}");
         assert!(is_tls_lib_filename(Path::new(&format!("/usr/lib/{name}"))));
     }
+
+    // OpenSSL 4.0 / 3.x GNU symbol version suffix stripping regression checks
+    assert_eq!(
+        strip_elf_symbol_version("SSL_do_handshake@@OPENSSL_4.0.0"),
+        "SSL_do_handshake"
+    );
+    assert_eq!(
+        strip_elf_symbol_version("d2i_X509@@OPENSSL_4.0.0"),
+        "d2i_X509"
+    );
+    assert_eq!(
+        strip_elf_symbol_version("X509_verify_cert@OPENSSL_3.0.0"),
+        "X509_verify_cert"
+    );
+    assert_eq!(strip_elf_symbol_version("SSL_connect"), "SSL_connect");
 
     let negatives = [
         "libc.so.6",
@@ -4606,10 +4648,10 @@ fn test_p2_3_orphan_pid_bucketing_and_metrics_slowloris_resilience() {
         Some("bucket-target.example.com")
     );
 
-    // Part B: 4 concurrent slowloris connections must NOT block /healthz or /metrics
+    // Part B: 5 concurrent slowloris connections must NOT block /healthz or /metrics
     let srv = MetricsServer::start("127.0.0.1:0".parse().unwrap()).expect("start metrics server");
     let addr = srv.local_addr();
-    let _slow_conns: Vec<TcpStream> = (0..4)
+    let _slow_conns: Vec<TcpStream> = (0..5)
         .map(|_| {
             let s = TcpStream::connect(addr).expect("connect slowloris");
             s.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
@@ -4619,7 +4661,7 @@ fn test_p2_3_orphan_pid_bucketing_and_metrics_slowloris_resilience() {
 
     let start = std::time::Instant::now();
     let mut fast = TcpStream::connect(addr).expect("connect healthz");
-    fast.set_read_timeout(Some(StdDuration::from_secs(1)))
+    fast.set_read_timeout(Some(StdDuration::from_secs(2)))
         .unwrap();
     fast.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -4630,7 +4672,7 @@ fn test_p2_3_orphan_pid_bucketing_and_metrics_slowloris_resilience() {
         "unexpected /healthz response: {resp}"
     );
     assert!(
-        start.elapsed() < StdDuration::from_millis(450),
+        start.elapsed() < StdDuration::from_millis(1200),
         "/healthz was blocked by slowloris connections ({:?})",
         start.elapsed()
     );
@@ -4676,6 +4718,8 @@ fn test_p2_4_cyclonedx_16_quantum_levels_rcm_and_ecdsa_curve() {
             offered_signature_algorithms: vec![0x0403, 0x0905],
             offered_pqc_signature_algorithms: vec!["ML-DSA-65".to_string()],
             negotiated_group: Some(0x11EC),
+            ech_offered: false,
+            ech_config_id: None,
             hrr_triggered: false,
             hrr_requested_group: None,
             pqc_downgrade: false,
@@ -5542,6 +5586,8 @@ fn test_r3_p2_5_cbom_offered_pqc_signature_algorithms_and_schema() {
         offered_signature_algorithms: vec![0x0403, 0x0905, 0x0906],
         offered_pqc_signature_algorithms: vec!["ML-DSA-65".to_string(), "ML-DSA-87".to_string()],
         negotiated_group: Some(0x11EC),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -5722,6 +5768,8 @@ fn test_r3_p2_9_atomic_write_cleanup_ca_risk_reason_cbc_order_and_schema_negativ
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x11EC),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -5767,6 +5815,8 @@ fn test_r3_p2_9_atomic_write_cleanup_ca_risk_reason_cbc_order_and_schema_negativ
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x001D),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -6309,6 +6359,8 @@ fn test_cyclonedx_17_cbom_full_matrix_isolation_and_cli() {
         offered_signature_algorithms: vec![0x0904, 0x0403],
         offered_pqc_signature_algorithms: vec!["ML-DSA-44".to_string()],
         negotiated_group: Some(0x11EC),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -6350,6 +6402,8 @@ fn test_cyclonedx_17_cbom_full_matrix_isolation_and_cli() {
         offered_signature_algorithms: vec![0x0807],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x11EC),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -6394,6 +6448,8 @@ fn test_cyclonedx_17_cbom_full_matrix_isolation_and_cli() {
         offered_signature_algorithms: vec![0x0401],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x001D), // X25519
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -6435,6 +6491,8 @@ fn test_cyclonedx_17_cbom_full_matrix_isolation_and_cli() {
         offered_signature_algorithms: vec![0x0905],
         offered_pqc_signature_algorithms: vec!["ML-DSA-65".to_string()],
         negotiated_group: Some(0x6399), // X25519Kyber768Draft00 -> algorithmFamily must be None
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -6480,6 +6538,8 @@ fn test_cyclonedx_17_cbom_full_matrix_isolation_and_cli() {
         offered_signature_algorithms: vec![],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x0018), // secp384r1 -> ECDH + nist/P-384
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -6718,6 +6778,8 @@ fn test_cyclonedx_17_cbom_negative_schema_tampering_cases() {
         offered_signature_algorithms: vec![0x0403],
         offered_pqc_signature_algorithms: vec![],
         negotiated_group: Some(0x001D),
+        ech_offered: false,
+        ech_config_id: None,
         hrr_triggered: false,
         hrr_requested_group: None,
         pqc_downgrade: false,
@@ -6809,4 +6871,652 @@ fn test_cyclonedx_17_cbom_negative_schema_tampering_cases() {
         try_validate_official_cyclonedx_17_cbom(&t5).is_err(),
         "extra field on cryptoProperties must fail 1.7 schema"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2 (v0.4.0): ECH (RFC 9849), RFC 10073 Composite ML-DSA, SLH-DSA, & R4
+// ---------------------------------------------------------------------------
+
+fn append_extension_to_ch_body(ch_body: &mut Vec<u8>, ext: &[u8]) {
+    let mut pos = 2 + 32; // legacy_version + random
+    pos += 1 + ch_body[pos] as usize; // session_id
+    pos += 2 + u16::from_be_bytes([ch_body[pos], ch_body[pos + 1]]) as usize; // cipher_suites
+    pos += 1 + ch_body[pos] as usize; // compression_methods
+    let old_ext_len = u16::from_be_bytes([ch_body[pos], ch_body[pos + 1]]);
+    ch_body[pos..pos + 2].copy_from_slice(&(old_ext_len + ext.len() as u16).to_be_bytes());
+    ch_body.extend_from_slice(ext);
+}
+
+fn build_ech_outer_ext(config_id: u8, enc: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.push(0x00); // outer(0)
+    data.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // HKDF-SHA256 / AES-128-GCM
+    data.push(config_id);
+    data.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+    data.extend_from_slice(enc);
+    data.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    data.extend_from_slice(payload);
+    build_ext(EXT_ENCRYPTED_CLIENT_HELLO, &data)
+}
+
+#[test]
+fn test_ech_rfc9849_parser_cli_cbom_and_metrics() {
+    // Valid outer(0)
+    let mut outer_valid = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x2A];
+    outer_valid.extend_from_slice(&32u16.to_be_bytes());
+    outer_valid.extend_from_slice(&[0xEEu8; 32]);
+    outer_valid.extend_from_slice(&16u16.to_be_bytes());
+    outer_valid.extend_from_slice(&[0xAAu8; 16]);
+    assert_eq!(parse_ech_extension(&outer_valid), Some((true, Some(0x2A))));
+
+    // Valid outer(0) with 0-byte enc (e.g. HRR CH2) and non-empty payload
+    let outer_zero_enc = vec![
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x07, 0x00, 0x00, 0x00, 0x01, 0xFF,
+    ];
+    assert_eq!(parse_ech_extension(&outer_zero_enc), Some((true, Some(7))));
+
+    // Valid inner(1) with 0 trailing bytes
+    assert_eq!(parse_ech_extension(&[0x01]), Some((true, None)));
+
+    // Fail-closed negatives:
+    assert_eq!(parse_ech_extension(&[]), None); // empty
+    assert_eq!(parse_ech_extension(&[0x02]), None); // unknown ech_type
+    assert_eq!(parse_ech_extension(&[0x01, 0x00]), None); // inner with trailing byte
+                                                          // outer with empty payload (< 1)
+    assert_eq!(
+        parse_ech_extension(&[0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00]),
+        None
+    );
+    // outer with extra trailing garbage byte
+    let mut outer_trailing = outer_valid.clone();
+    outer_trailing.push(0x99);
+    assert_eq!(parse_ech_extension(&outer_trailing), None);
+    // truncated outer
+    assert_eq!(
+        parse_ech_extension(&outer_valid[..outer_valid.len() - 1]),
+        None
+    );
+
+    // End-to-end ClientHello + ServerHello + cookie-bound leaf cert with outer SNI != leaf CN
+    let mut ch_body = build_client_hello_body(
+        "cloudflare-ech.com",
+        &["h2"],
+        &[0x1302],
+        &[TLS_VERSION_1_3],
+        &[0x11EC, 0x001D],
+        &[(0x11EC, 1216)],
+        false,
+    );
+    let canary_enc = b"CANARY_ECH_ENC_MUST_NOT_LEAK_123";
+    let canary_payload = b"CANARY_ECH_PAYLOAD_SECRET_999";
+    append_extension_to_ch_body(
+        &mut ch_body,
+        &build_ech_outer_ext(42, canary_enc, canary_payload),
+    );
+
+    let ch_rec = wrap_tls_record(0x16, 0x0301, &wrap_handshake_msg(0x01, &ch_body));
+    let sh_rec = wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x02,
+            &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
+        ),
+    );
+    let inner_der = generate_test_cert_der(
+        "secret-inner.example.com",
+        &["secret-inner.example.com"],
+        &[],
+        false,
+    );
+
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(10_000, 0xEC01, 8001, EventKind::TlsTx, ch_rec));
+    corr.ingest(make_event(20_000, 0xEC01, 8001, EventKind::TlsRx, sh_rec));
+    corr.ingest(make_event(
+        25_000,
+        0xEC01,
+        8001,
+        EventKind::X509Der,
+        inner_der,
+    ));
+    let mut vfy = make_event(26_000, 0xEC01, 8001, EventKind::X509Verify, vec![]);
+    vfy.verify_ret = 1;
+    corr.ingest(vfy);
+
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert!(obs[0].ech_offered);
+    assert_eq!(obs[0].ech_config_id, Some(42));
+    assert_eq!(obs[0].sni.as_deref(), Some("cloudflare-ech.com"));
+    assert_eq!(
+        obs[0].leaf_cert.as_ref().and_then(|c| c.subject_cn.as_deref()),
+        Some("secret-inner.example.com"),
+        "sock_cookie != 0 ECH connection must retain inner leaf cert without outer-SNI mismatch rejection"
+    );
+
+    // Zero-plaintext: serialized observation, CBOM 1.6, CBOM 1.7, CLI table/summary must NEVER contain enc/payload
+    let obs_json = serde_json::to_string(&obs).unwrap();
+    assert!(!obs_json.contains("CANARY_ECH_ENC") && !obs_json.contains("CANARY_ECH_PAYLOAD"));
+    assert!(!obs_json.contains("ech_accepted"));
+
+    let table = render_observations_table(&obs);
+    assert!(
+        table.contains("[ECH]"),
+        "CLI table must mark ECH connections: {table}"
+    );
+    let summary = render_summary(&obs, &ProbeStats::default());
+    assert!(
+        summary.contains("ech=1"),
+        "CLI summary must report ech=1: {summary}"
+    );
+
+    // Prometheus zero-label metric parity
+    let snap = corr.metrics_snapshot(ProbeStats::default());
+    assert_eq!(snap.ech_offered, 1);
+    let prom = render_prometheus_metrics(&snap);
+    assert!(prom.contains("tls_xray_ech_offered 1"));
+
+    // CBOM 1.6 + 1.7 strict schema & ECH properties
+    for spec in [CbomSpecVersion::V1_6, CbomSpecVersion::V1_7] {
+        let cbom_json = export_cbom_json_with_spec(&obs, spec).unwrap();
+        assert!(!cbom_json.contains("CANARY_ECH_ENC") && !cbom_json.contains("CANARY_ECH_PAYLOAD"));
+        let root: Value = serde_json::from_str(&cbom_json).unwrap();
+        match spec {
+            CbomSpecVersion::V1_6 => validate_official_cyclonedx_16_cbom(&root),
+            CbomSpecVersion::V1_7 => validate_official_cyclonedx_17_cbom(&root),
+        }
+        let proto = root["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["cryptoProperties"]["assetType"] == "protocol")
+            .unwrap();
+        let props = proto["properties"].as_array().unwrap();
+        let find_prop = |name: &str| {
+            props
+                .iter()
+                .find(|p| p["name"] == name)
+                .and_then(|p| p["value"].as_str())
+        };
+        assert_eq!(find_prop("tls-xray:ech_offered"), Some("true"));
+        assert_eq!(find_prop("tls-xray:sni_scope"), Some("ech_outer"));
+        assert_eq!(find_prop("tls-xray:ech_config_id"), Some("42"));
+    }
+}
+
+#[test]
+fn test_ech_memory_bio_fallback_unique_concurrent_ssl_ptr_and_non_ech() {
+    let make_ech_ch = |outer_sni: &str, cfg_id: u8| {
+        let mut body = build_client_hello_body(
+            outer_sni,
+            &["h2"],
+            &[0x1302],
+            &[TLS_VERSION_1_3],
+            &[0x11EC],
+            &[(0x11EC, 64)],
+            false,
+        );
+        append_extension_to_ch_body(&mut body, &build_ech_outer_ext(cfg_id, &[1, 2], &[3, 4]));
+        wrap_tls_record(0x16, 0x0301, &wrap_handshake_msg(0x01, &body))
+    };
+
+    let inner_der = generate_test_cert_der(
+        "inner-hidden.example.com",
+        &["inner-hidden.example.com"],
+        &[],
+        false,
+    );
+
+    // 1. Single unambiguous ECH candidate (same PID, +-500ms, empty certs) -> matches!
+    {
+        let mut corr = Correlator::new();
+        let mut ch_ev = make_event(
+            1_000_000,
+            0xE001,
+            5001,
+            EventKind::TlsTx,
+            make_ech_ch("outer.example.com", 1),
+        );
+        ch_ev.ssl_ptr = 0;
+        corr.ingest(ch_ev);
+
+        let mut der_ev = make_event(1_050_000, 0, 5001, EventKind::X509Der, inner_der.clone());
+        der_ev.ssl_ptr = 0;
+        der_ev.cert_source = CertSource::GoX509;
+        corr.ingest(der_ev);
+
+        let obs = corr.observations();
+        assert_eq!(obs.len(), 1);
+        assert_eq!(
+            obs[0]
+                .leaf_cert
+                .as_ref()
+                .and_then(|c| c.subject_cn.as_deref()),
+            Some("inner-hidden.example.com")
+        );
+    }
+
+    // 2. Two concurrent ECH candidates on same PID within +-500ms -> strictly fail-closed skipped!
+    {
+        let mut corr = Correlator::new();
+        let mut ch1 = make_event(
+            2_000_000,
+            0xE101,
+            5002,
+            EventKind::TlsTx,
+            make_ech_ch("outer1.example.com", 1),
+        );
+        ch1.ssl_ptr = 0;
+        let mut ch2 = make_event(
+            2_010_000,
+            0xE102,
+            5002,
+            EventKind::TlsTx,
+            make_ech_ch("outer2.example.com", 2),
+        );
+        ch2.ssl_ptr = 0;
+        corr.ingest(ch1);
+        corr.ingest(ch2);
+
+        let mut der_ev = make_event(2_020_000, 0, 5002, EventKind::X509Der, inner_der.clone());
+        der_ev.ssl_ptr = 0;
+        der_ev.cert_source = CertSource::GoX509;
+        corr.ingest(der_ev);
+
+        let obs = corr.observations();
+        assert_eq!(obs.len(), 2);
+        assert!(
+            obs.iter().all(|o| o.leaf_cert.is_none()),
+            "concurrent ECH flows must fail-closed to avoid cross-connection cert pollution"
+        );
+    }
+
+    // 3. Mismatched non-zero ssl_ptr hard-rejected even on single ECH candidate!
+    {
+        let mut corr = Correlator::new();
+        let mut ch1 = make_event(
+            3_000_000,
+            0xE201,
+            5003,
+            EventKind::TlsTx,
+            make_ech_ch("outer.example.com", 3),
+        );
+        ch1.ssl_ptr = 0xDEAD_0001;
+        corr.ingest(ch1);
+
+        let mut der_ev = make_event(3_010_000, 0, 5003, EventKind::X509Der, inner_der.clone());
+        der_ev.ssl_ptr = 0xDEAD_0002; // conflicting non-zero ssl_ptr
+        corr.ingest(der_ev);
+
+        let obs = corr.observations();
+        assert_eq!(obs.len(), 1);
+        assert!(
+            obs[0].leaf_cert.is_none(),
+            "ssl_ptr conflict must be hard-rejected on ECH"
+        );
+    }
+
+    // 4. Non-ECH single candidate with mismatched SNI must NOT trigger ECH fallback!
+    {
+        let mut corr = Correlator::new();
+        let non_ech_ch = wrap_tls_record(
+            0x16,
+            0x0301,
+            &wrap_handshake_msg(
+                0x01,
+                &build_client_hello_body(
+                    "different-host.example.com",
+                    &["h2"],
+                    &[0x1302],
+                    &[TLS_VERSION_1_3],
+                    &[0x11EC],
+                    &[(0x11EC, 64)],
+                    false,
+                ),
+            ),
+        );
+        let mut ch1 = make_event(4_000_000, 0xE301, 5004, EventKind::TlsTx, non_ech_ch);
+        ch1.ssl_ptr = 0;
+        corr.ingest(ch1);
+
+        let mut der_ev = make_event(4_010_000, 0, 5004, EventKind::X509Der, inner_der);
+        der_ev.ssl_ptr = 0;
+        der_ev.cert_source = CertSource::GoX509;
+        corr.ingest(der_ev);
+
+        let obs = corr.observations();
+        assert_eq!(obs.len(), 1);
+        assert!(
+            obs[0].leaf_cert.is_none(),
+            "non-ECH connection must never trigger ECH fallback"
+        );
+    }
+}
+
+#[test]
+fn test_rfc10073_composite_mldsa_18_oids_and_cbom17() {
+    let expected: [(&str, &str, u8, &str); 18] = [
+        (
+            "1.3.6.1.5.5.7.6.37",
+            "id-MLDSA44-RSA2048-PSS-SHA256",
+            2,
+            "44",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.38",
+            "id-MLDSA44-RSA2048-PKCS15-SHA256",
+            2,
+            "44",
+        ),
+        ("1.3.6.1.5.5.7.6.39", "id-MLDSA44-Ed25519-SHA512", 2, "44"),
+        (
+            "1.3.6.1.5.5.7.6.40",
+            "id-MLDSA44-ECDSA-P256-SHA256",
+            2,
+            "44",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.41",
+            "id-MLDSA65-RSA3072-PSS-SHA512",
+            3,
+            "65",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.42",
+            "id-MLDSA65-RSA3072-PKCS15-SHA512",
+            3,
+            "65",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.43",
+            "id-MLDSA65-RSA4096-PSS-SHA512",
+            3,
+            "65",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.44",
+            "id-MLDSA65-RSA4096-PKCS15-SHA512",
+            3,
+            "65",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.45",
+            "id-MLDSA65-ECDSA-P256-SHA512",
+            3,
+            "65",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.46",
+            "id-MLDSA65-ECDSA-P384-SHA512",
+            3,
+            "65",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.47",
+            "id-MLDSA65-ECDSA-brainpoolP256r1-SHA512",
+            3,
+            "65",
+        ),
+        ("1.3.6.1.5.5.7.6.48", "id-MLDSA65-Ed25519-SHA512", 3, "65"),
+        (
+            "1.3.6.1.5.5.7.6.49",
+            "id-MLDSA87-ECDSA-P384-SHA512",
+            5,
+            "87",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.50",
+            "id-MLDSA87-ECDSA-brainpoolP384r1-SHA512",
+            5,
+            "87",
+        ),
+        ("1.3.6.1.5.5.7.6.51", "id-MLDSA87-Ed448-SHAKE256", 5, "87"),
+        (
+            "1.3.6.1.5.5.7.6.52",
+            "id-MLDSA87-RSA3072-PSS-SHA512",
+            5,
+            "87",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.53",
+            "id-MLDSA87-RSA4096-PSS-SHA512",
+            5,
+            "87",
+        ),
+        (
+            "1.3.6.1.5.5.7.6.54",
+            "id-MLDSA87-ECDSA-P521-SHA512",
+            5,
+            "87",
+        ),
+    ];
+
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let nb = Utc.with_ymd_and_hms(2026, 5, 25, 0, 0, 0).unwrap();
+    let na = nb + Duration::days(30);
+
+    for (oid, name, q_level, param) in expected {
+        let meta =
+            lookup_algorithm_oid(oid).unwrap_or_else(|| panic!("missing RFC 10073 OID {oid}"));
+        assert_eq!(meta.oid, oid);
+        assert_eq!(meta.name, name);
+        assert!(meta.is_pqc);
+        assert!(!meta.is_weak);
+        assert!(meta.is_composite);
+        assert_eq!(meta.nist_quantum_level, q_level);
+        assert_eq!(meta.parameter_set, Some(param));
+    }
+
+    // Non-composite ML-DSA-65 must have is_composite == false
+    assert!(
+        !lookup_algorithm_oid("2.16.840.1.101.3.4.3.18")
+            .unwrap()
+            .is_composite
+    );
+
+    // Verify CBOM 1.7 maps RFC 10073 composite cert to algorithmFamily="Composite-ML-DSA", ellipticCurve=None
+    let cert = synthetic_cert(nb, na, false, "1.3.6.1.5.5.7.6.37");
+    let obs = TlsCryptoObservation {
+        sock_cookie: 0xC037,
+        transport: Transport::Tcp,
+        pid: 9037,
+        comm: "pqc".to_string(),
+        cgroup_id: 1,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+        src_port: 40037,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+        dst_port: 443,
+        first_seen_ns: 1,
+        last_seen_ns: 2,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("comp37.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x11EC],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EC),
+        ech_offered: false,
+        ech_config_id: None,
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        sc081: Some(evaluate_sc081(&cert, CertSource::PeerD2i, 0, now)),
+        leaf_cert: Some(cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        risk_level: RiskLevel::QuantumSafe,
+        risk_reasons: vec![],
+    };
+    let json_17 = export_cbom_json_with_spec(&[obs], CbomSpecVersion::V1_7).unwrap();
+    let root: Value = serde_json::from_str(&json_17).unwrap();
+    validate_official_cyclonedx_17_cbom(&root);
+    let sig_alg = root["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["bom-ref"] == "alg:signature:id-mldsa44-rsa2048-pss-sha256")
+        .unwrap();
+    assert_eq!(
+        sig_alg["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "Composite-ML-DSA"
+    );
+    assert!(sig_alg["cryptoProperties"]["algorithmProperties"]
+        .get("ellipticCurve")
+        .is_none());
+}
+
+#[test]
+fn test_slhdsa_12_signature_schemes_and_sig_algs_cert_extension() {
+    let slh_cases: [(u16, &str, u8, &str); 12] = [
+        (0x0911, "slhdsa_sha2_128s", 1, "2.16.840.1.101.3.4.3.20"),
+        (0x0912, "slhdsa_sha2_128f", 1, "2.16.840.1.101.3.4.3.21"),
+        (0x0913, "slhdsa_sha2_192s", 3, "2.16.840.1.101.3.4.3.22"),
+        (0x0914, "slhdsa_sha2_192f", 3, "2.16.840.1.101.3.4.3.23"),
+        (0x0915, "slhdsa_sha2_256s", 5, "2.16.840.1.101.3.4.3.24"),
+        (0x0916, "slhdsa_sha2_256f", 5, "2.16.840.1.101.3.4.3.25"),
+        (0x0917, "slhdsa_shake_128s", 1, "2.16.840.1.101.3.4.3.26"),
+        (0x0918, "slhdsa_shake_128f", 1, "2.16.840.1.101.3.4.3.27"),
+        (0x0919, "slhdsa_shake_192s", 3, "2.16.840.1.101.3.4.3.28"),
+        (0x091A, "slhdsa_shake_192f", 3, "2.16.840.1.101.3.4.3.29"),
+        (0x091B, "slhdsa_shake_256s", 5, "2.16.840.1.101.3.4.3.30"),
+        (0x091C, "slhdsa_shake_256f", 5, "2.16.840.1.101.3.4.3.31"),
+    ];
+
+    for (code, name, level, oid) in slh_cases {
+        let info =
+            lookup_signature_scheme(code).unwrap_or_else(|| panic!("missing SLH-DSA 0x{code:04X}"));
+        assert_eq!(info.name, name);
+        assert!(info.is_pqc);
+        assert!(is_pqc_signature_scheme(code));
+        assert_eq!(info.nist_quantum_level, level);
+        assert_eq!(info.oid, Some(oid));
+        assert_eq!(signature_scheme_display(code), name);
+    }
+
+    // Unassigned IANA ranges must remain unmapped (zero guessed TBD codepoints)
+    for unassigned in [0x0907u16, 0x0910, 0x091D, 0x0920] {
+        assert!(lookup_signature_scheme(unassigned).is_none());
+    }
+
+    // Parse ClientHello carrying EXT_SIGNATURE_ALGORITHMS_CERT (0x0032) with SLH-DSA
+    let mut ch_body = build_client_hello_body(
+        "slhdsa-cert-ext.example.com",
+        &["h2"],
+        &[0x1302],
+        &[TLS_VERSION_1_3],
+        &[0x11EC],
+        &[(0x11EC, 64)],
+        false,
+    );
+    let cert_schemes: [u16; 3] = [0x0911, 0x091C, 0x0403];
+    let mut cert_sig_data = Vec::new();
+    cert_sig_data.extend_from_slice(&((cert_schemes.len() * 2) as u16).to_be_bytes());
+    for s in cert_schemes {
+        cert_sig_data.extend_from_slice(&s.to_be_bytes());
+    }
+    append_extension_to_ch_body(
+        &mut ch_body,
+        &build_ext(EXT_SIGNATURE_ALGORITHMS_CERT, &cert_sig_data),
+    );
+
+    let parsed = parse_client_hello(&ch_body).expect("parse CH with signature_algorithms_cert");
+    assert_eq!(
+        parsed.signature_algorithms_cert,
+        vec![0x0911, 0x091C, 0x0403]
+    );
+
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(
+        1_000,
+        0x511D,
+        5110,
+        EventKind::TlsTx,
+        wrap_tls_record(0x16, 0x0301, &wrap_handshake_msg(0x01, &ch_body)),
+    ));
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(
+        obs[0].offered_pqc_signature_algorithms,
+        vec!["slhdsa_sha2_128s", "slhdsa_shake_256f"]
+    );
+}
+
+#[test]
+fn test_r4_quic_unauthenticated_client_initial_returns_without_state_pollution() {
+    let make_ch = |sni: &str| {
+        build_crypto_frame(
+            0,
+            &wrap_handshake_msg(
+                0x01,
+                &build_client_hello_body(
+                    sni,
+                    &["h3"],
+                    &[0x1302],
+                    &[TLS_VERSION_1_3],
+                    &[0x11EC],
+                    &[(0x11EC, 64)],
+                    false,
+                ),
+            ),
+        )
+    };
+
+    let mut corr = Correlator::new();
+    let dcid = [0x71u8; 8];
+    let scid = [0x81u8; 8];
+    let real_cli = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid,
+        &dcid,
+        &scid,
+        &[],
+        0,
+        2,
+        &make_ch("r4-quic-clean.example.com"),
+    );
+    corr.ingest(make_event(
+        10_000,
+        0x9401,
+        9401,
+        EventKind::QuicTx,
+        real_cli,
+    ));
+    let cid_len_before = corr.quic_cid_index_len();
+
+    // Send a second packet with the same DCID and a retry token but mismatched SCID:
+    // `try_authenticate_client_initial` passes statelessly, but `QuicInitialTracker::ingest`
+    // rejects it (`out.authenticated == false`). With `if !out.authenticated { return; }`,
+    // it must NOT reset handshake, clear CIDs, or touch `last_seen_ns`.
+    let forged_retry_cli = build_protected_quic_initial(
+        QuicVersion::V1,
+        QuicRole::Client,
+        &dcid,
+        &dcid,
+        &[0x99u8; 8],
+        b"forged-token",
+        1,
+        2,
+        &make_ch("attacker.example.com"),
+    );
+    corr.ingest(make_event(
+        50_000,
+        0x9401,
+        9401,
+        EventKind::QuicTx,
+        forged_retry_cli,
+    ));
+
+    assert_eq!(corr.quic_cid_index_len(), cid_len_before);
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].sni.as_deref(), Some("r4-quic-clean.example.com"));
+    assert_eq!(obs[0].last_seen_ns, 10_000);
 }

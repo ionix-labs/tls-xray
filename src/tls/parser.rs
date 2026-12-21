@@ -29,7 +29,11 @@ pub const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
 pub const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000D;
 pub const EXT_ALPN: u16 = 0x0010;
 pub const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
+/// RFC 8446 §4.2.3 `signature_algorithms_cert` (also used by `draft-ietf-tls-composite-mldsa-00` §6.1).
+pub const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 0x0032;
 pub const EXT_KEY_SHARE: u16 = 0x0033;
+/// RFC 9849 Encrypted Client Hello (`encrypted_client_hello`, 0xFE0D).
+pub const EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xFE0D;
 
 pub const HS_CLIENT_HELLO: u8 = 0x01;
 pub const HS_SERVER_HELLO: u8 = 0x02;
@@ -168,6 +172,12 @@ pub struct ParsedClientHello {
     pub offered_groups: Vec<u16>,
     pub key_share_groups: Vec<u16>,
     pub signature_algorithms: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signature_algorithms_cert: Vec<u16>,
+    #[serde(default)]
+    pub ech_offered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_config_id: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +228,9 @@ pub fn parse_client_hello(body: &[u8]) -> Result<ParsedClientHello, TlsParseErro
     let mut offered_groups = Vec::new();
     let mut key_share_groups = Vec::new();
     let mut signature_algorithms = Vec::new();
+    let mut signature_algorithms_cert = Vec::new();
+    let mut ech_offered = false;
+    let mut ech_config_id: Option<u8> = None;
 
     if cur.remaining() >= 2 {
         let ext_bytes = cur.read_vec_u16()?;
@@ -240,6 +253,9 @@ pub fn parse_client_hello(body: &[u8]) -> Result<ParsedClientHello, TlsParseErro
                 EXT_SIGNATURE_ALGORITHMS => {
                     parse_u16_list_ext(ext_data, &mut signature_algorithms);
                 }
+                EXT_SIGNATURE_ALGORITHMS_CERT => {
+                    parse_u16_list_ext(ext_data, &mut signature_algorithms_cert);
+                }
                 EXT_ALPN => {
                     parse_alpn_extension(ext_data, &mut alpn);
                 }
@@ -248,6 +264,12 @@ pub fn parse_client_hello(body: &[u8]) -> Result<ParsedClientHello, TlsParseErro
                 }
                 EXT_KEY_SHARE => {
                     parse_client_key_share(ext_data, &mut key_share_groups);
+                }
+                EXT_ENCRYPTED_CLIENT_HELLO => {
+                    if let Some((offered, cfg_id)) = parse_ech_extension(ext_data) {
+                        ech_offered = offered;
+                        ech_config_id = cfg_id;
+                    }
                 }
                 _ => {}
             }
@@ -263,7 +285,43 @@ pub fn parse_client_hello(body: &[u8]) -> Result<ParsedClientHello, TlsParseErro
         offered_groups,
         key_share_groups,
         signature_algorithms,
+        signature_algorithms_cert,
+        ech_offered,
+        ech_config_id,
     })
+}
+
+/// Panic-free, zero-plaintext parser for RFC 9849 §5.1 `ECHClientHello` (`0xFE0D`).
+///
+/// Validates wire structure without storing `enc` or `payload`, without decrypting ECH,
+/// and without inferring `ech_accepted`:
+/// - `outer(0)`: 4B `cipher_suite` + 1B `config_id` + `enc<0..>` + `payload<1..>`, exact length.
+/// - `inner(1)`: exactly 0 trailing bytes.
+/// - Any other type, truncation, empty outer payload, or trailing garbage fails closed (`None`).
+pub fn parse_ech_extension(data: &[u8]) -> Option<(bool, Option<u8>)> {
+    let mut cur = Cursor::new(data);
+    let ech_type = cur.read_u8().ok()?;
+    match ech_type {
+        0 => {
+            // outer(0): HpkeSymmetricCipherSuite (2B kdf_id + 2B aead_id) + 1B config_id
+            cur.skip(4).ok()?;
+            let config_id = cur.read_u8().ok()?;
+            let _enc = cur.read_vec_u16().ok()?;
+            let payload = cur.read_vec_u16().ok()?;
+            if payload.is_empty() || cur.remaining() != 0 {
+                return None;
+            }
+            Some((true, Some(config_id)))
+        }
+        1 => {
+            // inner(1): zero trailing bytes
+            if cur.remaining() != 0 {
+                return None;
+            }
+            Some((true, None))
+        }
+        _ => None,
+    }
 }
 
 fn parse_sni_extension(data: &[u8]) -> Option<String> {

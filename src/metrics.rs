@@ -28,6 +28,7 @@ pub struct MetricsSnapshot {
     pub quantum_safe: u64,
     pub pqc_downgrades: u64,
     pub hrr_triggered: u64,
+    pub ech_offered: u64,
     pub sc081_active_violations: u64,
     pub sc081_future_warnings: u64,
     pub probe_stats: ProbeStats,
@@ -57,6 +58,9 @@ impl MetricsSnapshot {
             }
             if obs.hrr_triggered {
                 snap.hrr_triggered += 1;
+            }
+            if obs.ech_offered {
+                snap.ech_offered += 1;
             }
             if let Some(ref sc) = obs.sc081 {
                 match sc.status {
@@ -117,6 +121,13 @@ pub fn render_prometheus_metrics(snap: &MetricsSnapshot) -> String {
     );
     let _ = writeln!(out, "# TYPE tls_xray_hrr gauge");
     let _ = writeln!(out, "tls_xray_hrr {}", snap.hrr_triggered);
+
+    let _ = writeln!(
+        out,
+        "# HELP tls_xray_ech_offered Observed TLS 1.3 handshakes in active window offering Encrypted Client Hello (RFC 9849)."
+    );
+    let _ = writeln!(out, "# TYPE tls_xray_ech_offered gauge");
+    let _ = writeln!(out, "tls_xray_ech_offered {}", snap.ech_offered);
 
     let _ = writeln!(
         out,

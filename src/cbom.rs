@@ -418,6 +418,10 @@ pub fn build_cbom_with_spec(
                 value: obs.hrr_triggered.to_string(),
             },
             CbomProperty {
+                name: "tls-xray:ech_offered".to_string(),
+                value: obs.ech_offered.to_string(),
+            },
+            CbomProperty {
                 name: "tls-xray:pid".to_string(),
                 value: obs.pid.to_string(),
             },
@@ -454,6 +458,21 @@ pub fn build_cbom_with_spec(
                 name: "tls-xray:sni".to_string(),
                 value: sni.clone(),
             });
+            if obs.ech_offered {
+                props.push(CbomProperty {
+                    name: "tls-xray:sni_scope".to_string(),
+                    value: "ech_outer".to_string(),
+                });
+            }
+        }
+
+        if obs.ech_offered {
+            if let Some(cfg_id) = obs.ech_config_id {
+                props.push(CbomProperty {
+                    name: "tls-xray:ech_config_id".to_string(),
+                    value: cfg_id.to_string(),
+                });
+            }
         }
 
         let pqc_sigs: BTreeSet<&str> = obs
@@ -952,7 +971,11 @@ fn register_certificate_component(
     let sig_family = match spec {
         CbomSpecVersion::V1_6 => None,
         CbomSpecVersion::V1_7 => {
-            cbom17_sig_or_pubkey_algorithm_family(&cert.sig_alg_name).map(str::to_string)
+            if sig_meta.is_some_and(|m| m.is_composite) {
+                Some("Composite-ML-DSA".to_string())
+            } else {
+                cbom17_sig_or_pubkey_algorithm_family(&cert.sig_alg_name).map(str::to_string)
+            }
         }
     };
     algs.entry(sig_ref.clone())
@@ -994,13 +1017,20 @@ fn register_certificate_component(
     let raw_pk_curve = ec_curve_for_cert_pubkey(cert);
     let (pk_family, pk_curve, pk_elliptic_curve) = match spec {
         CbomSpecVersion::V1_6 => (None, raw_pk_curve.map(str::to_string), None),
-        CbomSpecVersion::V1_7 => (
-            cbom17_sig_or_pubkey_algorithm_family(&cert.pubkey_alg_name).map(str::to_string),
-            None,
-            raw_pk_curve
-                .and_then(cbom17_elliptic_curve)
-                .map(str::to_string),
-        ),
+        CbomSpecVersion::V1_7 => {
+            if pk_meta.is_some_and(|m| m.is_composite) {
+                (Some("Composite-ML-DSA".to_string()), None, None)
+            } else {
+                (
+                    cbom17_sig_or_pubkey_algorithm_family(&cert.pubkey_alg_name)
+                        .map(str::to_string),
+                    None,
+                    raw_pk_curve
+                        .and_then(cbom17_elliptic_curve)
+                        .map(str::to_string),
+                )
+            }
+        }
     };
 
     algs.entry(pk_alg_ref.clone())

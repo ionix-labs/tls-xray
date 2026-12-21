@@ -337,6 +337,7 @@ impl ConnectionState {
             .handshake
             .signature_algorithms
             .iter()
+            .chain(self.handshake.signature_algorithms_cert.iter())
             .copied()
             .filter(|&s| is_pqc_signature_scheme(s))
             .map(signature_scheme_display)
@@ -367,6 +368,8 @@ impl ConnectionState {
             offered_signature_algorithms: self.handshake.signature_algorithms.clone(),
             offered_pqc_signature_algorithms,
             negotiated_group: self.handshake.negotiated_group,
+            ech_offered: self.handshake.ech_offered,
+            ech_config_id: self.handshake.ech_config_id,
             hrr_triggered: self.handshake.hrr_triggered,
             hrr_requested_group: self.handshake.hrr_requested_group,
             pqc_downgrade: analysis.pqc_downgrade,
@@ -759,15 +762,16 @@ impl Correlator {
                 out
             };
 
+            if !out.authenticated {
+                return;
+            }
             if out.retry_reset {
                 self.clear_conn_quic_cids(conn_key);
             }
-            if out.authenticated {
-                self.touch_active_quic_flow(base_key, conn_key);
-                self.register_quic_cid(base_key, dec.dcid.clone(), conn_key);
-                if !dec.scid.is_empty() {
-                    self.register_quic_cid(base_key, dec.scid.clone(), conn_key);
-                }
+            self.touch_active_quic_flow(base_key, conn_key);
+            self.register_quic_cid(base_key, dec.dcid.clone(), conn_key);
+            if !dec.scid.is_empty() {
+                self.register_quic_cid(base_key, dec.scid.clone(), conn_key);
             }
 
             // Replay any matching early Server Initial packets; keep packets whose AEAD fails
@@ -1055,6 +1059,9 @@ impl Correlator {
             if conn.handshake.hrr_triggered {
                 snap.hrr_triggered += 1;
             }
+            if conn.handshake.ech_offered {
+                snap.ech_offered += 1;
+            }
             if let Some(ref sc) = sc081 {
                 match sc.status {
                     Sc081Status::ActiveViolation { .. } | Sc081Status::InvalidDates => {
@@ -1232,8 +1239,9 @@ impl Correlator {
     }
 
     /// Memory BIO fallback matching: same `pid`, within ±500ms, enforcing strict `ssl_ptr`
-    /// non-conflict, SNI <-> SAN/CN matching, bare-IP `dst_ip` <-> `san_ips` matching, and
-    /// intermediate CA chain ownership (`existing.issuer_dn == ca.subject_dn`).
+    /// non-conflict, SNI <-> SAN/CN matching, bare-IP `dst_ip` <-> `san_ips` matching,
+    /// intermediate CA chain ownership (`existing.issuer_dn == ca.subject_dn`), and
+    /// fail-closed single-candidate ECH fallback (strictly skipped on >= 2 concurrent ECH flows).
     fn find_memory_bio_match(
         &self,
         pid: u32,
@@ -1242,6 +1250,7 @@ impl Correlator {
         cert: Option<&ParsedCertificate>,
     ) -> Option<u64> {
         let mut best: Option<(i32, u64, u64)> = None; // (score, time_delta, cookie)
+        let mut ech_empty_candidates: Option<usize> = None;
 
         for (&cookie, conn) in &self.connections {
             if conn.pid != pid {
@@ -1260,6 +1269,7 @@ impl Correlator {
 
             let ssl_matched = ssl_ptr != 0 && conn.ssl_ptr == ssl_ptr;
             let mut score = 0i32;
+            let mut ech_unique_fallback = false;
 
             if let Some(c) = cert {
                 if c.is_ca {
@@ -1282,9 +1292,41 @@ impl Correlator {
                     if c.matches_hostname(sni) {
                         score += 1000;
                     } else if !ssl_matched {
-                        // Reject leaf certificate candidates whose SAN/CN does not match the connection SNI
-                        // unless anchored by an exact non-zero ssl_ptr match.
-                        continue;
+                        // RFC 9849 ECH: outer ClientHello SNI is `public_name`, while the inner
+                        // server leaf certificate matches the encrypted inner SNI. Allow a
+                        // low-priority fallback ONLY when there is a single unambiguous empty
+                        // ECH candidate for this PID within ±500ms; >= 2 concurrent flows fail
+                        // closed to prevent cross-connection certificate pollution.
+                        if conn.handshake.ech_offered && conn.certs.is_empty() {
+                            let count = *ech_empty_candidates.get_or_insert_with(|| {
+                                self.connections
+                                    .values()
+                                    .filter(|cand| {
+                                        cand.pid == pid
+                                            && cand.handshake.ech_offered
+                                            && cand.certs.is_empty()
+                                            && !(ssl_ptr != 0
+                                                && cand.ssl_ptr != 0
+                                                && cand.ssl_ptr != ssl_ptr)
+                                            && cand
+                                                .last_seen_ns
+                                                .abs_diff(ts_ns)
+                                                .min(cand.first_seen_ns.abs_diff(ts_ns))
+                                                <= MEMORY_BIO_WINDOW_NS
+                                    })
+                                    .count()
+                            });
+                            if count == 1 {
+                                score += 100;
+                                ech_unique_fallback = true;
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            // Reject leaf certificate candidates whose SAN/CN does not match the connection SNI
+                            // unless anchored by an exact non-zero ssl_ptr match.
+                            continue;
+                        }
                     }
                 } else {
                     // P1-7: Bare-IP connection (no SNI): require dst_ip <-> cert.san_ips match
@@ -1301,7 +1343,34 @@ impl Correlator {
                     if ip_matched {
                         score += 1000;
                     } else if !ssl_matched {
-                        continue;
+                        if conn.handshake.ech_offered && conn.certs.is_empty() {
+                            let count = *ech_empty_candidates.get_or_insert_with(|| {
+                                self.connections
+                                    .values()
+                                    .filter(|cand| {
+                                        cand.pid == pid
+                                            && cand.handshake.ech_offered
+                                            && cand.certs.is_empty()
+                                            && !(ssl_ptr != 0
+                                                && cand.ssl_ptr != 0
+                                                && cand.ssl_ptr != ssl_ptr)
+                                            && cand
+                                                .last_seen_ns
+                                                .abs_diff(ts_ns)
+                                                .min(cand.first_seen_ns.abs_diff(ts_ns))
+                                                <= MEMORY_BIO_WINDOW_NS
+                                    })
+                                    .count()
+                            });
+                            if count == 1 {
+                                score += 100;
+                                ech_unique_fallback = true;
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
                     }
                 }
             }
@@ -1309,7 +1378,7 @@ impl Correlator {
             if ssl_matched {
                 score += 500;
             }
-            if cert.is_some() && conn.certs.is_empty() {
+            if cert.is_some() && conn.certs.is_empty() && !ech_unique_fallback {
                 score += 100;
             }
 

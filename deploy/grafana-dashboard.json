@@ -486,7 +486,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "Silent PQC downgrades (client offered PQC, server fell back to classical) and TLS 1.3 HelloRetryRequest (HRR) handshakes.",
+      "description": "Silent PQC downgrades (client offered PQC, server fell back to classical), TLS 1.3 HelloRetryRequest (HRR), and RFC 9849 Encrypted Client Hello (ECH) offered handshakes.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -506,6 +506,10 @@
           {
             "matcher": { "id": "byName", "options": "HelloRetryRequest (HRR)" },
             "properties": [{ "id": "color", "value": { "fixedColor": "purple", "mode": "fixed" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "ECH Offered (RFC 9849)" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "blue", "mode": "fixed" } }]
           }
         ]
       },
@@ -527,9 +531,15 @@
           "expr": "sum(tls_xray_hrr)",
           "legendFormat": "HelloRetryRequest (HRR)",
           "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(tls_xray_ech_offered)",
+          "legendFormat": "ECH Offered (RFC 9849)",
+          "refId": "C"
         }
       ],
-      "title": "Silent PQC Downgrades & HelloRetryRequest (HRR)",
+      "title": "Silent PQC Downgrades, HRR & ECH Offered",
       "type": "timeseries"
     },
     {

@@ -38,6 +38,9 @@ pub struct NamedGroupInfo {
 }
 
 /// Lookup metadata for RFC 10024 hybrid PQC, pure ML-KEM, legacy draft PQC, and classical groups.
+///
+/// Note: As of 2026-12-21, `draft-beck-tls-hybrid-codepoints-00` (`TBD1`–`TBD6`) remains
+/// `Unassigned` in the IANA TLS Supported Groups registry and is intentionally not hardcoded.
 pub const fn lookup_named_group(id: u16) -> Option<NamedGroupInfo> {
     match id {
         // RFC 10024 Hybrid PQC NamedGroups
@@ -589,7 +592,7 @@ pub fn cipher_suite_display(id: u16) -> String {
     }
 }
 
-/// Static metadata for a TLS `SignatureScheme` (RFC 8446, draft-ietf-tls-mldsa).
+/// Static metadata for a TLS `SignatureScheme` (RFC 8446, draft-ietf-tls-mldsa, draft-reddy-tls-slhdsa).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignatureSchemeInfo {
     pub id: u16,
@@ -599,7 +602,11 @@ pub struct SignatureSchemeInfo {
     pub oid: Option<&'static str>,
 }
 
-/// Lookup metadata for PQC (ML-DSA-44/65/87) and common classical TLS `SignatureScheme` codepoints.
+/// Lookup metadata for PQC (ML-DSA-44/65/87, SLH-DSA `0x0911`–`0x091C`) and common classical
+/// TLS `SignatureScheme` codepoints.
+///
+/// Note: As of 2026-12-21, `draft-ietf-tls-composite-mldsa-00` (`TBD1`–`TBD16`) remains
+/// `Unassigned` in the IANA TLS SignatureScheme registry and is intentionally not hardcoded.
 pub const fn lookup_signature_scheme(id: u16) -> Option<SignatureSchemeInfo> {
     match id {
         // NIST FIPS 204 ML-DSA TLS SignatureSchemes (IANA / draft-ietf-tls-mldsa)
@@ -623,6 +630,92 @@ pub const fn lookup_signature_scheme(id: u16) -> Option<SignatureSchemeInfo> {
             is_pqc: true,
             nist_quantum_level: 5,
             oid: Some("2.16.840.1.101.3.4.3.19"),
+        }),
+
+        // NIST FIPS 205 SLH-DSA TLS SignatureSchemes (IANA 0x0911–0x091C / draft-reddy-tls-slhdsa-01)
+        0x0911 => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_sha2_128s",
+            is_pqc: true,
+            nist_quantum_level: 1,
+            oid: Some("2.16.840.1.101.3.4.3.20"),
+        }),
+        0x0912 => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_sha2_128f",
+            is_pqc: true,
+            nist_quantum_level: 1,
+            oid: Some("2.16.840.1.101.3.4.3.21"),
+        }),
+        0x0913 => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_sha2_192s",
+            is_pqc: true,
+            nist_quantum_level: 3,
+            oid: Some("2.16.840.1.101.3.4.3.22"),
+        }),
+        0x0914 => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_sha2_192f",
+            is_pqc: true,
+            nist_quantum_level: 3,
+            oid: Some("2.16.840.1.101.3.4.3.23"),
+        }),
+        0x0915 => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_sha2_256s",
+            is_pqc: true,
+            nist_quantum_level: 5,
+            oid: Some("2.16.840.1.101.3.4.3.24"),
+        }),
+        0x0916 => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_sha2_256f",
+            is_pqc: true,
+            nist_quantum_level: 5,
+            oid: Some("2.16.840.1.101.3.4.3.25"),
+        }),
+        0x0917 => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_shake_128s",
+            is_pqc: true,
+            nist_quantum_level: 1,
+            oid: Some("2.16.840.1.101.3.4.3.26"),
+        }),
+        0x0918 => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_shake_128f",
+            is_pqc: true,
+            nist_quantum_level: 1,
+            oid: Some("2.16.840.1.101.3.4.3.27"),
+        }),
+        0x0919 => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_shake_192s",
+            is_pqc: true,
+            nist_quantum_level: 3,
+            oid: Some("2.16.840.1.101.3.4.3.28"),
+        }),
+        0x091A => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_shake_192f",
+            is_pqc: true,
+            nist_quantum_level: 3,
+            oid: Some("2.16.840.1.101.3.4.3.29"),
+        }),
+        0x091B => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_shake_256s",
+            is_pqc: true,
+            nist_quantum_level: 5,
+            oid: Some("2.16.840.1.101.3.4.3.30"),
+        }),
+        0x091C => Some(SignatureSchemeInfo {
+            id,
+            name: "slhdsa_shake_256f",
+            is_pqc: true,
+            nist_quantum_level: 5,
+            oid: Some("2.16.840.1.101.3.4.3.31"),
         }),
         // Common classical TLS 1.3 SignatureSchemes
         0x0403 => Some(SignatureSchemeInfo {

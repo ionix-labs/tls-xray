@@ -2,9 +2,10 @@ pub mod parser;
 pub mod pqc;
 
 pub use parser::{
-    parse_client_hello, parse_server_hello, parse_tls12_certificate,
+    parse_client_hello, parse_ech_extension, parse_server_hello, parse_tls12_certificate,
     parse_tls12_server_key_exchange, tls_version_name, tls_version_short, HandshakeEvent,
-    ParsedClientHello, ParsedServerHello, TlsParseError, TlsStreamReassembler, HRR_MAGIC_RANDOM,
+    ParsedClientHello, ParsedServerHello, TlsParseError, TlsStreamReassembler,
+    EXT_ENCRYPTED_CLIENT_HELLO, EXT_SIGNATURE_ALGORITHMS_CERT, HRR_MAGIC_RANDOM,
     MAX_DIRECTION_BUFFER, TLS_VERSION_1_0, TLS_VERSION_1_1, TLS_VERSION_1_2, TLS_VERSION_1_3,
     TLS_VERSION_SSL_3_0,
 };
@@ -27,7 +28,10 @@ pub struct TlsHandshakeTracker {
     pub offered_groups: Vec<u16>,
     pub key_share_groups: Vec<u16>,
     pub signature_algorithms: Vec<u16>,
+    pub signature_algorithms_cert: Vec<u16>,
     pub negotiated_group: Option<u16>,
+    pub ech_offered: bool,
+    pub ech_config_id: Option<u8>,
     pub hrr_triggered: bool,
     pub hrr_requested_group: Option<u16>,
     pub client_hello_count: u8,
@@ -110,6 +114,17 @@ impl TlsHandshakeTracker {
                     }
                     if self.signature_algorithms.is_empty() && !ch.signature_algorithms.is_empty() {
                         self.signature_algorithms = ch.signature_algorithms;
+                    }
+                    if self.signature_algorithms_cert.is_empty()
+                        && !ch.signature_algorithms_cert.is_empty()
+                    {
+                        self.signature_algorithms_cert = ch.signature_algorithms_cert;
+                    }
+                    if ch.ech_offered {
+                        self.ech_offered = true;
+                        if ch.ech_config_id.is_some() {
+                            self.ech_config_id = ch.ech_config_id;
+                        }
                     }
                 }
                 HandshakeEvent::ServerHello(sh) => {

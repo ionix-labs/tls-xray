@@ -209,9 +209,14 @@ pub fn render_observations_table(observations: &[TlsCryptoObservation]) -> Strin
             Some(cid) => format!("{}/{} [{}]", obs.pid, obs.comm, cid),
             None => format!("{}/{}", obs.pid, obs.comm),
         };
-        let target = match &obs.sni {
+        let base_target = match &obs.sni {
             Some(sni) => format!("{sni} ({})", obs.endpoint_display()),
             None => obs.endpoint_display(),
+        };
+        let target = if obs.ech_offered {
+            format!("{base_target} [ECH]")
+        } else {
+            base_target
         };
         let base_tls = obs.tls_version.map(tls_version_name).unwrap_or("unknown");
         let tls_str = match obs.transport {
@@ -263,9 +268,10 @@ pub fn render_summary(observations: &[TlsCryptoObservation], stats: &ProbeStats)
         .count();
     let downgrades = observations.iter().filter(|o| o.pqc_downgrade).count();
     let hrrs = observations.iter().filter(|o| o.hrr_triggered).count();
+    let ech_count = observations.iter().filter(|o| o.ech_offered).count();
 
     format!(
-        "Summary: total={total} | CRITICAL={crit} HIGH(PQC-VULN)={high} MEDIUM(HYBRID)={med} QUANTUM-SAFE={safe} | pqc_downgrades={downgrades} hrr={hrrs}\n\
+        "Summary: total={total} | CRITICAL={crit} HIGH(PQC-VULN)={high} MEDIUM(HYBRID)={med} QUANTUM-SAFE={safe} | pqc_downgrades={downgrades} hrr={hrrs} ech={ech_count}\n\
          Kernel eBPF telemetry: hotpath_skipped={} non_tls_done={} appdata_0x17_done={} tls_emitted={} der_emitted={} drops(l1={},l2={}) fail_closed={}",
         stats.hotpath_skipped,
         stats.non_tls_done,

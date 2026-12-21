@@ -127,6 +127,12 @@ pub const L2_OPENSSL_SYMBOLS: &[&str] = &[
 
 pub const GO_PARSE_CERT_SYMBOL: &str = "crypto/x509.ParseCertificate";
 
+/// Strip ELF GNU symbol version suffix (e.g. `SSL_do_handshake@@OPENSSL_4.0.0` -> `SSL_do_handshake`).
+#[inline]
+pub fn strip_elf_symbol_version(raw_name: &str) -> &str {
+    raw_name.split('@').next().unwrap_or(raw_name)
+}
+
 /// Match shared library filenames known to export OpenSSL/BoringSSL/AWS-LC/Netty/CPython TLS symbols.
 pub fn is_tls_lib_name(name: &str) -> bool {
     fn has_so_suffix(s: &str) -> bool {
@@ -694,7 +700,7 @@ pub fn inspect_elf_streaming(
                 }
                 continue;
             }
-            let clean = raw_name.split('@').next().unwrap_or(raw_name);
+            let clean = strip_elf_symbol_version(raw_name);
             if !wanted_set.contains(clean) || out_syms.contains_key(clean) {
                 continue;
             }
@@ -983,6 +989,10 @@ pub fn collect_discovery_candidates(
             "/usr/local/lib",
             "/usr/local/lib64",
             "/opt/openssl-3.5/lib64",
+            "/opt/openssl-4.0/lib64",
+            "/opt/openssl-4.0/lib",
+            "/opt/openssl/lib64",
+            "/opt/openssl/lib",
         ];
         for dir in SYS_DIRS {
             let Ok(entries) = fs::read_dir(dir) else {
