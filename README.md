@@ -1,25 +1,28 @@
 # tls-xray
 
-> **Zero-plaintext, least-privilege cloud-native runtime TLS, QUIC/HTTP3, CA/B Forum SC-081v3, and Post-Quantum Cryptography (PQC) eBPF observability engine.**
+> **Zero-plaintext, least-privilege cloud-native runtime TLS, QUIC/HTTP3, ECH (RFC 9849), CA/B Forum SC-081v3, and Post-Quantum Cryptography (PQC) eBPF observability engine.**
+>
+> **Not to be confused with `eurecom-s3/x-ray-tls`**: `eurecom-s3/x-ray-tls` is an academic memory-forensics/decryption tool that extracts TLS session keys from process memory. **`tls-xray` is strictly zero-plaintext and read-only** — it **never** hooks `SSL_read` / `SSL_write` / `SSL_peek`, **never** extracts session keys or decrypts application traffic or ECH payloads, and observes only cleartext handshake metadata and public X.509 DER certificates.
 
-`tls-xray` is a **2.31 MiB** single-binary Rust + CO-RE eBPF read-only probe (`v0.3.0`) that inspects live TLS 1.2/1.3, QUIC/HTTP3 (RFC 9001/9369), OpenSSL/BoringSSL/AWS-LC, and stripped Go 1.18–1.25+ X.509 certificates across host processes and containers — without decrypting application traffic, without hooking `SSL_read`/`SSL_write`, without attaching unsafe `uretprobe`s to Go binaries, and without fragile OpenSSL struct offsets.
+`tls-xray` is a **2.42 MiB** single-binary Rust + CO-RE eBPF read-only probe (`v0.4.0`) that inspects live TLS 1.2/1.3, QUIC/HTTP3 (RFC 9001/9369), Encrypted Client Hello (RFC 9849), OpenSSL 1.1/3.x/4.0, BoringSSL, AWS-LC, and stripped Go 1.18–1.25+ X.509 certificates across host processes and containers — without decrypting application traffic, without hooking `SSL_read`/`SSL_write`/`SSL_peek`, without attaching unsafe `uretprobe`s to Go binaries, and without fragile OpenSSL struct offsets.
 
 ---
 
-## Key Capabilities (`v0.3.0`)
+## Key Capabilities (`v0.4.0`)
 
-1. **TCP + QUIC/HTTP3 PQC Visibility (`RFC 10024` / `RFC 9001` / `RFC 9369`)**:
-   - **TCP Layer-1**: Kernel `fentry`/`fexit` on `tcp_sendmsg` & dual-variant (`vlen=5/6`) `tcp_recvmsg` with CO-RE `iov_iter` (`ITER_IOVEC` / `ITER_UBUF`, x86_64 Linux >= 5.15 or RHEL 9.4+ / EL9 kernels with tracing `bpf_spin_lock` backport, aarch64 >= 5.18, up to 6.12+), `BPF_MAP_TYPE_SK_STORAGE` + `bpf_spin_lock` monotonic `STATE_DONE` & sequence guard, stream-start (`bytes_sent`/`bytes_received`) & 6th-byte (`0x01`/`0x02`) validation, dual-stack `::ffff:a.b.c.d` IPv4-mapped address extraction, and >1.5 KB fragmented `X25519MLKEM768` (`0x11EC`) / `SecP256r1MLKEM768` (`0x11EB`) `ClientHello` + ML-DSA-44/65/87 (`0x0904`–`0x0906`) `SignatureScheme` capture.
-   - **QUIC/HTTP3 Layer-1B**: Kernel `fentry`/`fexit` on `udp_sendmsg`/`udpv6_sendmsg`/`udp_recvmsg`/`udpv6_recvmsg` (verifying `ret >= 24` on send exit, scatter-gather `iovec` linearization, and 1-byte Short Header 1-RTT rejection) + pure-Rust RFC 9001/9369 Initial key derivation, pre-authenticated flow creation, bounded single-Retry RFC 9000 §8.1/§17.2.5 reset, and CID-scoped multi-connection tracking.
-2. **ABI-Stable OpenSSL/BoringSSL/AWS-LC & Stripped Go Runtime Certificate Capture**:
-   - **OpenSSL / BoringSSL / AWS-LC / Netty / CPython**: Captures raw RFC 5280 ASN.1 DER (up to **16 KiB** for **NIST FIPS 204 ML-DSA-87**) at `d2i_X509`, `i2d_X509`, and `X509_verify_cert` (with `SSL_free`/`SSL_clear` state cleanup) via event-driven `/proc` discovery with streaming `O_NONBLOCK` `pread` ELF64 host-arch validation, a 48 MiB per-ELF read budget, and a bounded 256-inode `bpf_link` registry with evict-before-attach liveness reclamation and capacity-gated ELF inspection.
-   - **Go 1.18–1.25+ (`crypto/x509.ParseCertificate`)**: Entry-only `uprobe` via `.gopclntab` + `.rela.dyn` `R_*_RELATIVE` PIE validation with an atomic two-bucket DER token bucket and verifier-friendly global `__noinline` ASN.1 DER self-signed classifier (`tls_xray_der_read_tl`, branchless `tls_xray_der_cmp8`, `tls_xray_der_dn_equal`, `tls_xray_der_is_self_signed` — `< 2,000` verifier insns across Clang 14.0.0 / 14.0.6 / 23.1.3 on Linux 5.14 EL9 & 5.15 WSL2) so `SystemCertPool()` root CA loads never starve TLS 1.3 leaf certificates (**zero Go `uretprobe`** so `runtime.morestack` can never crash target services).
+1. **TCP + QUIC/HTTP3 PQC & ECH Visibility (`RFC 10024` / `RFC 9849` / `RFC 9001` / `RFC 9369` / `RFC 10073`)**:
+   - **TCP Layer-1**: Kernel `fentry`/`fexit` on `tcp_sendmsg` & dual-variant (`vlen=5/6`) `tcp_recvmsg` with CO-RE `iov_iter` (`ITER_IOVEC` / `ITER_UBUF`, x86_64 Linux >= 5.15 or RHEL 9.4+ / EL9 kernels with tracing `bpf_spin_lock` backport, aarch64 >= 5.18, up to 6.12+), `BPF_MAP_TYPE_SK_STORAGE` + `bpf_spin_lock` monotonic `STATE_DONE` & sequence guard, stream-start (`bytes_sent`/`bytes_received`) & 6th-byte (`0x01`/`0x02`) validation, dual-stack `::ffff:a.b.c.d` IPv4-mapped address extraction, and >1.5 KB fragmented `X25519MLKEM768` (`0x11EC`) / `SecP256r1MLKEM768` (`0x11EB`) `ClientHello` + **ML-DSA-44/65/87** (`0x0904`–`0x0906`) + **SLH-DSA** (`0x0911`–`0x091C`, 12 IANA schemes) + `signature_algorithms_cert` (`0x0032`) capture. *(Note: as of `2026-12-21`, `draft-ietf-tls-composite-mldsa-00` `TBD1`–`TBD16` and `draft-beck-tls-hybrid-codepoints-00` `TBD1`–`TBD6` remain `Unassigned` in IANA and are intentionally not hardcoded.)*
+   - **Zero-Plaintext ECH (`RFC 9849`, `0xFE0D`)**: Strictly validates `outer(0)`/`inner(1)` wire structure and extracts `ech_offered` + `ech_config_id` without saving `enc`/`payload`, without decrypting ECH, and without inferring `ech_accepted`. Cookie-bound flows (`sock_cookie != 0`) preserve inner leaf certificates even when outer `public_name` SNI differs from leaf CN/SAN; Memory BIO fallback applies a fail-closed single-candidate rule (strictly skipped on `>= 2` concurrent ECH flows). Surfaced in CLI (`[ECH]`, `ech=N`), CBOM 1.6/1.7 (`tls-xray:ech_offered`, `tls-xray:sni_scope="ech_outer"`, `tls-xray:ech_config_id`), and zero-label Prometheus gauge `tls_xray_ech_offered` (Grafana Panel 10).
+   - **QUIC/HTTP3 Layer-1B**: Kernel `fentry`/`fexit` on `udp_sendmsg`/`udpv6_sendmsg`/`udp_recvmsg`/`udpv6_recvmsg` (verifying `ret >= 24` on send exit, scatter-gather `iovec` linearization, and 1-byte Short Header 1-RTT rejection) + pure-Rust RFC 9001/9369 Initial key derivation, pre-authenticated flow creation, early unauthenticated rejection, bounded single-Retry RFC 9000 §8.1/§17.2.5 reset, and CID-scoped multi-connection tracking.
+2. **ABI-Stable OpenSSL 1.1/3.x/4.0 / BoringSSL / AWS-LC & Stripped Go Runtime Certificate Capture**:
+   - **OpenSSL / BoringSSL / AWS-LC / Netty / CPython**: Captures raw RFC 5280 ASN.1 DER (up to **16 KiB** for **NIST FIPS 204 ML-DSA-87** and **RFC 10073** 18 Composite ML-DSA X.509 OIDs `1.3.6.1.5.5.7.6.37`–`.54`) at `d2i_X509`, `i2d_X509`, and `X509_verify_cert` (with `SSL_free`/`SSL_clear` state cleanup) via event-driven `/proc` discovery with streaming `O_NONBLOCK` `pread` ELF64 host-arch validation, `libssl.so.4`/`libcrypto.so.4` + `@@OPENSSL_4.0.0` symbol version stripping + `/opt/openssl-4.0/lib*` search paths, a 48 MiB per-ELF read budget, and a bounded 256-inode `bpf_link` registry with evict-before-attach liveness reclamation and capacity-gated ELF inspection.
+   - **Go 1.18–1.25+ (`crypto/x509.ParseCertificate`)**: Entry-only `uprobe` via `.gopclntab` + `.rela.dyn` `R_*_RELATIVE` PIE validation with an atomic two-bucket DER token bucket and verifier-friendly global `__noinline` ASN.1 DER self-signed classifier (`tls_xray_der_read_tl`, branchless `tls_xray_der_cmp8`, `tls_xray_der_dn_equal`, `tls_xray_der_is_self_signed` — `< 2,000` verifier insns across `Ubuntu clang version 14.0.0-1ubuntu1.1`, `Debian clang version 14.0.6`, and `clang version 23.1.3 (CentOS 23.1.3-1.el9)` on Linux 5.14 EL9 & 5.15 WSL2) so `SystemCertPool()` root CA loads never starve TLS 1.3 leaf certificates (**zero Go `uretprobe`** so `runtime.morestack` can never crash target services).
 3. **Zero-Plaintext Iron Law**:
-   - **Zero hooks** on `SSL_read` / `SSL_write` and **zero Go `uretprobe`** (enforced by CI static source & BPF ELF section gates).
+   - **Zero hooks** on `SSL_read` / `SSL_write` / `SSL_peek` and **zero Go `uretprobe`** (enforced by CI static source & BPF ELF section gates).
    - Fail-closed in-kernel TLS framing machine intercepts TCP `MSG_TRUNC (0x20)`, rejects mid-stream/non-TLS connections, and transitions `SK_STORAGE` monotonically to `STATE_DONE` before copying a single byte of `0x17` Application Data (`< 20 ns` post-handshake hot path).
-4. **Cloud-Native Production Observability & Compliance**:
+4. **Cloud-Native Production Observability & Dual-Version CycloneDX CBOM**:
    - **CA/B Forum Ballot SC-081v3** inclusive-second validity evaluation (`200d` / `100d` / `47d`) strictly scoped to end-entity subscriber certificates (CA/non-leaf certificates labeled `NotApplicableCa`; private PKI leaves evaluated as advisory posture).
-   - **OWASP CycloneDX 1.6 CBOM** JSON export (`--cbom`, atomic `--cbom-interval`) validated offline against the official OWASP `bom-1.6.schema.json` + `spdx.schema.json` + `jsf-0.82.schema.json` (`related-crypto-material` public-key references, ECDSA `curve`, NIST quantum levels `AES-256-GCM=5`, `ChaCha20-Poly1305=5`, `SHA-384=4`).
+   - **OWASP CycloneDX 1.6 & 1.7 (ECMA-424 2nd Edition) CBOM** JSON export (`--cbom`, `--cbom-spec 1.6|1.7` default `1.6`, atomic `--cbom-interval`, Helm `cbom.specVersion`) validated offline against official OWASP `bom-1.6.schema.json` and `bom-1.7.schema.json` + `cryptography-defs.schema.json` + `spdx.schema.json` + `jsf-0.82.schema.json` with strict schema isolation (zero deprecated 1.6 keys in 1.7, zero 1.7 keys in 1.6, closed-enum `algorithmFamily` including `Composite-ML-DSA` and namespaced `ellipticCurve`, `relatedCryptographicAssets`, `certificateFileExtension: "der"`).
    - **SIEM JSONL** (`--format jsonl`), atomic `--json`, bounded-concurrency **Prometheus `/metrics` & `/healthz`** (`--metrics-addr`), **Grafana v10+ dashboard** (`deploy/grafana-dashboard.json`), multi-arch **`Dockerfile`** (`linux/amd64` + `linux/arm64`), and least-privilege **Kubernetes Helm Chart** (`deploy/helm/tls-xray/`).
 
 ---
@@ -36,25 +39,29 @@ We scanned **50 unmodified official container images** across Base OSes, Languag
 
 ---
 
-## Cloud Performance Benchmark (`5.14.0-763.el9.x86_64`, 2 vCPU Xeon Cascadelake, OpenSSL 3.5.10)
+## Cloud Performance Benchmark (`v0.4.0`, `5.14.0-763.el9.x86_64`, 2 vCPU Xeon Cascadelake, OpenSSL 3.5.10)
 
 Reproducible 5-round alternating A/B results from `bench/run_benchmark.sh` + C11 harness `bench/tls_bench_harness.c` (full JSON with median/IQR/std/samples in [bench/results_el9.json](bench/results_el9.json), full TLS 1.3 `X25519MLKEM768` handshakes with `SSL_VERIFY_PEER`):
 
 | Benchmark Metric | Baseline (No Probe) | With `tls-xray` Attached | Delta / Kernel Telemetry (Median across 5 A/B Rounds) |
 | :--- | :---: | :---: | :--- |
-| Single CO-RE binary size | — | **2.31 MiB** | Embedded BPF + QUIC + Go + CBOM + Prometheus (`2,425,896` bytes) |
-| Handshake latency `p50` (200 iters, client+server) | 978.60 µs (IQR 21.70) | 1216.88 µs (IQR 10.74) | `+238.28 µs` (`+24.35%`, ~119 µs/endpoint), **100% capture**, `drops=0` |
-| Handshake latency `p95` (200 iters) | 1095.44 µs (IQR 187.80) | 1470.93 µs (IQR 476.77) | `+375.49 µs` (`+34.28%`) |
-| Handshake latency `p99` (200 iters) | 1541.19 µs (IQR 518.97) | 1691.56 µs (IQR 315.79) | `+150.37 µs` (`+9.76%`) |
-| Bulk **7,168 MiB** `0x17` AppData (~5.47s/run) | 1179.69 MB/s (IQR 192.06) | **1309.69 MB/s** (IQR 3.58) | `+11.02%` (zero regression), `20.0 ms` probe CPU (~0.37% of 1 core), **`1,376,280` `hotpath_skipped`** |
-| Sustained 1,000-conn `VmRSS` / `VmHWM` | — | **12.9 MiB → 24.5 MiB peak** | `13,244 kB → 25,128 kB`, `6,000` TLS + `2,000` DER, `drops(l1=0, l2=0)` |
-| 4-Thread 5s burst QPS (2 vCPU) | 1724.14 QPS (IQR 102.04) | **1351.02 QPS** (IQR 13.87) | **`-373.12 QPS` (`-21.64%`)**, `6,756` conns, `drops(l1=0, l2=0)`, `fail_closed=0` |
+| Single CO-RE binary size | — | **2.42 MiB** | Embedded BPF + QUIC + ECH + Go + CBOM 1.6/1.7 + Prometheus (`2,537,256` bytes) |
+| Handshake latency `p50` (200 iters, client+server) | 993.21 µs (IQR 14.73) | 1228.24 µs (IQR 8.42) | `+235.03 µs` (`+23.66%`, ~118 µs/endpoint), **100% capture**, `drops=0` |
+| Handshake latency `p95` (200 iters) | 1133.27 µs (IQR 159.41) | 1370.36 µs (IQR 66.38) | `+237.09 µs` (`+20.92%`) |
+| Handshake latency `p99` (200 iters) | 1357.03 µs (IQR 245.59) | 1468.72 µs (IQR 58.20) | `+111.69 µs` (`+8.23%`) |
+| Bulk **7,808 MiB** `0x17` AppData (~6.68s/run) | 1175.29 MB/s (IQR 476.44) | **1168.98 MB/s** (IQR 105.06) | `-0.54%` (within noise), `30.00 ms` probe CPU (~0.45% of 1 core), **`1,499,161` `hotpath_skipped`** |
+| Sustained 1,000-conn `VmRSS` / `VmHWM` | — | **13.1 MiB → 25.2 MiB peak** | `13,428 kB → 25,764 kB`, `6,000` TLS + `2,000` DER, `drops(l1=0, l2=0)` |
+| 4-Thread 5s burst QPS (2 vCPU) | 1651.22 QPS (IQR 62.40) | **1325.11 QPS** (IQR 33.85) | **`-326.11 QPS` (`-19.75%`)**, `6,629` conns, `drops(l1=0, l2=0)`, `fail_closed=0` |
 
-> **Honest Burst Overhead Note**: Under synthetic maximum-rate back-to-back handshakes on a 2 vCPU node (both client and server instrumented in-process), Layer-2 OpenSSL `uprobe`/`uretprobe` traps reduce peak burst handshake QPS by `-21.64%` (`-373.12 QPS`). Post-handshake `0x17` bulk data transfer incurs near-zero CPU overhead (`20.0 ms` over `5.47 s`, `~0.37%` of 1 core). For extreme handshake-rate workloads where Layer-1 KEX visibility alone suffices, `--no-uprobes` eliminates uprobe trap cost.
+> **Honest Burst Overhead Note**: Under synthetic maximum-rate back-to-back handshakes on a 2 vCPU node (both client and server instrumented in-process), Layer-2 OpenSSL `uprobe`/`uretprobe` traps reduce peak burst handshake QPS by `-19.75%` (`-326.11 QPS`). Post-handshake `0x17` bulk data transfer incurs near-zero CPU overhead (`30.00 ms` over `6.68 s`, `~0.45%` of 1 core). For extreme handshake-rate workloads where Layer-1 KEX visibility alone suffices, `--no-uprobes` eliminates uprobe trap cost.
 
 ---
 
 ## Known Architectural Boundaries
+
+- **OpenSSL 4.0 Live Probe Status**: Discovery whitelists (`libssl.so.4`, `libcrypto.so.4`, `libssl.so.4.0`, `libcrypto.so.4.0`, `libssl-4_0.so.4`), `/opt/openssl-4.0/lib*` system directories, and `@@OPENSSL_4.0.0` ELF symbol-version stripping are implemented and unit-tested, while live uprobe attachment against a compiled OpenSSL 4.0 shared library remains unverified on host/container until an OpenSSL 4.0 runtime is provisioned.
+- **Unassigned IANA PQC Draft Codepoints**: As of `2026-12-21`, `draft-ietf-tls-composite-mldsa-00` (`TBD1`–`TBD16`) and `draft-beck-tls-hybrid-codepoints-00` (`TBD1`–`TBD6`) remain `Unassigned` in IANA registries and are intentionally not hardcoded; RFC 10073 X.509 Composite ML-DSA (18 OIDs) and IANA SLH-DSA TLS `SignatureScheme` (`0x0911`–`0x091C`) are supported alongside `signature_algorithms_cert` (`0x0032`).
+- **ECH Concurrent Memory BIO Fallback**: For `sock_cookie != 0` connections, ECH leaf certificates are correlated accurately by kernel socket cookie regardless of outer `public_name` SNI mismatch. For orphan Memory BIO / Go events (`sock_cookie == 0`), ECH fallback activates only when a single empty ECH candidate exists for that PID within `±500 ms`; `>= 2` concurrent ECH handshakes fail closed to prevent cross-connection certificate pollution. ECH payloads are never saved or decrypted, and `ech_accepted` is never inferred.
 
 - **Non-Privileged Container Seccomp Requirement**: `tls-xray` never requires `privileged: true` or `CAP_SYS_ADMIN` — it runs read-only (`readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`) with `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE`, and `CAP_DAC_READ_SEARCH`. However, default OCI/Kubernetes `RuntimeDefault` seccomp profiles block `bpf()` and/or `perf_event_open()` with `-EPERM` when `CAP_SYS_ADMIN` is dropped (empirically verified on Podman 5.8.5 / EL9 `5.14.0-763`, where default seccomp allows `bpf()` via `CAP_BPF` but rejects `perf_event_open()` with `-EPERM`, leaving `0` Layer-2 uprobes attached). `deploy/daemonset.yaml` and the Helm chart therefore set `securityContext.seccompProfile: { type: Unconfined }` by default; clusters enforcing seccomp can switch to a `Localhost` profile that explicitly permits `bpf` and `perf_event_open`.
 - **Minimum Kernel Requirement (`bpf_spin_lock` in `BPF_PROG_TYPE_TRACING`)**: `tls-xray` requires `CONFIG_DEBUG_INFO_BTF=y` and kernel support for `bpf_spin_lock` inside `fentry`/`fexit` (`BPF_PROG_TYPE_TRACING`) — namely **x86_64 Linux >= 5.15** (or **RHEL 9.4+ / EL9 kernels with the tracing `bpf_spin_lock` backport**, e.g., `5.14.0-763.el9`) or **aarch64 Linux >= 5.18**. Vanilla upstream Linux 5.14 and early unbackported EL9 kernels reject `bpf_spin_lock` (#93) in tracing programs; on `open_skel.load()` failure, `tls-xray` diagnoses `uname -r`, OS `errno`, BTF availability, and verifier errors to surface an actionable privilege, BTF, or minimum-kernel diagnostic.
@@ -73,12 +80,13 @@ Reproducible 5-round alternating A/B results from `bench/run_benchmark.sh` + C11
 # Build single CO-RE release binary (embeds eBPF bytecode at compile time)
 cargo build --release --locked
 
-# Live 30s scan with ANSI table + CycloneDX 1.6 CBOM JSON export
+# Live 30s scan with ANSI table + CycloneDX 1.6 (default) or 1.7 CBOM JSON export
 sudo ./target/release/tls-xray scan --duration 30s --cbom cbom.json
+sudo ./target/release/tls-xray scan --duration 30s --cbom cbom-1.7.json --cbom-spec 1.7
 
 # SIEM JSONL streaming + Prometheus /metrics + periodic atomic CBOM flush
 sudo ./target/release/tls-xray scan --format jsonl --metrics-addr 0.0.0.0:9464 \
-  --cbom /var/run/tls-xray/cbom.json --cbom-interval 60s
+  --cbom /var/run/tls-xray/cbom.json --cbom-spec 1.7 --cbom-interval 60s
 
 # CI security gate (exit code 2 if any CRITICAL finding is observed)
 sudo ./target/release/tls-xray scan --duration 60s --cbom cbom.json --fail-on critical
@@ -92,7 +100,7 @@ podman run --rm --security-opt seccomp=unconfined \
   --pid=host --network=host --read-only --memory=128m \
   --tmpfs /var/run/tls-xray:rw,size=16m \
   -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro \
-  ghcr.io/tls-xray/tls-xray:v0.3.0 scan --metrics-addr 0.0.0.0:9464 --cbom /var/run/tls-xray/cbom.json
+  ghcr.io/tls-xray/tls-xray:v0.4.0 scan --metrics-addr 0.0.0.0:9464 --cbom /var/run/tls-xray/cbom.json --cbom-spec 1.7
 ```
 
 ---
@@ -103,7 +111,7 @@ podman run --rm --security-opt seccomp=unconfined \
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-python3 scripts/verify_security_gates.py --self-test --static --bpf-elf --version-tag v0.3.0
+python3 scripts/verify_security_gates.py --self-test --static --bpf-elf --version-tag v0.4.0
 helm lint deploy/helm/tls-xray && helm template tls-xray deploy/helm/tls-xray >/dev/null
 sudo ROUNDS=5 bash bench/run_benchmark.sh bench/results_el9.json
 sudo python3 scripts/scan_top50_images.py

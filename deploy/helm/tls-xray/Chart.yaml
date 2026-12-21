@@ -2,8 +2,8 @@ apiVersion: v2
 name: tls-xray
 description: Zero-plaintext cloud-native runtime TLS, CA/B SC-081v3 short-lived certificate, and Post-Quantum Cryptography (PQC) eBPF observability sensor
 type: application
-version: 0.3.0
-appVersion: "0.3.0"
+version: 0.4.0
+appVersion: "0.4.0"
 keywords:
   - ebpf
   - tls

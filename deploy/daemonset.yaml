@@ -27,7 +27,7 @@ spec:
       serviceAccountName: tls-xray
       containers:
         - name: tls-xray
-          image: ghcr.io/tls-xray/tls-xray:v0.3.0
+          image: ghcr.io/tls-xray/tls-xray:v0.4.0
           imagePullPolicy: IfNotPresent
           args:
             - scan
