@@ -1,6 +1,7 @@
 # tls-xray
 
 [![CI](https://github.com/ionix-labs/tls-xray/actions/workflows/ci.yml/badge.svg)](https://github.com/ionix-labs/tls-xray/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ionix-labs/tls-xray)](https://github.com/ionix-labs/tls-xray/releases/latest)
 [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0%20OR%20MIT-blue.svg)](LICENSE-APACHE)
 [![BPF License: Dual BSD/GPL](https://img.shields.io/badge/eBPF%20Kernel-Dual%20BSD%2FGPL-green.svg)](bpf/tls_xray.bpf.c)
 
@@ -9,6 +10,30 @@
 > **Not to be confused with `eurecom-s3/x-ray-tls`**: `eurecom-s3/x-ray-tls` is an academic memory-forensics/decryption tool that extracts TLS session keys from process memory. **`tls-xray` is strictly zero-plaintext and read-only** — it **never** hooks `SSL_read` / `SSL_write` / `SSL_peek`, **never** extracts session keys or decrypts application traffic or ECH payloads, and observes only cleartext handshake metadata and public X.509 DER certificates.
 
 `tls-xray` is a **2.42 MiB** single-binary Rust + CO-RE eBPF read-only probe (`v0.4.0`) that inspects live TLS 1.2/1.3, QUIC/HTTP3 (RFC 9001/9369), Encrypted Client Hello (RFC 9849), OpenSSL 1.1/3.x/4.0, BoringSSL, AWS-LC, and stripped Go 1.18–1.25+ X.509 certificates across host processes and containers — without decrypting application traffic, without hooking `SSL_read`/`SSL_write`/`SSL_peek`, without attaching unsafe `uretprobe`s to Go binaries, and without fragile OpenSSL struct offsets.
+
+![tls-xray v0.4.0 live zero-plaintext eBPF scan](docs/assets/demo-scan.svg)
+
+### Try It in 30 Seconds (Read-Only Audit, No Cluster Changes)
+
+Run a one-shot 30-second audit on any Linux `x86_64` or `arm64` host (`>= 5.15` or RHEL 9.4+ / EL9 with BTF) using the public multi-arch container image (`privileged: false`, zero `CAP_SYS_ADMIN`):
+
+```bash
+docker run --rm --pid=host --network=host \
+  --cap-drop=ALL --cap-add=BPF --cap-add=PERFMON --cap-add=SYS_PTRACE --cap-add=DAC_READ_SEARCH \
+  --security-opt seccomp=unconfined \
+  -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro \
+  -v "$(pwd):/out" \
+  ghcr.io/ionix-labs/tls-xray:v0.4.0 \
+  scan --duration 30s --cbom-spec 1.7 --cbom /out/cbom.json
+```
+
+Or download a prebuilt single static-skeleton binary (`linux-x86_64` / `linux-aarch64`) from [GitHub Releases](https://github.com/ionix-labs/tls-xray/releases/latest):
+
+```bash
+curl -fsSLO https://github.com/ionix-labs/tls-xray/releases/download/v0.4.0/tls-xray-v0.4.0-linux-x86_64.tar.gz
+tar -xzf tls-xray-v0.4.0-linux-x86_64.tar.gz
+sudo ./tls-xray-v0.4.0-linux-x86_64/tls-xray scan --duration 30s --cbom-spec 1.7 --cbom cbom.json
+```
 
 ---
 

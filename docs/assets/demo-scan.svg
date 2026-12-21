@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" role="img" aria-label="tls-xray v0.4.0 live non-privileged scan showing TCP PQC, QUIC/HTTP3 PQC, HelloRetryRequest downgrade, SC-081v3 47-day warning, and CycloneDX 1.7 CBOM export">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .bar { fill: #161b22; }
+      .border { fill: none; stroke: #30363d; stroke-width: 1.2; }
+      .title { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .t { font: 12.5px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; white-space: pre; }
+      .prompt { fill: #58a6ff; font-weight: 700; }
+      .cmd { fill: #e6edf3; }
+      .dim { fill: #8b949e; }
+      .box { fill: #484f58; }
+      .hdr { fill: #c9d1d9; font-weight: 700; }
+      .text { fill: #e6edf3; }
+      .cyan { fill: #79c0ff; font-weight: 600; }
+      .green { fill: #3fb950; font-weight: 600; }
+      .amber { fill: #d29922; font-weight: 600; }
+      .red { fill: #f85149; font-weight: 700; }
+      .purple { fill: #d2a8ff; font-weight: 600; }
+    </style>
+  </defs>
+
+  <!-- Terminal Window Frame -->
+  <rect class="bg" x="1" y="1" width="1118" height="418" rx="10" />
+  <path class="bar" d="M 11 1 H 1109 A 10 10 0 0 1 1119 11 V 36 H 1 V 11 A 10 10 0 0 1 11 1 Z" />
+  <line x1="1" y1="36" x2="1119" y2="36" stroke="#30363d" stroke-width="1" />
+  <rect class="border" x="1" y="1" width="1118" height="418" rx="10" />
+
+  <!-- Window Controls -->
+  <circle cx="22" cy="19" r="5.5" fill="#ff5f56" />
+  <circle cx="40" cy="19" r="5.5" fill="#ffbd2e" />
+  <circle cx="58" cy="19" r="5.5" fill="#27c93f" />
+  <text class="title" x="560" y="23" text-anchor="middle">tls-xray v0.4.0 — live zero-plaintext eBPF scan (non-privileged container · Linux EL9)</text>
+
+  <!-- Command -->
+  <text class="t" x="20" y="62"><tspan class="prompt">$</tspan><tspan class="cmd"> docker run --rm --pid=host --network=host --cap-drop=ALL --cap-add=BPF,PERFMON,SYS_PTRACE,DAC_READ_SEARCH \</tspan></text>
+  <text class="t" x="20" y="80"><tspan class="cmd">    --security-opt seccomp=unconfined -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro -v /tmp:/out \</tspan></text>
+  <text class="t" x="20" y="98"><tspan class="cmd">    ghcr.io/ionix-labs/tls-xray:v0.4.0 scan --duration 10s --cbom-spec 1.7 --cbom /out/cbom.json</tspan></text>
+
+  <!-- Attach Banner -->
+  <text class="t" x="20" y="122"><tspan class="green">tls-xray attached (zero-plaintext mode)</tspan><tspan class="dim"> | uprobes attached to 3 libraries (libssl.so.3, libcrypto.so.3.5.10)</tspan></text>
+  <text class="t" x="20" y="139"><tspan class="dim">Scanning for 10s (press Ctrl-C to stop early)...</tspan></text>
+
+  <!-- Table Borders & Header -->
+  <text class="t box" x="20" y="164">╭──────────────┬────────────────────────────────────────┬────────────────┬───────────────────────────┬────────────────────────────────────────────────────┬─────────────────────────╮</text>
+  <text class="t" x="20" y="182"><tspan class="box">│ </tspan><tspan class="hdr">PID / COMM  </tspan><tspan class="box"> ┆ </tspan><tspan class="hdr">SNI / ENDPOINT                        </tspan><tspan class="box"> ┆ </tspan><tspan class="hdr">TLS           </tspan><tspan class="box"> ┆ </tspan><tspan class="hdr">KEY EXCHANGE / PQC       </tspan><tspan class="box"> ┆ </tspan><tspan class="hdr">LEAF CERT / SC-081                                </tspan><tspan class="box"> ┆ </tspan><tspan class="hdr">RISK                   </tspan><tspan class="box"> │</tspan></text>
+  <text class="t box" x="20" y="199">╞══════════════╪════════════════════════════════════════╪════════════════╪═══════════════════════════╪════════════════════════════════════════════════════╪═════════════════════════╡</text>
+
+  <!-- Row 1: TCP TLS 1.3 X25519MLKEM768 -->
+  <text class="t" x="20" y="218"><tspan class="box">│ </tspan><tspan class="text">336148/ossl </tspan><tspan class="box"> ┆ </tspan><tspan class="text">www.cloudflare.com (104.16.123.96:443)</tspan><tspan class="box"> ┆ </tspan><tspan class="text">TLS 1.3       </tspan><tspan class="box"> ┆ </tspan><tspan class="green">X25519MLKEM768           </tspan><tspan class="box"> ┆ </tspan><tspan class="text">cloudflare.com (ECDSA-P256, </tspan><tspan class="amber">60d &gt;47d</tspan><tspan class="text">, </tspan><tspan class="green">vfy=ok</tspan><tspan class="text">)     </tspan><tspan class="box"> ┆ </tspan><tspan class="amber">MEDIUM (HYBRID-PARTIAL)</tspan><tspan class="box"> │</tspan></text>
+  <text class="t box" x="20" y="234">├╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤</text>
+
+  <!-- Row 2: QUIC/HTTP3 X25519MLKEM768 -->
+  <text class="t" x="20" y="252"><tspan class="box">│ </tspan><tspan class="text">336151/ossl </tspan><tspan class="box"> ┆ </tspan><tspan class="text">www.cloudflare.com (104.16.123.96:443)</tspan><tspan class="box"> ┆ </tspan><tspan class="cyan">TLS 1.3 (QUIC)</tspan><tspan class="box"> ┆ </tspan><tspan class="green">X25519MLKEM768           </tspan><tspan class="box"> ┆ </tspan><tspan class="text">cloudflare.com (ECDSA-P256, </tspan><tspan class="amber">60d &gt;47d</tspan><tspan class="text">, </tspan><tspan class="green">vfy=ok</tspan><tspan class="text">)     </tspan><tspan class="box"> ┆ </tspan><tspan class="amber">MEDIUM (HYBRID-PARTIAL)</tspan><tspan class="box"> │</tspan></text>
+  <text class="t box" x="20" y="268">├╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤</text>
+
+  <!-- Row 3: Real PQC Downgrade + HRR on github.com -->
+  <text class="t" x="20" y="286"><tspan class="box">│ </tspan><tspan class="text">336154/ossl </tspan><tspan class="box"> ┆ </tspan><tspan class="text">github.com (20.27.163.208:443)        </tspan><tspan class="box"> ┆ </tspan><tspan class="text">TLS 1.3       </tspan><tspan class="box"> ┆ </tspan><tspan class="red">X25519 [HRR] [DOWNGRADE!]</tspan><tspan class="box"> ┆ </tspan><tspan class="text">github.com (ECDSA-P256, </tspan><tspan class="amber">90d &gt;47d</tspan><tspan class="text">, </tspan><tspan class="green">vfy=ok</tspan><tspan class="text">)         </tspan><tspan class="box"> ┆ </tspan><tspan class="red">HIGH (PQC-VULNERABLE)  </tspan><tspan class="box"> │</tspan></text>
+  <text class="t box" x="20" y="302">├╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤</text>
+
+  <!-- Row 4: Classical RSA-2048 -->
+  <text class="t" x="20" y="320"><tspan class="box">│ </tspan><tspan class="text">336155/curl </tspan><tspan class="box"> ┆ </tspan><tspan class="text">dl-cdn.alpinelinux.org (140.248...443)</tspan><tspan class="box"> ┆ </tspan><tspan class="text">TLS 1.3       </tspan><tspan class="box"> ┆ </tspan><tspan class="amber">X25519                   </tspan><tspan class="box"> ┆ </tspan><tspan class="text">dl-cdn.alpinelinux (RSA-2048, </tspan><tspan class="amber">90d &gt;47d</tspan><tspan class="text">, </tspan><tspan class="green">vfy=ok</tspan><tspan class="text">)   </tspan><tspan class="box"> ┆ </tspan><tspan class="red">HIGH (PQC-VULNERABLE)  </tspan><tspan class="box"> │</tspan></text>
+  <text class="t box" x="20" y="336">╰──────────────┴────────────────────────────────────────┴────────────────┴───────────────────────────┴────────────────────────────────────────────────────┴─────────────────────────╯</text>
+
+  <!-- Summary & Kernel Telemetry -->
+  <text class="t" x="20" y="362"><tspan class="hdr">Summary:</tspan><tspan class="text"> total=4 | CRITICAL=0 </tspan><tspan class="red">HIGH(PQC-VULN)=2</tspan><tspan class="text"> </tspan><tspan class="amber">MEDIUM(HYBRID)=2</tspan><tspan class="text"> QUANTUM-SAFE=0 | </tspan><tspan class="red">pqc_downgrades=1 hrr=1</tspan><tspan class="text"> ech=0</tspan></text>
+  <text class="t" x="20" y="381"><tspan class="dim">Kernel eBPF telemetry: hotpath_skipped=38 appdata_0x17_done=6 tls_emitted=17 der_emitted=14 </tspan><tspan class="green">drops(l1=0,l2=0) fail_closed=0</tspan></text>
+  <text class="t" x="20" y="400"><tspan class="purple">Wrote CycloneDX 1.7 CBOM JSON</tspan><tspan class="dim"> to /out/cbom.json (20 cryptographic-asset components · official OWASP schema valid)</tspan></text>
+</svg>
