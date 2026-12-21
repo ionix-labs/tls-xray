@@ -45,15 +45,15 @@ Reproducible 5-round alternating A/B results from `bench/run_benchmark.sh` + C11
 
 | Benchmark Metric | Baseline (No Probe) | With `tls-xray` Attached | Delta / Kernel Telemetry (Median across 5 A/B Rounds) |
 | :--- | :---: | :---: | :--- |
-| Single CO-RE binary size | — | **2.42 MiB** | Embedded BPF + QUIC + ECH + Go + CBOM 1.6/1.7 + Prometheus (`2,537,256` bytes) |
-| Handshake latency `p50` (200 iters, client+server) | 993.21 µs (IQR 14.73) | 1228.24 µs (IQR 8.42) | `+235.03 µs` (`+23.66%`, ~118 µs/endpoint), **100% capture**, `drops=0` |
-| Handshake latency `p95` (200 iters) | 1133.27 µs (IQR 159.41) | 1370.36 µs (IQR 66.38) | `+237.09 µs` (`+20.92%`) |
-| Handshake latency `p99` (200 iters) | 1357.03 µs (IQR 245.59) | 1468.72 µs (IQR 58.20) | `+111.69 µs` (`+8.23%`) |
-| Bulk **7,808 MiB** `0x17` AppData (~6.68s/run) | 1175.29 MB/s (IQR 476.44) | **1168.98 MB/s** (IQR 105.06) | `-0.54%` (within noise), `30.00 ms` probe CPU (~0.45% of 1 core), **`1,499,161` `hotpath_skipped`** |
-| Sustained 1,000-conn `VmRSS` / `VmHWM` | — | **13.1 MiB → 25.2 MiB peak** | `13,428 kB → 25,764 kB`, `6,000` TLS + `2,000` DER, `drops(l1=0, l2=0)` |
-| 4-Thread 5s burst QPS (2 vCPU) | 1651.22 QPS (IQR 62.40) | **1325.11 QPS** (IQR 33.85) | **`-326.11 QPS` (`-19.75%`)**, `6,629` conns, `drops(l1=0, l2=0)`, `fail_closed=0` |
+| Single CO-RE binary size | — | **2.42 MiB** | Embedded BPF + QUIC + ECH + Go + CBOM 1.6/1.7 + Prometheus (`2,537,288` bytes) |
+| Handshake latency `p50` (200 iters, client+server) | 967.17 µs (IQR 40.10) | 1213.75 µs (IQR 28.21) | `+246.58 µs` (`+25.50%`, ~123 µs/endpoint), **100% capture**, `drops=0` |
+| Handshake latency `p95` (200 iters) | 1164.81 µs (IQR 236.60) | 1426.25 µs (IQR 212.92) | `+261.44 µs` (`+22.44%`) |
+| Handshake latency `p99` (200 iters) | 1189.18 µs (IQR 214.84) | 1740.37 µs (IQR 361.46) | `+551.19 µs` (`+46.35%`) |
+| Bulk **7,040 MiB** `0x17` AppData (~5.58s/run) | 1347.84 MB/s (IQR 99.58) | **1262.72 MB/s** (IQR 80.09) | `-6.32%` (shared-vCPU variance), `30.00 ms` probe CPU (~0.54% of 1 core), **`1,351,706` `hotpath_skipped`** |
+| Sustained 1,000-conn `VmRSS` / `VmHWM` | — | **13.0 MiB → 25.1 MiB peak** | `13,352 kB → 25,712 kB`, `6,000` TLS + `2,000` DER, `drops(l1=0, l2=0)` |
+| 4-Thread 5s burst QPS (2 vCPU) | 1718.49 QPS (IQR 62.69) | **1353.04 QPS** (IQR 43.12) | **`-365.45 QPS` (`-21.27%`)**, `6,767` conns, `drops(l1=0, l2=0)`, `fail_closed=0` |
 
-> **Honest Burst Overhead Note**: Under synthetic maximum-rate back-to-back handshakes on a 2 vCPU node (both client and server instrumented in-process), Layer-2 OpenSSL `uprobe`/`uretprobe` traps reduce peak burst handshake QPS by `-19.75%` (`-326.11 QPS`). Post-handshake `0x17` bulk data transfer incurs near-zero CPU overhead (`30.00 ms` over `6.68 s`, `~0.45%` of 1 core). For extreme handshake-rate workloads where Layer-1 KEX visibility alone suffices, `--no-uprobes` eliminates uprobe trap cost.
+> **Honest Burst Overhead Note**: Under synthetic maximum-rate back-to-back handshakes on a 2 vCPU node (both client and server instrumented in-process), Layer-2 OpenSSL `uprobe`/`uretprobe` traps reduce peak burst handshake QPS by `-21.27%` (`-365.45 QPS`). Post-handshake `0x17` bulk data transfer incurs near-zero probe CPU overhead (`30.00 ms` over `5.58 s`, `~0.54%` of 1 core). For extreme handshake-rate workloads where Layer-1 KEX visibility alone suffices, `--no-uprobes` eliminates uprobe trap cost.
 
 ---
 

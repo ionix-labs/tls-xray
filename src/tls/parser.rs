@@ -291,31 +291,49 @@ pub fn parse_client_hello(body: &[u8]) -> Result<ParsedClientHello, TlsParseErro
     })
 }
 
-/// Panic-free, zero-plaintext parser for RFC 9849 §5.1 `ECHClientHello` (`0xFE0D`).
+/// Strictly zero-copy, zero-allocation length-prefix validation and cursor advance.
 ///
-/// Validates wire structure without storing `enc` or `payload`, without decrypting ECH,
-/// and without inferring `ech_accepted`:
+/// Reads a 2-byte big-endian length prefix at `buf[*off..*off + 2]`, validates
+/// `*off + 2 + len <= buf.len()` via `checked_add`, advances `*off` past the payload
+/// without constructing any `Vec` or copying/retaining payload bytes, and returns `len`.
+#[inline]
+fn skip_vec_u16(buf: &[u8], off: &mut usize) -> Option<usize> {
+    let hdr_end = off.checked_add(2)?;
+    let hdr = buf.get(*off..hdr_end)?;
+    let len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
+    let end = hdr_end.checked_add(len)?;
+    if end > buf.len() {
+        return None;
+    }
+    *off = end;
+    Some(len)
+}
+
+/// Panic-free, strictly zero-copy, zero-plaintext parser for RFC 9849 §5.1 `ECHClientHello` (`0xFE0D`).
+///
+/// Validates wire structure via offset arithmetic (`skip_vec_u16`) without allocating any `Vec`,
+/// without copying or storing `enc` or `payload` bytes, without decrypting ECH, and without
+/// inferring `ech_accepted`:
 /// - `outer(0)`: 4B `cipher_suite` + 1B `config_id` + `enc<0..>` + `payload<1..>`, exact length.
 /// - `inner(1)`: exactly 0 trailing bytes.
-/// - Any other type, truncation, empty outer payload, or trailing garbage fails closed (`None`).
+/// - Any other type, truncation, length overflow, empty outer payload, or trailing garbage fails closed (`None`).
 pub fn parse_ech_extension(data: &[u8]) -> Option<(bool, Option<u8>)> {
-    let mut cur = Cursor::new(data);
-    let ech_type = cur.read_u8().ok()?;
+    let &ech_type = data.first()?;
     match ech_type {
         0 => {
-            // outer(0): HpkeSymmetricCipherSuite (2B kdf_id + 2B aead_id) + 1B config_id
-            cur.skip(4).ok()?;
-            let config_id = cur.read_u8().ok()?;
-            let _enc = cur.read_vec_u16().ok()?;
-            let payload = cur.read_vec_u16().ok()?;
-            if payload.is_empty() || cur.remaining() != 0 {
+            // outer(0): 1B type + 4B HpkeSymmetricCipherSuite (2B kdf_id + 2B aead_id) + 1B config_id
+            let &config_id = data.get(5)?;
+            let mut off: usize = 6;
+            let _enc_len = skip_vec_u16(data, &mut off)?;
+            let payload_len = skip_vec_u16(data, &mut off)?;
+            if payload_len == 0 || off != data.len() {
                 return None;
             }
             Some((true, Some(config_id)))
         }
         1 => {
             // inner(1): zero trailing bytes
-            if cur.remaining() != 0 {
+            if data.len() != 1 {
                 return None;
             }
             Some((true, None))

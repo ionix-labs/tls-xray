@@ -6921,21 +6921,78 @@ fn test_ech_rfc9849_parser_cli_cbom_and_metrics() {
     // Fail-closed negatives:
     assert_eq!(parse_ech_extension(&[]), None); // empty
     assert_eq!(parse_ech_extension(&[0x02]), None); // unknown ech_type
+    assert_eq!(
+        parse_ech_extension(&[0xFF, 0x00, 0x01, 0x00, 0x01, 0x01]),
+        None
+    ); // invalid type
     assert_eq!(parse_ech_extension(&[0x01, 0x00]), None); // inner with trailing byte
-                                                          // outer with empty payload (< 1)
+                                                          // Too-short outer (< 5B after type byte: missing cipher_suite or config_id)
+    for short_len in 1..=5 {
+        assert_eq!(
+            parse_ech_extension(&outer_valid[..short_len]),
+            None,
+            "outer truncated to {short_len} bytes must fail closed"
+        );
+    }
+    // Truncated enc length prefix (only 1 byte of 2-byte length)
+    assert_eq!(
+        parse_ech_extension(&[0x00, 0x00, 0x01, 0x00, 0x01, 0x2A, 0x00]),
+        None
+    );
+    // Truncated enc body (declares 32B enc, provides only 10B)
+    let mut trunc_enc = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x2A];
+    trunc_enc.extend_from_slice(&32u16.to_be_bytes());
+    trunc_enc.extend_from_slice(&[0xEEu8; 10]);
+    assert_eq!(parse_ech_extension(&trunc_enc), None);
+    // Truncated enc with huge declared length (u16::MAX overflow / out-of-bounds check)
+    let mut huge_enc = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x2A];
+    huge_enc.extend_from_slice(&u16::MAX.to_be_bytes());
+    huge_enc.extend_from_slice(&[0xEEu8; 4]);
+    assert_eq!(parse_ech_extension(&huge_enc), None);
+    // Missing / truncated payload length prefix after valid enc
+    let mut missing_payload_hdr = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x2A, 0x00, 0x00];
+    assert_eq!(parse_ech_extension(&missing_payload_hdr), None);
+    missing_payload_hdr.push(0x00); // only 1 byte of 2-byte payload length
+    assert_eq!(parse_ech_extension(&missing_payload_hdr), None);
+    // outer with empty payload (< 1)
     assert_eq!(
         parse_ech_extension(&[0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00]),
         None
     );
-    // outer with extra trailing garbage byte
-    let mut outer_trailing = outer_valid.clone();
-    outer_trailing.push(0x99);
-    assert_eq!(parse_ech_extension(&outer_trailing), None);
-    // truncated outer
+    // Truncated payload body (declares 16B payload, provides 15B or 0B)
     assert_eq!(
         parse_ech_extension(&outer_valid[..outer_valid.len() - 1]),
         None
     );
+    let mut trunc_payload_zero = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x2A, 0x00, 0x00];
+    trunc_payload_zero.extend_from_slice(&16u16.to_be_bytes());
+    assert_eq!(parse_ech_extension(&trunc_payload_zero), None);
+    // outer with extra trailing garbage byte
+    let mut outer_trailing = outer_valid.clone();
+    outer_trailing.push(0x99);
+    assert_eq!(parse_ech_extension(&outer_trailing), None);
+
+    // Static source-level guard: `parse_ech_extension` must remain strictly zero-copy / zero-alloc
+    // (must never invoke `read_vec_u16`, `to_vec`, `Vec::`, or `vec!`).
+    let parser_src = include_str!("../src/tls/parser.rs");
+    let fn_start = parser_src
+        .find("pub fn parse_ech_extension(")
+        .expect("locate parse_ech_extension in src/tls/parser.rs");
+    let fn_tail = &parser_src[fn_start..];
+    let fn_end = fn_tail
+        .find("\nfn parse_sni_extension(")
+        .expect("locate end of parse_ech_extension in src/tls/parser.rs");
+    let ech_fn_body = &fn_tail[..fn_end];
+    assert!(
+        ech_fn_body.contains("skip_vec_u16"),
+        "parse_ech_extension must use zero-copy skip_vec_u16"
+    );
+    for forbidden in ["read_vec_u16", "to_vec", "Vec::", "vec!["] {
+        assert!(
+            !ech_fn_body.contains(forbidden),
+            "parse_ech_extension must not call `{forbidden}` (zero-plaintext / zero-alloc invariant)"
+        );
+    }
 
     // End-to-end ClientHello + ServerHello + cookie-bound leaf cert with outer SNI != leaf CN
     let mut ch_body = build_client_hello_body(
