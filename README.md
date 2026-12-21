@@ -1,5 +1,9 @@
 # tls-xray
 
+[![CI](https://github.com/ionix-labs/tls-xray/actions/workflows/ci.yml/badge.svg)](https://github.com/ionix-labs/tls-xray/actions/workflows/ci.yml)
+[![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0%20OR%20MIT-blue.svg)](LICENSE-APACHE)
+[![BPF License: Dual BSD/GPL](https://img.shields.io/badge/eBPF%20Kernel-Dual%20BSD%2FGPL-green.svg)](bpf/tls_xray.bpf.c)
+
 > **Zero-plaintext, least-privilege cloud-native runtime TLS, QUIC/HTTP3, ECH (RFC 9849), CA/B Forum SC-081v3, and Post-Quantum Cryptography (PQC) eBPF observability engine.**
 >
 > **Not to be confused with `eurecom-s3/x-ray-tls`**: `eurecom-s3/x-ray-tls` is an academic memory-forensics/decryption tool that extracts TLS session keys from process memory. **`tls-xray` is strictly zero-plaintext and read-only** — it **never** hooks `SSL_read` / `SSL_write` / `SSL_peek`, **never** extracts session keys or decrypts application traffic or ECH payloads, and observes only cleartext handshake metadata and public X.509 DER certificates.
@@ -100,8 +104,19 @@ podman run --rm --security-opt seccomp=unconfined \
   --pid=host --network=host --read-only --memory=128m \
   --tmpfs /var/run/tls-xray:rw,size=16m \
   -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro \
-  ghcr.io/tls-xray/tls-xray:v0.4.0 scan --metrics-addr 0.0.0.0:9464 --cbom /var/run/tls-xray/cbom.json --cbom-spec 1.7
+  ghcr.io/ionix-labs/tls-xray:v0.4.0 scan --metrics-addr 0.0.0.0:9464 --cbom /var/run/tls-xray/cbom.json --cbom-spec 1.7
 ```
+
+---
+
+## Documentation & Community
+
+- **Architecture & Decisions**: [docs/ARCHITECTURE_ADR.md](docs/ARCHITECTURE_ADR.md)
+- **Specification & Verified Boundaries**: [docs/SPEC.md](docs/SPEC.md)
+- **Top 50 Official Container Images PQC & SC-081v3 Report**: [reports/TOP50_CONTAINER_PQC_SC081_REPORT.md](reports/TOP50_CONTAINER_PQC_SC081_REPORT.md)
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
+- **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Security Policy**: [SECURITY.md](SECURITY.md)
 
 ---
 
@@ -117,3 +132,10 @@ sudo ROUNDS=5 bash bench/run_benchmark.sh bench/results_el9.json
 sudo python3 scripts/scan_top50_images.py
 python3 scripts/generate_top50_report.py
 ```
+
+---
+
+## License
+
+- **Userspace Rust code (`src/`, `tests/`, `scripts/`, `deploy/`, `bench/`)**: Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+- **Kernel eBPF C code (`bpf/`)**: Dual-licensed under [BSD-2-Clause](LICENSE-BSD-2-Clause) or GPL-2.0 (`SPDX-License-Identifier: Dual BSD/GPL`), required for compatibility with Linux kernel eBPF GPL helpers.

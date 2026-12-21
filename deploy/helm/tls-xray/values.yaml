@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/tls-xray/tls-xray
+  repository: ghcr.io/ionix-labs/tls-xray
   # Defaults to "v<Chart.AppVersion>" when empty.
   tag: ""
   pullPolicy: IfNotPresent

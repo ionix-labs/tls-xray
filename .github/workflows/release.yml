@@ -72,6 +72,7 @@ jobs:
           cp target/release/tls-xray "${STAGE_DIR}/tls-xray"
           chmod +x "${STAGE_DIR}/tls-xray"
           cp README.md "${STAGE_DIR}/README.md"
+          cp LICENSE-APACHE LICENSE-MIT LICENSE-BSD-2-Clause "${STAGE_DIR}/"
           cp deploy/daemonset.yaml "${STAGE_DIR}/deploy/daemonset.yaml"
           cp deploy/grafana-dashboard.json "${STAGE_DIR}/deploy/grafana-dashboard.json"
           cp -r deploy/helm "${STAGE_DIR}/deploy/helm"

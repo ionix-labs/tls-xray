@@ -1,0 +1,63 @@
+# Changelog
+
+All notable changes to `tls-xray` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.4.0] - 2026-12-21
+
+### Added
+
+- **CycloneDX 1.7 (ECMA-424 2nd Edition) Dual-Version CBOM**:
+  - Added `--cbom-spec 1.6|1.7` CLI flag (default `1.6` for backwards compatibility) and `cbom.specVersion` Helm value.
+  - Strictly isolated 1.6 and 1.7 serialization schemas: 1.7 emits typed `relatedCryptographicAssets` and official closed-set `ellipticCurve` / `algorithmFamily` values with zero deprecated 1.6 keys.
+  - Bundled official OWASP CycloneDX 1.7 JSON Schema suite (`tests/fixtures/cyclonedx-1.7/`) with positive and negative tamper tests under `FormatChecker`.
+- **RFC 9849 Encrypted Client Hello (ECH, `0xFE0D`)**:
+  - Zero-copy, zero-allocation outer ECH extension parsing (`skip_vec_u16`) preserving the zero-plaintext boundary.
+  - `Correlator` single-ECH orphan matching with concurrent-ECH fail-closed protection.
+  - CLI `[ECH]` tagging, CBOM properties, low-cardinality `tls_xray_ech_offered` Prometheus gauge, and Grafana Dashboard Panel 10.
+- **Expanded Post-Quantum Cryptography (PQC) Registries**:
+  - Registered all 18 RFC 10073 Composite ML-DSA X.509 OIDs (`1.3.6.1.5.5.7.6.37`–`.54`).
+  - Registered all 12 IANA-assigned SLH-DSA TLS `SignatureScheme` codepoints (`0x0911`–`0x091C`) and `EXT_SIGNATURE_ALGORITHMS_CERT` (`0x0032`).
+- **OpenSSL 4.0 Preparation**:
+  - Extended uprobe discovery for `libssl.so.4` / `libcrypto.so.4`, multi-distro `SYS_DIRS`, and `@@OPENSSL_4.0.0` versioned symbols.
+- **Open-Source Release Polish**:
+  - Added `LICENSE-APACHE`, `LICENSE-MIT`, `LICENSE-BSD-2-Clause`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and international English engineering docs (`docs/ARCHITECTURE_ADR.md`, `docs/SPEC.md`).
+  - Updated repository, Helm Chart, DaemonSet, and GHCR container coordinates to `ionix-labs/tls-xray`.
+
+### Fixed
+
+- **Clang 14 BPF Verifier `-E2BIG` on `on_go_x509_parse_cert`**: Refactored `tls_xray_der_is_self_signed` into 4 pure-scalar global `__noinline` BPF subprograms (`tls_xray_der_read_tl`, `tls_xray_der_cmp8`, `tls_xray_der_dn_equal`, `tls_xray_der_is_self_signed`), reducing verified instructions from `1,000,001` (`-E2BIG`) down to `1,756`–`1,955` across Clang 14.0.0, Clang 14.0.6, and Clang 23.1.3.
+- **Non-Privileged Container Seccomp `perf_event_open` `-EPERM`**: Added `seccompProfile: { type: Unconfined }` to `deploy/daemonset.yaml` and Helm Chart while maintaining `privileged: false` and zero `CAP_SYS_ADMIN`.
+- **CI & Formatting Enforcement**: Added `cargo fmt --all -- --check` across CI (`x86_64` and `aarch64`) and Release workflows; tightened `verify_security_gates.py` with unified `_is_go_identifier()` and DaemonSet image version verification.
+
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- **Production Packaging & Observability**:
+  - Multi-stage, multi-architecture `Dockerfile` (`linux/amd64`, `linux/arm64`), Kubernetes `DaemonSet`, Helm Chart (`deploy/helm/tls-xray/`), Prometheus `/metrics` & `/healthz` server, and Grafana dashboard (`deploy/grafana-dashboard.json`).
+  - Multi-round A/B EL9 benchmark harness (`bench/tls_bench_harness.c`, `bench/run_benchmark.sh`, `bench/results_el9.json`).
+  - Top 50 official container image PQC & SC-081v3 empirical study (`reports/TOP50_CONTAINER_PQC_SC081_REPORT.md`).
+  - Official OWASP CycloneDX 1.6 JSON Schema validation suite (`tests/fixtures/cyclonedx-1.6/`).
+
+### Security & Hardening
+
+- Hardened Layer-1 kernel state machine with `bpf_spin_lock`, monotonic `STATE_DONE` invariant, TCP `MSG_TRUNC` rejection, TCP stream-start validation, per-CPU `in_use` CAS preemption guard, and fail-closed LRU eviction handling.
+- Hardened QUIC RFC 9001/9369 correlator against unauthenticated Initial DoS, Retry CID flooding, `NEW_TOKEN` hijacking, and 0-byte SCID concurrency races.
+- Added bounded `UprobeLinkRegistry` (256-inode cap with eviction), OpenSSL `SSL_clear` hook, and `scripts/verify_security_gates.py` automated zero-plaintext / zero-Go-uretprobe CI gate.
+
+## [0.2.0] - 2026-12-19
+
+### Added
+
+- QUIC v1/v2 (RFC 9001 / RFC 9369) header protection removal and Initial AEAD decryption for HTTP/3 ClientHello & ServerHello visibility.
+- Go stripped binary `.gopclntab` symbol discovery and entry-only `uprobe` on `crypto/x509.ParseCertificate` with dual-bucket self-signed CA budget.
+- Cgroup v2 container ID resolution, SC-081v3 short-lived certificate compliance evaluation (200d / 100d / 47d milestones), and CycloneDX 1.6 CBOM generation.
+
+## [0.1.0] - 2026-12-18
+
+### Added
+
+- Initial eBPF CO-RE (`libbpf-rs`) Layer-1 TCP handshake observer and Layer-2A OpenSSL/BoringSSL uprobe metadata engine.
+- TLS 1.2/1.3 record reassembly, PQC hybrid key-exchange (`X25519MLKEM768` `0x11EC`, `SecP256r1MLKEM768` `0x11EB`, `SecP384r1MLKEM1024` `0x11ED`) and HelloRetryRequest (HRR) downgrade detection.

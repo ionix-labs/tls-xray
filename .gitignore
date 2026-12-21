@@ -1,20 +1,30 @@
-# Personal AI Brain OS — Project Standard .gitignore
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local secrets & private keys (never commit)
 .env
 .env.*
-!.env.example
 *.pem
 *.key
 *.secret.*
+
+# Local scratch & editor/agent tooling
 scratch/
 data/
 !reports/data/
 !reports/data/top50_results.json
-.agents/skills/
-.claude/skills/
+.agents/
+.claude/
+.vscode/
+.idea/
+
+# Python caches
 __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+
+# OS metadata
 .DS_Store
 Thumbs.db
-target/
