@@ -11,7 +11,7 @@
 
 `tls-xray` is a single-binary Rust + CO-RE eBPF read-only probe (`v0.5.0`) that inspects live TLS 1.2/1.3, QUIC/HTTP3 (RFC 9001/9369), Encrypted Client Hello (RFC 9849), OpenSSL 1.1/3.x/4.0, BoringSSL, AWS-LC, GnuTLS, and stripped Go 1.18–1.25+ X.509 certificates across host processes and containers — without decrypting application traffic, without hooking `SSL_read`/`SSL_write`/`SSL_peek` or `gnutls_record_*`, without attaching unsafe `uretprobe`s to Go binaries, and without fragile OpenSSL struct offsets.
 
-![tls-xray v0.4.0 live zero-plaintext eBPF scan](docs/assets/demo-scan.svg)
+![tls-xray v0.5.0 live zero-plaintext eBPF scan](docs/assets/demo-scan.svg)
 
 ### Try It in 30 Seconds (Read-Only Audit, No Cluster Changes)
 
@@ -69,7 +69,7 @@ We scanned **50 unmodified official container images** across Base OSes, Languag
 
 ---
 
-## Cloud Performance Benchmark (`v0.4.0`, `5.14.0-763.el9.x86_64`, 2 vCPU Xeon Cascadelake, OpenSSL 3.5.10)
+## Cloud Performance Benchmark (Baseline, `5.14.0-763.el9.x86_64`, 2 vCPU Xeon Cascadelake, OpenSSL 3.5.10)
 
 Reproducible 5-round alternating A/B results from `bench/run_benchmark.sh` + C11 harness `bench/tls_bench_harness.c` (full JSON with median/IQR/std/samples in [bench/results_el9.json](bench/results_el9.json), full TLS 1.3 `X25519MLKEM768` handshakes with `SSL_VERIFY_PEER`):
 
@@ -87,10 +87,22 @@ Reproducible 5-round alternating A/B results from `bench/run_benchmark.sh` + C11
 
 ---
 
+## Empirical Verification Highlights (`v0.5.0`)
+
+- **3-Compiler Dual-Kernel BPF Verifier (28/28 Active Programs, `< 5,000` Insns)**:
+  - **WSL2 `5.15.167.4-microsoft-standard-WSL2` (`Ubuntu clang 14.0.0-1ubuntu1.1`)**: `28/28` loaded (`rc=0`), peak `3,389` insns (`tcp_sendmsg_exit`), `on_go_x509_parse_cert` `1,955` insns, `on_gnutls_x509_crt_import` `2,314` insns.
+  - **Dockerfile Builder (`Debian clang 14.0.6`, verified on EL9 `5.14.0-763.el9`)**: `28/28` loaded (`rc=0`), peak `3,318` insns (`tcp_recvmsg_exit_v515`), `on_go_x509_parse_cert` `1,778` insns, `on_gnutls_x509_crt_import` `2,169` insns.
+  - **EL9 Host (`5.14.0-763.el9.x86_64`, `clang 23.1.3`)**: `28/28` loaded (`rc=0`), peak `4,377` insns (`tcp_sendmsg_exit`), `on_go_x509_parse_cert` `1,756` insns, `on_gnutls_x509_crt_import` `2,167` insns.
+- **Official OpenSSL 4.0.4 Live Auto-Discovery & PQC Proof (Without `--lib`)**: Automatically discovered `/opt/openssl-4.0/lib64/libssl.so.4` and `libcrypto.so.4` on EL9 and captured live TLS 1.3 `X25519MLKEM768` (`0x11EC`, `PeerD2i`, `cert_verify_ret=1`) and `curveSM2MLKEM768` (`0x11EE`, `PeerD2i`, `cert_verify_ret=1`, CycloneDX 1.7 `alg:kem:curvesm2mlkem768` with `algorithmFamily="ML-KEM"`, 0 schema errors, `CANARY_LEAKS=0`, `appdata_0x17_done > 0`).
+- **Real GnuTLS 3.8.10 (`libgnutls.so.30`) Live Proof**: Captured trusted CA-signed (`cert_source="GnuTlsX509"`, `cert_verify_ret=1`) and untrusted self-signed (`cert_source="GnuTlsX509"`, `cert_verify_ret=0`) `gnutls-cli` handshakes with `CANARY_LEAKS=0` and `drops_l2=0`.
+- **Least-Privilege & Non-Privileged Container Live Smoke (`scripts/ci_live_smoke.sh --strict`)**: Passed across `native`, `least-priv` (`CAP_SYS_ADMIN=0`), and non-privileged Podman `container` (`--read-only`, `--cap-drop=ALL`, `--cap-add=BPF,PERFMON,SYS_PTRACE,DAC_READ_SEARCH`) exercising OpenSSL, stripped Go 1.24+ `X25519MLKEM768`, UDP QUIC v1 Initial with coalesced 1-RTT canary truncation, GnuTLS `gnutls-cli`, and offline CycloneDX 1.6 & 1.7 schema + `citations` validation (`CANARY_LEAKS=0`, `drops(l1=0,l2=0)`, `fail_closed=0`).
+
+---
+
 ## Known Architectural Boundaries
 
-- **OpenSSL 4.0 Live Probe Status**: Discovery whitelists (`libssl.so.4`, `libcrypto.so.4`, `libssl.so.4.0`, `libcrypto.so.4.0`, `libssl-4_0.so.4`), `/opt/openssl-4.0/lib*` system directories, and `@@OPENSSL_4.0.0` ELF symbol-version stripping are implemented and unit-tested, while live uprobe attachment against a compiled OpenSSL 4.0 shared library remains unverified on host/container until an OpenSSL 4.0 runtime is provisioned.
-- **Unassigned IANA PQC Draft Codepoints**: As of `2026-12-21`, `draft-ietf-tls-composite-mldsa-00` (`TBD1`–`TBD16`) and `draft-beck-tls-hybrid-codepoints-00` (`TBD1`–`TBD6`) remain `Unassigned` in IANA registries and are intentionally not hardcoded; RFC 10073 X.509 Composite ML-DSA (18 OIDs) and IANA SLH-DSA TLS `SignatureScheme` (`0x0911`–`0x091C`) are supported alongside `signature_algorithms_cert` (`0x0032`).
+- **OpenSSL 4.0 Live Probe Coverage**: Verified live against official **OpenSSL 4.0.4** (`libssl.so.4`/`libcrypto.so.4` automatic discovery under `/opt/openssl-4.0/lib64`, `@@OPENSSL_4.0.0` symbol-version stripping, `X25519MLKEM768` `0x11EC` & `curveSM2MLKEM768` `0x11EE`); custom installation prefixes outside `SYS_DIRS` are discovered via live `/proc/[pid]/maps` or explicit `--lib`.
+- **Unassigned IANA PQC Draft Codepoints**: As of `2026-12-25`, `draft-ietf-tls-composite-mldsa-00` (`TBD1`–`TBD16`) and `draft-beck-tls-hybrid-codepoints-00` (`TBD1`–`TBD6`) remain `Unassigned` in IANA registries and are intentionally not hardcoded; RFC 10073 X.509 Composite ML-DSA (18 OIDs) and IANA SLH-DSA TLS `SignatureScheme` (`0x0911`–`0x091C`) are supported alongside `signature_algorithms_cert` (`0x0032`).
 - **ECH Concurrent Memory BIO Fallback**: For `sock_cookie != 0` connections, ECH leaf certificates are correlated accurately by kernel socket cookie regardless of outer `public_name` SNI mismatch. For orphan Memory BIO / Go events (`sock_cookie == 0`), ECH fallback activates only when a single empty ECH candidate exists for that PID within `±500 ms`; `>= 2` concurrent ECH handshakes fail closed to prevent cross-connection certificate pollution. ECH payloads are never saved or decrypted, and `ech_accepted` is never inferred.
 
 - **Non-Privileged Container Seccomp Requirement**: `tls-xray` never requires `privileged: true` or `CAP_SYS_ADMIN` — it runs read-only (`readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`) with `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE`, and `CAP_DAC_READ_SEARCH`. However, default OCI/Kubernetes `RuntimeDefault` seccomp profiles block `bpf()` and/or `perf_event_open()` with `-EPERM` when `CAP_SYS_ADMIN` is dropped (empirically verified on Podman 5.8.5 / EL9 `5.14.0-763`, where default seccomp allows `bpf()` via `CAP_BPF` but rejects `perf_event_open()` with `-EPERM`, leaving `0` Layer-2 uprobes attached). `deploy/daemonset.yaml` and the Helm chart therefore set `securityContext.seccompProfile: { type: Unconfined }` by default; clusters enforcing seccomp can switch to a `Localhost` profile that explicitly permits `bpf` and `perf_event_open`.
@@ -130,7 +142,7 @@ podman run --rm --security-opt seccomp=unconfined \
   --pid=host --network=host --read-only --memory=128m \
   --tmpfs /var/run/tls-xray:rw,size=16m \
   -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro \
-  ghcr.io/ionix-labs/tls-xray:v0.4.0 scan --metrics-addr 0.0.0.0:9464 --cbom /var/run/tls-xray/cbom.json --cbom-spec 1.7
+  ghcr.io/ionix-labs/tls-xray:v0.5.0 scan --metrics-addr 0.0.0.0:9464 --cbom /var/run/tls-xray/cbom.json --cbom-spec 1.7
 ```
 
 ---
@@ -152,7 +164,7 @@ podman run --rm --security-opt seccomp=unconfined \
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-python3 scripts/verify_security_gates.py --self-test --static --bpf-elf --version-tag v0.4.0
+python3 scripts/verify_security_gates.py --self-test --static --bpf-elf --hygiene --version-tag v0.5.0
 helm lint deploy/helm/tls-xray && helm template tls-xray deploy/helm/tls-xray >/dev/null
 sudo ROUNDS=5 bash bench/run_benchmark.sh bench/results_el9.json
 sudo python3 scripts/scan_top50_images.py
