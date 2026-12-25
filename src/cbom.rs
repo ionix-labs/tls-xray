@@ -671,6 +671,7 @@ fn cbom17_elliptic_curve(name_or_curve: &str) -> Option<&'static str> {
         "X448" => Some("other/Curve448"),
         "Ed25519" => Some("other/Ed25519"),
         "Ed448" => Some("other/Ed448"),
+        "SM2" | "ECDSA-SM2" => Some("oscaa/SM2"),
         "brainpoolP256r1" | "ECDSA-brainpoolP256r1" => Some("brainpool/brainpoolP256r1"),
         "brainpoolP384r1" | "ECDSA-brainpoolP384r1" => Some("brainpool/brainpoolP384r1"),
         _ => None,
@@ -684,7 +685,9 @@ fn cbom17_kex_algorithm_family(kind: NamedGroupKind, name: &str) -> Option<&'sta
         NamedGroupKind::HybridPqc | NamedGroupKind::PurePqc => Some("ML-KEM"),
         NamedGroupKind::DraftPqc | NamedGroupKind::Unknown => None,
         NamedGroupKind::Classical => {
-            if name.starts_with("ffdhe") {
+            if name == "curveSM2" {
+                Some("SM2")
+            } else if name.starts_with("ffdhe") {
                 Some("FFDH")
             } else if matches!(
                 name,
@@ -704,6 +707,8 @@ fn cbom17_kex_algorithm_family(kind: NamedGroupKind, name: &str) -> Option<&'sta
 fn cbom17_cipher_algorithm_family(name: &str) -> Option<&'static str> {
     if name.starts_with("AES-") {
         Some("AES")
+    } else if name.starts_with("SM4-") {
+        Some("SM4")
     } else if name == "ChaCha20-Poly1305" {
         Some("ChaCha20")
     } else if name == "3DES-EDE-CBC" {
@@ -717,6 +722,7 @@ fn cbom17_cipher_algorithm_family(name: &str) -> Option<&'static str> {
 fn cbom17_hash_algorithm_family(hash_name: &str) -> Option<&'static str> {
     match hash_name {
         "SHA-256" | "SHA-384" | "SHA-512" => Some("SHA-2"),
+        "SM3" => Some("SM3"),
         "SHA-1" => Some("SHA-1"),
         _ => None,
     }
@@ -734,6 +740,8 @@ fn cbom17_sig_or_pubkey_algorithm_family(alg_name: &str) -> Option<&'static str>
         || alg_name.starts_with("Composite-ML-DSA")
     {
         Some("Composite-ML-DSA")
+    } else if alg_name == "SM2" || alg_name == "SM2-SM3" || alg_name == "ECDSA-SM2" {
+        Some("SM2")
     } else if alg_name.starts_with("ECDSA") {
         Some("ECDSA")
     } else if alg_name == "Ed25519" || alg_name == "Ed448" {
@@ -851,7 +859,9 @@ fn register_aead_algorithm(
     // SHA-1 and SHA-256/384 cipher suites) never depend on observation ordering.
     // The weak SHA-1 MAC is represented separately by its `alg:hash:sha-1` component (level 0).
     let canonical_quantum_level = match name {
-        "AES-128-CBC" | "AES-128-GCM" | "AES-128-CCM" | "AES-128-CCM-8" => 1,
+        "AES-128-CBC" | "AES-128-GCM" | "AES-128-CCM" | "AES-128-CCM-8" | "SM4-GCM" | "SM4-CCM" => {
+            1
+        }
         "AES-256-CBC" | "AES-256-GCM" | "ChaCha20-Poly1305" => 5,
         "3DES-EDE-CBC" => 0,
         _ => quantum_level,
@@ -902,6 +912,7 @@ fn register_hash_algorithm(
         "SHA-256" => (Some("256"), 2u8, Some("2.16.840.1.101.3.4.2.1")),
         "SHA-384" => (Some("384"), 4u8, Some("2.16.840.1.101.3.4.2.2")),
         "SHA-512" => (Some("512"), 5u8, Some("2.16.840.1.101.3.4.2.3")),
+        "SM3" => (Some("256"), 2u8, Some("1.2.156.10197.1.401")),
         "SHA-1" => (Some("160"), 0u8, Some("1.3.14.3.2.26")),
         _ => (None, 0u8, None),
     };
@@ -947,6 +958,8 @@ fn ec_curve_for_cert_pubkey(cert: &ParsedCertificate) -> Option<&'static str> {
         "ECDSA-brainpoolP384r1" => Some("brainpoolP384r1"),
         "Ed25519" => Some("Ed25519"),
         "Ed448" => Some("Ed448"),
+        "SM2" | "ECDSA-SM2" => Some("SM2"),
+        _ if cert.pubkey_oid == "1.2.156.10197.1.301" => Some("SM2"),
         _ if cert.pubkey_oid == "1.2.840.10045.2.1" => match cert.pubkey_bits {
             Some(256) => Some("secp256r1"),
             Some(384) => Some("secp384r1"),

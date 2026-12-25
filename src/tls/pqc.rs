@@ -37,13 +37,16 @@ pub struct NamedGroupInfo {
     pub oid: Option<&'static str>,
 }
 
-/// Lookup metadata for RFC 10024 hybrid PQC, pure ML-KEM, legacy draft PQC, and classical groups.
+/// Lookup metadata for RFC 10024 hybrid PQC, OpenSSL 4.0 hybrid groups (`curveSM2MLKEM768`),
+/// pure ML-KEM, legacy draft PQC, RFC 8998 (`curveSM2`), and classical groups.
 ///
-/// Note: As of 2026-12-21, `draft-beck-tls-hybrid-codepoints-00` (`TBD1`–`TBD6`) remains
-/// `Unassigned` in the IANA TLS Supported Groups registry and is intentionally not hardcoded.
+/// Upstream IANA / OpenSSL 4.0 verification date: 2026-12-25.
+/// `draft-beck-tls-hybrid-codepoints-00` (`TBD1`–`TBD6`) and
+/// `draft-ietf-tls-composite-mldsa-00` (`TBD1`–`TBD16`) remain `Unassigned` in the IANA TLS
+/// registries and are intentionally not hardcoded.
 pub const fn lookup_named_group(id: u16) -> Option<NamedGroupInfo> {
     match id {
-        // RFC 10024 Hybrid PQC NamedGroups
+        // RFC 10024 & OpenSSL 4.0 Hybrid PQC NamedGroups
         0x11EC => Some(NamedGroupInfo {
             id,
             name: "X25519MLKEM768",
@@ -71,6 +74,16 @@ pub const fn lookup_named_group(id: u16) -> Option<NamedGroupInfo> {
             nist_quantum_level: 5,
             cbom_primitive: "kem",
             parameter_set_identifier: Some("1024"),
+            curve: None,
+            oid: None,
+        }),
+        0x11EE => Some(NamedGroupInfo {
+            id,
+            name: "curveSM2MLKEM768",
+            kind: NamedGroupKind::HybridPqc,
+            nist_quantum_level: 3,
+            cbom_primitive: "kem",
+            parameter_set_identifier: Some("768"),
             curve: None,
             oid: None,
         }),
@@ -179,6 +192,17 @@ pub const fn lookup_named_group(id: u16) -> Option<NamedGroupInfo> {
             parameter_set_identifier: Some("521"),
             curve: Some("secp521r1"),
             oid: Some("1.3.132.0.35"),
+        }),
+        // RFC 8998 ShangMi SM2 NamedGroup
+        0x0029 => Some(NamedGroupInfo {
+            id,
+            name: "curveSM2",
+            kind: NamedGroupKind::Classical,
+            nist_quantum_level: 0,
+            cbom_primitive: "key-agree",
+            parameter_set_identifier: Some("256"),
+            curve: Some("SM2"),
+            oid: Some("1.2.156.10197.1.301"),
         }),
 
         // Classical Finite Field Diffie-Hellman Groups (RFC 7919)
@@ -335,6 +359,29 @@ pub const fn lookup_cipher_suite(id: u16) -> Option<CipherSuiteInfo> {
             aead: "AES-128-CCM-8",
             mode: Some("ccm"),
             hash: "SHA-256",
+            symmetric_bits: 128,
+            nist_quantum_level: 1,
+            is_tls13: true,
+            is_weak: false,
+        }),
+        // RFC 8998 TLS 1.3 ShangMi Cipher Suites
+        0x00C6 => Some(CipherSuiteInfo {
+            id,
+            name: "TLS_SM4_GCM_SM3",
+            aead: "SM4-GCM",
+            mode: Some("gcm"),
+            hash: "SM3",
+            symmetric_bits: 128,
+            nist_quantum_level: 1,
+            is_tls13: true,
+            is_weak: false,
+        }),
+        0x00C7 => Some(CipherSuiteInfo {
+            id,
+            name: "TLS_SM4_CCM_SM3",
+            aead: "SM4-CCM",
+            mode: Some("ccm"),
+            hash: "SM3",
             symmetric_bits: 128,
             nist_quantum_level: 1,
             is_tls13: true,
@@ -602,11 +649,13 @@ pub struct SignatureSchemeInfo {
     pub oid: Option<&'static str>,
 }
 
-/// Lookup metadata for PQC (ML-DSA-44/65/87, SLH-DSA `0x0911`–`0x091C`) and common classical
-/// TLS `SignatureScheme` codepoints.
+/// Lookup metadata for PQC (ML-DSA-44/65/87, SLH-DSA `0x0911`–`0x091C`), RFC 8998 (`sm2sig_sm3`),
+/// and common classical TLS `SignatureScheme` codepoints.
 ///
-/// Note: As of 2026-12-21, `draft-ietf-tls-composite-mldsa-00` (`TBD1`–`TBD16`) remains
-/// `Unassigned` in the IANA TLS SignatureScheme registry and is intentionally not hardcoded.
+/// Upstream IANA / OpenSSL 4.0 verification date: 2026-12-25.
+/// `draft-ietf-tls-composite-mldsa-00` (`TBD1`–`TBD16`) and
+/// `draft-beck-tls-hybrid-codepoints-00` (`TBD1`–`TBD6`) remain `Unassigned` in the IANA TLS
+/// registries and are intentionally not hardcoded.
 pub const fn lookup_signature_scheme(id: u16) -> Option<SignatureSchemeInfo> {
     match id {
         // NIST FIPS 204 ML-DSA TLS SignatureSchemes (IANA / draft-ietf-tls-mldsa)
@@ -794,6 +843,14 @@ pub const fn lookup_signature_scheme(id: u16) -> Option<SignatureSchemeInfo> {
             is_pqc: false,
             nist_quantum_level: 0,
             oid: Some("1.2.840.113549.1.1.13"),
+        }),
+        // RFC 8998 ShangMi SM2 with SM3 SignatureScheme
+        0x0708 => Some(SignatureSchemeInfo {
+            id,
+            name: "sm2sig_sm3",
+            is_pqc: false,
+            nist_quantum_level: 0,
+            oid: Some("1.2.156.10197.1.501"),
         }),
         _ => None,
     }

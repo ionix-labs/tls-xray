@@ -7577,3 +7577,255 @@ fn test_r4_quic_unauthenticated_client_initial_returns_without_state_pollution()
     assert_eq!(obs[0].sni.as_deref(), Some("r4-quic-clean.example.com"));
     assert_eq!(obs[0].last_seen_ns, 10_000);
 }
+
+// ---------------------------------------------------------------------------
+// v0.5.0 Module 2: OpenSSL 4.0 curveSM2MLKEM768 & RFC 8998 ShangMi Codepoints + CBOM 1.7
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_v050_openssl40_sm2mlkem768_and_rfc8998_codepoints_and_cbom17() {
+    use tls_xray::tls::{is_standardized_pqc_group, lookup_cipher_suite};
+
+    // 1. NamedGroup 0x11EE (4590) curveSM2MLKEM768
+    let sm2_mlkem = lookup_named_group(0x11EE).expect("0x11EE curveSM2MLKEM768 registered");
+    assert_eq!(sm2_mlkem.id, 4590);
+    assert_eq!(sm2_mlkem.name, "curveSM2MLKEM768");
+    assert_eq!(sm2_mlkem.kind, NamedGroupKind::HybridPqc);
+    assert_eq!(sm2_mlkem.nist_quantum_level, 3);
+    assert_eq!(sm2_mlkem.cbom_primitive, "kem");
+    assert_eq!(sm2_mlkem.parameter_set_identifier, Some("768"));
+    assert_eq!(sm2_mlkem.curve, None);
+    assert_eq!(sm2_mlkem.oid, None);
+    assert!(is_standardized_pqc_group(0x11EE));
+
+    // 2. NamedGroup 0x0029 (41) curveSM2 (RFC 8998)
+    let sm2 = lookup_named_group(0x0029).expect("0x0029 curveSM2 registered");
+    assert_eq!(sm2.id, 41);
+    assert_eq!(sm2.name, "curveSM2");
+    assert_eq!(sm2.kind, NamedGroupKind::Classical);
+    assert_eq!(sm2.nist_quantum_level, 0);
+    assert_eq!(sm2.cbom_primitive, "key-agree");
+    assert_eq!(sm2.parameter_set_identifier, Some("256"));
+    assert_eq!(sm2.curve, Some("SM2"));
+    assert_eq!(sm2.oid, Some("1.2.156.10197.1.301"));
+    assert!(!is_standardized_pqc_group(0x0029));
+
+    // 3. CipherSuites 0x00C6 TLS_SM4_GCM_SM3 and 0x00C7 TLS_SM4_CCM_SM3
+    let sm4_gcm = lookup_cipher_suite(0x00C6).expect("0x00C6 TLS_SM4_GCM_SM3 registered");
+    assert_eq!(sm4_gcm.name, "TLS_SM4_GCM_SM3");
+    assert_eq!(sm4_gcm.aead, "SM4-GCM");
+    assert_eq!(sm4_gcm.mode, Some("gcm"));
+    assert_eq!(sm4_gcm.hash, "SM3");
+    assert_eq!(sm4_gcm.symmetric_bits, 128);
+    assert_eq!(sm4_gcm.nist_quantum_level, 1);
+    assert!(sm4_gcm.is_tls13);
+    assert!(!sm4_gcm.is_weak);
+
+    let sm4_ccm = lookup_cipher_suite(0x00C7).expect("0x00C7 TLS_SM4_CCM_SM3 registered");
+    assert_eq!(sm4_ccm.name, "TLS_SM4_CCM_SM3");
+    assert_eq!(sm4_ccm.aead, "SM4-CCM");
+    assert_eq!(sm4_ccm.mode, Some("ccm"));
+    assert_eq!(sm4_ccm.hash, "SM3");
+    assert_eq!(sm4_ccm.symmetric_bits, 128);
+    assert_eq!(sm4_ccm.nist_quantum_level, 1);
+    assert!(sm4_ccm.is_tls13);
+    assert!(!sm4_ccm.is_weak);
+
+    // 4. SignatureScheme 0x0708 sm2sig_sm3
+    let sm2_sig = lookup_signature_scheme(0x0708).expect("0x0708 sm2sig_sm3 registered");
+    assert_eq!(sm2_sig.name, "sm2sig_sm3");
+    assert!(!sm2_sig.is_pqc);
+    assert_eq!(sm2_sig.nist_quantum_level, 0);
+    assert_eq!(sm2_sig.oid, Some("1.2.156.10197.1.501"));
+    assert!(!is_pqc_signature_scheme(0x0708));
+
+    // 5. X.509 OIDs: SM2-SM3 & SM2
+    let oid_sig = lookup_algorithm_oid("1.2.156.10197.1.501").expect("SM2-SM3 OID");
+    assert_eq!(oid_sig.name, "SM2-SM3");
+    assert!(!oid_sig.is_pqc);
+    assert!(!oid_sig.is_weak);
+    assert_eq!(oid_sig.nist_quantum_level, 0);
+
+    let oid_pk = lookup_algorithm_oid("1.2.156.10197.1.301").expect("SM2 pubkey OID");
+    assert_eq!(oid_pk.name, "SM2");
+    assert_eq!(oid_pk.default_bits, Some(256));
+    assert!(!oid_pk.is_pqc);
+
+    // 6. Silent downgrade check: client offers curveSM2MLKEM768 (0x11EE), server selects curveSM2 (0x0029)
+    let dg = analyze_pqc_downgrade(
+        Some(TLS_VERSION_1_3),
+        &[0x11EE, 0x0029],
+        &[0x11EE],
+        Some(0x0029),
+    );
+    assert!(dg.client_offered_rfc10024_pqc);
+    assert!(dg.pqc_downgrade);
+
+    // 7. CycloneDX 1.6 and 1.7 strict schema & exact CBOM 1.7 property mappings
+    let now = Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap();
+    let nb = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let na = nb + Duration::days(30);
+    let mut sm2_cert = synthetic_cert(nb, na, false, "1.2.156.10197.1.501");
+    sm2_cert.sha256_fingerprint =
+        "5555555555555555555555555555555555555555555555555555555555555555".to_string();
+    sm2_cert.subject_cn = Some("sm2.example.com".to_string());
+    sm2_cert.pubkey_oid = "1.2.156.10197.1.301".to_string();
+    sm2_cert.pubkey_alg_name = "SM2".to_string();
+    sm2_cert.pubkey_bits = Some(256);
+
+    let obs_hybrid = TlsCryptoObservation {
+        sock_cookie: 0x5001,
+        transport: Transport::Tcp,
+        pid: 5001,
+        comm: "openssl".to_string(),
+        cgroup_id: 1,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+        src_port: 45001,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+        dst_port: 443,
+        first_seen_ns: 1_000,
+        last_seen_ns: 2_000,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("sm2-mlkem.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x00C6),
+        offered_groups: vec![0x11EE, 0x0029],
+        key_share_groups: vec![0x11EE],
+        offered_signature_algorithms: vec![0x0708],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EE),
+        ech_offered: false,
+        ech_config_id: None,
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        sc081: Some(evaluate_sc081(&sm2_cert, CertSource::PeerD2i, 0, now)),
+        leaf_cert: Some(sm2_cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        risk_level: RiskLevel::MediumHybridPartial,
+        risk_reasons: vec![],
+    };
+
+    let obs_classical = TlsCryptoObservation {
+        sock_cookie: 0x5002,
+        cipher_suite: Some(0x00C7),
+        negotiated_group: Some(0x0029),
+        pqc_downgrade: true,
+        leaf_cert: None,
+        sc081: None,
+        cert_source: None,
+        chain_len: 0,
+        cert_verify_ret: None,
+        risk_level: RiskLevel::HighPqcVulnerable,
+        ..obs_hybrid.clone()
+    };
+
+    let all = vec![obs_hybrid, obs_classical];
+
+    let json16 = export_cbom_json_with_spec(&all, CbomSpecVersion::V1_6).unwrap();
+    let root16: Value = serde_json::from_str(&json16).unwrap();
+    validate_official_cyclonedx_16_cbom(&root16);
+
+    let json17 = export_cbom_json_with_spec(&all, CbomSpecVersion::V1_7).unwrap();
+    let root17: Value = serde_json::from_str(&json17).unwrap();
+    validate_official_cyclonedx_17_cbom(&root17);
+
+    let comps = root17["components"].as_array().unwrap();
+    let find_comp = |r: &str| {
+        comps
+            .iter()
+            .find(|c| c["bom-ref"] == r)
+            .unwrap_or_else(|| panic!("missing CBOM 1.7 component {r}"))
+    };
+
+    // curveSM2MLKEM768 -> algorithmFamily="ML-KEM", ellipticCurve=None
+    let c_mlkem = find_comp("alg:kem:curvesm2mlkem768");
+    assert_eq!(
+        c_mlkem["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "ML-KEM"
+    );
+    assert_eq!(
+        c_mlkem["cryptoProperties"]["algorithmProperties"]["parameterSetIdentifier"],
+        "768"
+    );
+    assert_eq!(
+        c_mlkem["cryptoProperties"]["algorithmProperties"]["nistQuantumSecurityLevel"],
+        3
+    );
+    assert!(c_mlkem["cryptoProperties"]["algorithmProperties"]
+        .get("ellipticCurve")
+        .is_none());
+
+    // curveSM2 -> algorithmFamily="SM2", ellipticCurve="oscaa/SM2", OID 1.2.156.10197.1.301
+    let c_sm2_kex = find_comp("alg:key-agree:curvesm2");
+    assert_eq!(
+        c_sm2_kex["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "SM2"
+    );
+    assert_eq!(
+        c_sm2_kex["cryptoProperties"]["algorithmProperties"]["ellipticCurve"],
+        "oscaa/SM2"
+    );
+    assert_eq!(c_sm2_kex["cryptoProperties"]["oid"], "1.2.156.10197.1.301");
+
+    // SM4-GCM & SM4-CCM -> algorithmFamily="SM4", L1
+    for (bom_ref, expected_mode) in [("alg:aead:sm4-gcm", "gcm"), ("alg:aead:sm4-ccm", "ccm")] {
+        let c_sm4 = find_comp(bom_ref);
+        assert_eq!(
+            c_sm4["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+            "SM4"
+        );
+        assert_eq!(
+            c_sm4["cryptoProperties"]["algorithmProperties"]["mode"],
+            expected_mode
+        );
+        assert_eq!(
+            c_sm4["cryptoProperties"]["algorithmProperties"]["nistQuantumSecurityLevel"],
+            1
+        );
+    }
+
+    // SM3 -> algorithmFamily="SM3", L2, param="256", OID 1.2.156.10197.1.401
+    let c_sm3 = find_comp("alg:hash:sm3");
+    assert_eq!(
+        c_sm3["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "SM3"
+    );
+    assert_eq!(
+        c_sm3["cryptoProperties"]["algorithmProperties"]["parameterSetIdentifier"],
+        "256"
+    );
+    assert_eq!(
+        c_sm3["cryptoProperties"]["algorithmProperties"]["nistQuantumSecurityLevel"],
+        2
+    );
+    assert_eq!(c_sm3["cryptoProperties"]["oid"], "1.2.156.10197.1.401");
+
+    // X.509 SM2-SM3 signature & SM2 public key
+    let c_sig = find_comp("alg:signature:sm2-sm3");
+    assert_eq!(
+        c_sig["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "SM2"
+    );
+    assert_eq!(c_sig["cryptoProperties"]["oid"], "1.2.156.10197.1.501");
+
+    let c_pk = find_comp("alg:pubkey:sm2");
+    assert_eq!(
+        c_pk["cryptoProperties"]["algorithmProperties"]["algorithmFamily"],
+        "SM2"
+    );
+    assert_eq!(
+        c_pk["cryptoProperties"]["algorithmProperties"]["ellipticCurve"],
+        "oscaa/SM2"
+    );
+    assert_eq!(
+        c_pk["cryptoProperties"]["algorithmProperties"]["parameterSetIdentifier"],
+        "256"
+    );
+    assert_eq!(c_pk["cryptoProperties"]["oid"], "1.2.156.10197.1.301");
+}

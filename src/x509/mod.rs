@@ -517,6 +517,28 @@ pub fn lookup_algorithm_oid(oid: &str) -> Option<OidAlgorithmMeta> {
             default_bits: None,
         }),
 
+        // RFC 8998 / GM/T 0006 ShangMi SM2 Signature & Public Key OIDs
+        "1.2.156.10197.1.501" => Some(OidAlgorithmMeta {
+            oid: "1.2.156.10197.1.501",
+            name: "SM2-SM3",
+            is_pqc: false,
+            is_weak: false,
+            is_composite: false,
+            nist_quantum_level: 0,
+            parameter_set: Some("256"),
+            default_bits: None,
+        }),
+        "1.2.156.10197.1.301" => Some(OidAlgorithmMeta {
+            oid: "1.2.156.10197.1.301",
+            name: "SM2",
+            is_pqc: false,
+            is_weak: false,
+            is_composite: false,
+            nist_quantum_level: 0,
+            parameter_set: Some("256"),
+            default_bits: Some(256),
+        }),
+
         // Public Key Container OIDs
         "1.2.840.113549.1.1.1" => Some(OidAlgorithmMeta {
             oid: "1.2.840.113549.1.1.1",
@@ -543,12 +565,13 @@ pub fn lookup_algorithm_oid(oid: &str) -> Option<OidAlgorithmMeta> {
     }
 }
 
-/// Lookup elliptic curve name and bit size from ECDSA SPKI parameter OID.
+/// Lookup elliptic curve name and bit size from ECDSA / SM2 SPKI parameter OID.
 fn lookup_ec_curve_oid(oid: &str) -> Option<(&'static str, u32)> {
     match oid {
         "1.2.840.10045.3.1.7" => Some(("P-256", 256)),
         "1.3.132.0.34" => Some(("P-384", 384)),
         "1.3.132.0.35" => Some(("P-521", 521)),
+        "1.2.156.10197.1.301" => Some(("SM2", 256)),
         _ => None,
     }
 }
@@ -731,17 +754,16 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedCertificate, X509Error> {
 
     let (pubkey_alg_name, pubkey_bits, pubkey_is_pqc, pubkey_is_weak, pubkey_quantum_level) =
         if pubkey_oid == "1.2.840.10045.2.1" {
-            // ECDSA public key — resolve curve from parameter OID
+            // ECDSA / SM2 public key — resolve curve from parameter OID
             if let Some((curve_name, curve_bits)) =
                 param_oid.as_deref().and_then(lookup_ec_curve_oid)
             {
-                (
-                    format!("ECDSA-{curve_name}"),
-                    Some(curve_bits),
-                    false,
-                    curve_bits < 256,
-                    0,
-                )
+                let alg_name = if curve_name == "SM2" {
+                    "SM2".to_string()
+                } else {
+                    format!("ECDSA-{curve_name}")
+                };
+                (alg_name, Some(curve_bits), false, curve_bits < 256, 0)
             } else {
                 let bits = parsed_bits;
                 (
