@@ -8868,3 +8868,567 @@ fn test_r2_p1_1_same_device_atomic_hot_swap_and_eviction_invariant() {
         "cross-device overlayfs alias must still resolve to new_primary via preserved canonical_key"
     );
 }
+
+#[test]
+fn test_r3_p1_1_overlayfs_upgrades_never_merge_into_dead_inode() {
+    use tls_xray::probe::discovery::{
+        process_discovery_candidates, CandidateInspection, CanonicalFileKey, DiscoveryCache,
+        DiscoveryCandidate, UprobeLinkRegistry,
+    };
+
+    let ck = CanonicalFileKey {
+        mnt_ns_dev: 4,
+        mnt_ns_ino: 4026532200,
+        logical_path: PathBuf::from("/usr/lib64/libssl.so.3"),
+    };
+
+    // Case 1: stat-first overlayfs upgrade:
+    // existing=(90,101) -> new maps candidate inode=(8,2002), alt=Some((90,202))
+    {
+        let old_primary = (90u64, 101u64);
+        let new_primary = (8u64, 2002u64);
+        let new_alt = (90u64, 202u64);
+        let old_cand = DiscoveryCandidate {
+            path: PathBuf::from("/usr/lib64/libssl.so.3"),
+            fallback_path: None,
+            dev: old_primary.0,
+            ino: old_primary.1,
+            alt_inode: None,
+            canonical_key: Some(ck.clone()),
+            check_go: false,
+            is_system: false,
+        };
+        let new_cand = DiscoveryCandidate {
+            path: PathBuf::from("/proc/200/root/usr/lib64/libssl.so.3"),
+            fallback_path: Some(PathBuf::from("/usr/lib64/libssl.so.3")),
+            dev: new_primary.0,
+            ino: new_primary.1,
+            alt_inode: Some(new_alt),
+            canonical_key: Some(ck.clone()),
+            check_go: false,
+            is_system: false,
+        };
+
+        let mut reg = UprobeLinkRegistry::<u32>::new(16, 3);
+        let mut cache = DiscoveryCache::new();
+
+        let live0: HashSet<(u64, u64)> = [old_primary].into_iter().collect();
+        assert_eq!(
+            process_discovery_candidates(
+                std::slice::from_ref(&old_cand),
+                Some(&live0),
+                &mut reg,
+                &mut cache,
+                false,
+                |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+                |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![1u32]),
+            ),
+            1
+        );
+
+        assert!(
+            !cache.is_known_candidate(&new_cand),
+            "stat-first overlayfs upgrade must NOT merge new (8,2002)+alt(90,202) into (90,101)"
+        );
+        assert_eq!(
+            cache.attached_primary_for_alias(new_primary, Some(new_alt), Some(&ck)),
+            None
+        );
+
+        let live_new: HashSet<(u64, u64)> = [new_primary, new_alt].into_iter().collect();
+        assert_eq!(
+            process_discovery_candidates(
+                std::slice::from_ref(&new_cand),
+                Some(&live_new),
+                &mut reg,
+                &mut cache,
+                false,
+                |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+                |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![2u32]),
+            ),
+            1
+        );
+        assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_primary));
+        assert_eq!(
+            cache.attached_inode_aliases.get(&new_alt),
+            Some(&new_primary)
+        );
+
+        // Two more ticks (total 3 missed rounds for old_primary) -> old_primary evicts cleanly.
+        for _ in 0..2 {
+            assert_eq!(
+                process_discovery_candidates(
+                    std::slice::from_ref(&new_cand),
+                    Some(&live_new),
+                    &mut reg,
+                    &mut cache,
+                    false,
+                    |_| -> CandidateInspection<()> {
+                        panic!("already-attached new_primary must not be re-inspected")
+                    },
+                    |_, _: &()| false,
+                ),
+                0
+            );
+        }
+        assert_eq!(reg.len(), 1);
+        assert!(!reg.contains(&old_primary));
+        assert!(reg.contains(&new_primary));
+        assert!(!cache.attached_inodes.contains(&old_primary));
+        assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_primary));
+        assert_eq!(
+            cache.attached_inode_aliases.get(&new_alt),
+            Some(&new_primary)
+        );
+    }
+
+    // Case 2: maps-first overlayfs upgrade:
+    // existing=(8,1001), alias=(90,101) -> stat scans (90,202)
+    {
+        let old_primary = (8u64, 1001u64);
+        let old_alt = (90u64, 101u64);
+        let new_primary = (90u64, 202u64);
+        let old_cand = DiscoveryCandidate {
+            path: PathBuf::from("/proc/100/root/usr/lib64/libssl.so.3"),
+            fallback_path: Some(PathBuf::from("/usr/lib64/libssl.so.3")),
+            dev: old_primary.0,
+            ino: old_primary.1,
+            alt_inode: Some(old_alt),
+            canonical_key: Some(ck.clone()),
+            check_go: false,
+            is_system: false,
+        };
+        let new_cand = DiscoveryCandidate {
+            path: PathBuf::from("/usr/lib64/libssl.so.3"),
+            fallback_path: None,
+            dev: new_primary.0,
+            ino: new_primary.1,
+            alt_inode: None,
+            canonical_key: Some(ck.clone()),
+            check_go: false,
+            is_system: false,
+        };
+
+        let mut reg = UprobeLinkRegistry::<u32>::new(16, 3);
+        let mut cache = DiscoveryCache::new();
+
+        let live0: HashSet<(u64, u64)> = [old_primary, old_alt].into_iter().collect();
+        assert_eq!(
+            process_discovery_candidates(
+                std::slice::from_ref(&old_cand),
+                Some(&live0),
+                &mut reg,
+                &mut cache,
+                false,
+                |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+                |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![1u32]),
+            ),
+            1
+        );
+
+        assert!(
+            !cache.is_known_candidate(&new_cand),
+            "maps-first overlayfs upgrade must NOT merge stat (90,202) into (8,1001) via alias (90,101)"
+        );
+        assert_eq!(
+            cache.attached_primary_for_alias(new_primary, None, Some(&ck)),
+            None
+        );
+
+        let live_new: HashSet<(u64, u64)> = [new_primary].into_iter().collect();
+        assert_eq!(
+            process_discovery_candidates(
+                std::slice::from_ref(&new_cand),
+                Some(&live_new),
+                &mut reg,
+                &mut cache,
+                false,
+                |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+                |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![2u32]),
+            ),
+            1
+        );
+        assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_primary));
+
+        for _ in 0..2 {
+            assert_eq!(
+                process_discovery_candidates(
+                    std::slice::from_ref(&new_cand),
+                    Some(&live_new),
+                    &mut reg,
+                    &mut cache,
+                    false,
+                    |_| -> CandidateInspection<()> {
+                        panic!("already-attached new_primary must not be re-inspected")
+                    },
+                    |_, _: &()| false,
+                ),
+                0
+            );
+        }
+        assert_eq!(reg.len(), 1);
+        assert!(!reg.contains(&old_primary));
+        assert!(reg.contains(&new_primary));
+        assert!(!cache.attached_inode_aliases.contains_key(&old_alt));
+        assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_primary));
+    }
+
+    // Case 3: lowerdir (dev=7) -> upperdir (dev=8) cross-backing-device copy-up upgrade:
+    // existing=(7,1001), alias=(90,101) -> inode=(8,2002), alt=Some((90,202))
+    {
+        let old_primary = (7u64, 1001u64);
+        let old_alt = (90u64, 101u64);
+        let new_primary = (8u64, 2002u64);
+        let new_alt = (90u64, 202u64);
+        let old_cand = DiscoveryCandidate {
+            path: PathBuf::from("/proc/100/root/usr/lib64/libssl.so.3"),
+            fallback_path: Some(PathBuf::from("/usr/lib64/libssl.so.3")),
+            dev: old_primary.0,
+            ino: old_primary.1,
+            alt_inode: Some(old_alt),
+            canonical_key: Some(ck.clone()),
+            check_go: false,
+            is_system: false,
+        };
+        let new_cand = DiscoveryCandidate {
+            path: PathBuf::from("/proc/200/root/usr/lib64/libssl.so.3"),
+            fallback_path: Some(PathBuf::from("/usr/lib64/libssl.so.3")),
+            dev: new_primary.0,
+            ino: new_primary.1,
+            alt_inode: Some(new_alt),
+            canonical_key: Some(ck.clone()),
+            check_go: false,
+            is_system: false,
+        };
+
+        let mut reg = UprobeLinkRegistry::<u32>::new(16, 3);
+        let mut cache = DiscoveryCache::new();
+
+        let live0: HashSet<(u64, u64)> = [old_primary, old_alt].into_iter().collect();
+        assert_eq!(
+            process_discovery_candidates(
+                std::slice::from_ref(&old_cand),
+                Some(&live0),
+                &mut reg,
+                &mut cache,
+                false,
+                |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+                |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![1u32]),
+            ),
+            1
+        );
+
+        assert!(
+            !cache.is_known_candidate(&new_cand),
+            "lowerdir->upperdir copy-up upgrade must NOT merge (8,2002)+alt(90,202) into (7,1001)+alias(90,101)"
+        );
+        assert_eq!(
+            cache.attached_primary_for_alias(new_primary, Some(new_alt), Some(&ck)),
+            None
+        );
+
+        let live_new: HashSet<(u64, u64)> = [new_primary, new_alt].into_iter().collect();
+        assert_eq!(
+            process_discovery_candidates(
+                std::slice::from_ref(&new_cand),
+                Some(&live_new),
+                &mut reg,
+                &mut cache,
+                false,
+                |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+                |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![2u32]),
+            ),
+            1
+        );
+        assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_primary));
+        assert_eq!(
+            cache.attached_inode_aliases.get(&new_alt),
+            Some(&new_primary)
+        );
+
+        for _ in 0..2 {
+            assert_eq!(
+                process_discovery_candidates(
+                    std::slice::from_ref(&new_cand),
+                    Some(&live_new),
+                    &mut reg,
+                    &mut cache,
+                    false,
+                    |_| -> CandidateInspection<()> {
+                        panic!("already-attached new_primary must not be re-inspected")
+                    },
+                    |_, _: &()| false,
+                ),
+                0
+            );
+        }
+        assert_eq!(reg.len(), 1);
+        assert!(!reg.contains(&old_primary));
+        assert!(reg.contains(&new_primary));
+        assert!(!cache.attached_inode_aliases.contains_key(&old_alt));
+        assert_eq!(
+            cache.attached_inode_aliases.get(&new_alt),
+            Some(&new_primary)
+        );
+        assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_primary));
+    }
+}
+
+#[test]
+fn test_r3_p1_2_cross_device_alias_same_dev_primary_invariant() {
+    use tls_xray::probe::discovery::{
+        process_discovery_candidates, CandidateInspection, CanonicalFileKey, DiscoveryCache,
+        DiscoveryCandidate, UprobeLinkRegistry,
+    };
+
+    let ck = CanonicalFileKey {
+        mnt_ns_dev: 4,
+        mnt_ns_ino: 4026532200,
+        logical_path: PathBuf::from("/usr/lib64/libssl.so.3"),
+    };
+    let old_primary = (8u64, 1001u64);
+    let shared_overlay_alt = (90u64, 101u64);
+    let new_primary = (8u64, 2002u64);
+
+    let old_cand = DiscoveryCandidate {
+        path: PathBuf::from("/proc/100/root/usr/lib64/libssl.so.3"),
+        fallback_path: Some(PathBuf::from("/usr/lib64/libssl.so.3")),
+        dev: old_primary.0,
+        ino: old_primary.1,
+        alt_inode: Some(shared_overlay_alt),
+        canonical_key: Some(ck.clone()),
+        check_go: false,
+        is_system: false,
+    };
+    let new_cand = DiscoveryCandidate {
+        path: PathBuf::from("/proc/200/root/usr/lib64/libssl.so.3"),
+        fallback_path: Some(PathBuf::from("/usr/lib64/libssl.so.3")),
+        dev: new_primary.0,
+        ino: new_primary.1,
+        alt_inode: Some(shared_overlay_alt),
+        canonical_key: Some(ck.clone()),
+        check_go: false,
+        is_system: false,
+    };
+
+    let mut reg = UprobeLinkRegistry::<u32>::new(16, 3);
+    let mut cache = DiscoveryCache::new();
+
+    // Attach old_primary=(8,1001) with cross-device alias (90,101).
+    let live0: HashSet<(u64, u64)> = [old_primary, shared_overlay_alt].into_iter().collect();
+    assert_eq!(
+        process_discovery_candidates(
+            std::slice::from_ref(&old_cand),
+            Some(&live0),
+            &mut reg,
+            &mut cache,
+            false,
+            |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+            |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![1u32]),
+        ),
+        1
+    );
+    assert_eq!(
+        cache.attached_inode_aliases.get(&shared_overlay_alt),
+        Some(&old_primary)
+    );
+
+    // Core R3-P1-2 invariant: new_primary=(8,2002) shares st_dev=8 with old_primary=(8,1001),
+    // so even though shared_overlay_alt=(90,101) is a cross-device alias of old_primary,
+    // ALL three predicates MUST agree that new_primary is NOT known / NOT an alias.
+    assert!(
+        !cache.is_known_cross_device_alias(new_primary, shared_overlay_alt),
+        "is_known_cross_device_alias must reject alias whose primary shares st_dev with new_primary"
+    );
+    assert!(
+        !cache.is_known_candidate(&new_cand),
+        "is_known_candidate must return false for (8,2002)+alt(90,101) when (90,101)->(8,1001)"
+    );
+    assert_eq!(
+        cache.attached_primary_for_alias(new_primary, Some(shared_overlay_alt), Some(&ck)),
+        None,
+        "attached_primary_for_alias must return None for same-dev new_primary"
+    );
+    // Collection filter check mirrors collect_candidates_for_pid_with_seen: must NOT drop (8,2002).
+    let dropped_by_collector = cache.is_known(&new_primary)
+        || cache.is_known_cross_device_alias(new_primary, shared_overlay_alt);
+    assert!(
+        !dropped_by_collector,
+        "candidate collection must not drop (8,2002)"
+    );
+
+    // Cross-device candidate on a DIFFERENT backing dev (7,3003) with alt=(90,101) still deduplicates.
+    assert!(
+        cache.is_known_cross_device_alias((7, 3003), shared_overlay_alt),
+        "cross-device alias whose primary is on a different st_dev must still resolve as known"
+    );
+
+    // Attachment pipeline attaches (8,2002), re-points alias (90,101) -> (8,2002), and evicts dead (8,1001)
+    // cleanly after 3 dead ticks without wiping (90,101) -> (8,2002) or ck -> (8,2002).
+    let live_new: HashSet<(u64, u64)> = [new_primary, shared_overlay_alt].into_iter().collect();
+    assert_eq!(
+        process_discovery_candidates(
+            std::slice::from_ref(&new_cand),
+            Some(&live_new),
+            &mut reg,
+            &mut cache,
+            false,
+            |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+            |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![2u32]),
+        ),
+        1
+    );
+    assert_eq!(
+        cache.attached_inode_aliases.get(&shared_overlay_alt),
+        Some(&new_primary)
+    );
+    assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_primary));
+
+    // Tick 1 evicted BEFORE attach while alias (90,101) still pointed to old_primary;
+    // after new_primary re-points (90,101) -> new_primary, 3 subsequent dead ticks evict old_primary.
+    for _ in 0..3 {
+        assert_eq!(
+            process_discovery_candidates(
+                std::slice::from_ref(&new_cand),
+                Some(&live_new),
+                &mut reg,
+                &mut cache,
+                false,
+                |_| -> CandidateInspection<()> {
+                    panic!("already-attached new_primary must not be re-inspected")
+                },
+                |_, _: &()| false,
+            ),
+            0
+        );
+    }
+    assert_eq!(reg.len(), 1);
+    assert!(!reg.contains(&old_primary));
+    assert!(reg.contains(&new_primary));
+    assert_eq!(
+        cache.attached_inode_aliases.get(&shared_overlay_alt),
+        Some(&new_primary),
+        "evicting old_primary must preserve alias re-pointed to new_primary"
+    );
+    assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_primary));
+}
+
+#[test]
+fn test_r3_p2_1_superseded_system_library_demoted_and_evicted() {
+    use tls_xray::probe::discovery::{
+        process_discovery_candidates, CandidateInspection, CanonicalFileKey, DiscoveryCache,
+        DiscoveryCandidate, UprobeLinkRegistry,
+    };
+
+    let ck = CanonicalFileKey {
+        mnt_ns_dev: 4,
+        mnt_ns_ino: 4026532200,
+        logical_path: PathBuf::from("/usr/lib64/libssl.so.3"),
+    };
+    let old_sys = (8u64, 1001u64);
+    let new_sys = (8u64, 2002u64);
+
+    let old_cand = DiscoveryCandidate {
+        path: PathBuf::from("/usr/lib64/libssl.so.3"),
+        fallback_path: None,
+        dev: old_sys.0,
+        ino: old_sys.1,
+        alt_inode: None,
+        canonical_key: Some(ck.clone()),
+        check_go: false,
+        is_system: true,
+    };
+    let new_cand = DiscoveryCandidate {
+        path: PathBuf::from("/usr/lib64/libssl.so.3"),
+        fallback_path: None,
+        dev: new_sys.0,
+        ino: new_sys.1,
+        alt_inode: None,
+        canonical_key: Some(ck.clone()),
+        check_go: false,
+        is_system: true,
+    };
+
+    let mut reg = UprobeLinkRegistry::<u32>::new(16, 3);
+    let mut cache = DiscoveryCache::new();
+
+    // Attach initial system library (is_system = true).
+    assert_eq!(
+        process_discovery_candidates(
+            std::slice::from_ref(&old_cand),
+            None,
+            &mut reg,
+            &mut cache,
+            false,
+            |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+            |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![1u32]),
+        ),
+        1
+    );
+
+    // While active (not superseded), is_system = true must stay pinned across empty live rounds.
+    let empty_live: HashSet<(u64, u64)> = HashSet::new();
+    for _ in 0..4 {
+        let _ = process_discovery_candidates(
+            &[],
+            Some(&empty_live),
+            &mut reg,
+            &mut cache,
+            false,
+            |_| CandidateInspection::<()>::NoSymbols,
+            |_, _| false,
+        );
+    }
+    assert!(
+        reg.contains(&old_sys),
+        "active system library must remain pinned before upgrade"
+    );
+
+    // Package upgrade installs new_sys at the same canonical_key: old_sys is demoted to is_system=false.
+    assert_eq!(
+        process_discovery_candidates(
+            std::slice::from_ref(&new_cand),
+            None,
+            &mut reg,
+            &mut cache,
+            false,
+            |c| CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system)),
+            |r, &(d, i, ref p, s)| r.insert((d, i), p.clone(), s, vec![2u32]),
+        ),
+        1
+    );
+    assert_eq!(reg.len(), 2);
+    assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_sys));
+
+    // After 2 dead rounds, demoted old_sys is not evicted yet; on the 3rd dead round it evicts cleanly,
+    // while new_sys (is_system = true) remains pinned even with empty live_inodes!
+    for round in 1..=3 {
+        let _ = process_discovery_candidates(
+            &[],
+            Some(&empty_live),
+            &mut reg,
+            &mut cache,
+            false,
+            |_| CandidateInspection::<()>::NoSymbols,
+            |_, _| false,
+        );
+        if round < 3 {
+            assert!(
+                reg.contains(&old_sys),
+                "demoted system library should wait for full 3 missed rounds (round {round})"
+            );
+        }
+    }
+    assert_eq!(reg.len(), 1);
+    assert!(
+        !reg.contains(&old_sys),
+        "demoted superseded system library must evict after 3 dead ticks"
+    );
+    assert!(
+        reg.contains(&new_sys),
+        "newly installed system library must remain pinned"
+    );
+    assert!(!cache.attached_inodes.contains(&old_sys));
+    assert!(cache.attached_inodes.contains(&new_sys));
+    assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_sys));
+}

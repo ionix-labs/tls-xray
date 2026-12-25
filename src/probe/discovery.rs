@@ -333,21 +333,67 @@ impl DiscoveryCache {
             || self.capacity_rejected_inodes.contains(key)
     }
 
+    /// Return `true` only if `alt` is already attached on a different `st_dev` than `primary_inode`
+    /// (directly or via a cross-device alias pointing to a primary on a different `st_dev`).
+    /// Never merges two distinct inodes sharing the same `st_dev`.
+    pub fn is_known_cross_device_alias(&self, primary_inode: (u64, u64), alt: (u64, u64)) -> bool {
+        if alt.0 == primary_inode.0 {
+            return false;
+        }
+        if self.attached_inodes.contains(&alt) {
+            return true;
+        }
+        if let Some(&existing) = self.attached_inode_aliases.get(&alt) {
+            return existing.0 != primary_inode.0;
+        }
+        false
+    }
+
+    /// Shared canonical-key merge guard used by both `is_known_candidate` and
+    /// `attached_primary_for_alias` so they never diverge on overlayfs upgrades:
+    /// 1. Reject same-device primaries (`existing.0 == inode.0`).
+    /// 2. Reject if `alt_inode` shares `existing.0` with a different `st_ino` (`stat`-first upgrade).
+    /// 3. Reject if ANY recorded alias of `existing` shares `st_dev` with `inode` or `alt_inode`
+    ///    with a different `st_ino` (`maps`-first or lowerdir->upperdir copy-up upgrade).
+    fn can_merge_canonical_alias(
+        &self,
+        existing: (u64, u64),
+        inode: (u64, u64),
+        alt_inode: Option<(u64, u64)>,
+    ) -> bool {
+        if existing.0 == inode.0 {
+            return false;
+        }
+        if alt_inode.is_some_and(|alt| alt.0 == existing.0 && alt.1 != existing.1) {
+            return false;
+        }
+        for (&alias, &primary) in &self.attached_inode_aliases {
+            if primary != existing {
+                continue;
+            }
+            if alias.0 == inode.0 && alias.1 != inode.1 {
+                return false;
+            }
+            if alt_inode.is_some_and(|alt| alias.0 == alt.0 && alias.1 != alt.1) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn is_known_candidate(&self, cand: &DiscoveryCandidate) -> bool {
         let primary = (cand.dev, cand.ino);
         if self.is_known(&primary) {
             return true;
         }
         if let Some(alt) = cand.alt_inode {
-            if alt.0 != primary.0 && self.is_known(&alt) {
+            if self.is_known_cross_device_alias(primary, alt) {
                 return true;
             }
         }
         if let Some(ref ck) = cand.canonical_key {
             if let Some(&existing) = self.attached_canonical_keys.get(ck) {
-                // Only treat canonical_key as an alias across different st_dev (overlayfs).
-                // Same st_dev with a different st_ino indicates atomic binary/library replacement.
-                if existing.0 != primary.0 {
+                if self.can_merge_canonical_alias(existing, primary, cand.alt_inode) {
                     return true;
                 }
             }
@@ -361,7 +407,10 @@ impl DiscoveryCache {
         self.attached_inodes.insert(key);
     }
 
-    pub fn mark_attached_candidate(&mut self, cand: &DiscoveryCandidate) {
+    /// Mark a candidate as attached and record any cross-device alias and canonical-key mapping.
+    /// Returns `Some(old_primary)` when `cand.canonical_key` supersedes a different prior primary
+    /// generation so the caller can demote `is_system` on `old_primary` for natural eviction.
+    pub fn mark_attached_candidate(&mut self, cand: &DiscoveryCandidate) -> Option<(u64, u64)> {
         let primary = (cand.dev, cand.ino);
         self.mark_attached(primary);
         if let Some(alt) = cand.alt_inode {
@@ -372,13 +421,20 @@ impl DiscoveryCache {
                 self.attached_inode_aliases.insert(alt, primary);
             }
         }
+        let mut superseded = None;
         if let Some(ref ck) = cand.canonical_key {
-            self.attached_canonical_keys.insert(ck.clone(), primary);
+            if let Some(old_primary) = self.attached_canonical_keys.insert(ck.clone(), primary) {
+                if old_primary != primary {
+                    superseded = Some(old_primary);
+                }
+            }
         }
+        superseded
     }
 
     /// Resolve a cross-device secondary inode alias or canonical path back to its primary attached `(dev, ino)` key.
-    /// Same-device distinct inodes (`primary.0 == inode.0 && primary.1 != inode.1`) are never merged so atomic
+    /// Same-device distinct inodes (`primary.0 == inode.0 && primary.1 != inode.1`) and overlayfs
+    /// upgrades with mismatched `(dev, ino)` across any recorded alias are never merged so atomic
     /// hot-swaps (`mv server.new server` or `apt upgrade libssl3`) attach cleanly and do not keep dead inodes alive.
     pub fn attached_primary_for_alias(
         &self,
@@ -408,7 +464,7 @@ impl DiscoveryCache {
         }
         if let Some(ck) = canonical_key {
             if let Some(&primary) = self.attached_canonical_keys.get(ck) {
-                if primary.0 != inode.0 {
+                if self.can_merge_canonical_alias(primary, inode, alt_inode) {
                     return Some(primary);
                 }
             }
@@ -577,7 +633,9 @@ where
         match inspect(cand) {
             CandidateInspection::Target(target) => {
                 if attach(registry, &target) {
-                    cache.mark_attached_candidate(cand);
+                    if let Some(superseded) = cache.mark_attached_candidate(cand) {
+                        registry.demote_system(&superseded);
+                    }
                     attached_count += 1;
                 } else if !registry.can_attach(&key) {
                     record_capacity_rejection(
@@ -677,6 +735,18 @@ impl<L> UprobeLinkRegistry<L> {
             },
         );
         true
+    }
+
+    /// Demote a superseded system-library generation (`is_system = false`) so it evicts naturally
+    /// after `evict_after_missed` dead rounds instead of permanently consuming a registry slot.
+    pub fn demote_system(&mut self, key: &(u64, u64)) -> bool {
+        if let Some(entry) = self.entries.get_mut(key) {
+            let was_system = entry.is_system;
+            entry.is_system = false;
+            was_system
+        } else {
+            false
+        }
     }
 
     /// Reconcile attached non-system inodes against the set of inodes observed in `/proc/*/maps`.
@@ -1240,7 +1310,7 @@ fn collect_candidates_for_pid_with_seen(
             continue;
         }
         if cache.is_known(&backing_key)
-            || stat_inode.is_some_and(|alt| cache.is_known(&alt))
+            || stat_inode.is_some_and(|alt| cache.is_known_cross_device_alias(backing_key, alt))
             || !batch_seen.insert(backing_key)
         {
             continue;
