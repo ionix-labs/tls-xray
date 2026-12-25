@@ -62,7 +62,7 @@ GO_BPF_URETPROBE_C_RE = re.compile(
     re.DOTALL,
 )
 RS_ATTACH_UPROBE_CALL_RE = re.compile(
-    r"(?P<sep>\.|::)\s*(?P<method>attach_uprobe(?:_with_opts)?)\s*\("
+    r"(?P<sep>\.|::)\s*(?P<method>attach_uprobe(?:_with_opts)?)(?:\s*::\s*<[^()]*>)?\s*\("
 )
 
 
@@ -244,60 +244,160 @@ def _decode_rust_string_body(body: str) -> str:
 DOUBLE_QUOTED_STR_RE = re.compile(r'"((?:\\.|[^"\\])*)"', re.DOTALL)
 
 
-def normalize_c_code(code: str) -> list[str]:
-    """Return anti-obfuscation normalized C views: decoded escapes, folded adjacent strings,
-    collapsed `##`, and expanded simple function-like token-paste macros."""
-    decoded = DOUBLE_QUOTED_STR_RE.sub(
-        lambda m: '"' + _decode_c_string_body(m.group(1)) + '"', code
-    )
-    # Fold adjacent C string literals: "SSL_" "read" -> "SSL_read"
-    folded = decoded
+def _fold_c_adjacent_strings(text: str) -> str:
+    folded = text
     for _ in range(16):
         nxt = re.sub(r'"\s*"', "", folded)
         if nxt == folded:
             break
         folded = nxt
+    return folded
 
+
+def _replace_c_object_macros(text: str, obj_macros: dict[str, str]) -> str:
+    """Substitute object-like C macros outside double-quoted string literals."""
+    if not obj_macros:
+        return text
+    pat = re.compile(
+        r'"(?:\\.|[^"\\])*"|\b('
+        + "|".join(re.escape(k) for k in sorted(obj_macros.keys(), key=len, reverse=True))
+        + r")\b"
+    )
+
+    def _sub(m: re.Match[str]) -> str:
+        ident = m.group(1)
+        if ident is None:
+            return m.group(0)
+        return obj_macros[ident]
+
+    return pat.sub(_sub, text)
+
+
+def _expand_c_func_macros_once(
+    text: str, func_macros: dict[str, tuple[list[str], str]]
+) -> tuple[str, bool]:
+    """Expand one pass of function-like C macro invocations (skipping string literals)."""
+    if not func_macros:
+        return text, False
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    changed = False
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif text[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            ident = text[i:j]
+            if ident in func_macros:
+                k = j
+                while k < n and text[k] in " \t":
+                    k += 1
+                if k < n and text[k] == "(":
+                    arg_str = _extract_balanced_delim(text, k, "(", ")")
+                    if arg_str is not None:
+                        params, body = func_macros[ident]
+                        args = _split_top_level_args(arg_str)
+                        if len(args) == len(params):
+                            inst = body
+                            for pname, aval in zip(params, args):
+                                inst = re.sub(
+                                    rf"\b{re.escape(pname)}\b",
+                                    lambda _m, v=aval.strip(): v,
+                                    inst,
+                                )
+                            inst = re.sub(r"\s*##\s*", "", inst)
+                            inst = _fold_c_adjacent_strings(inst)
+                            out.append(inst)
+                            i = k + len(arg_str) + 2
+                            changed = True
+                            continue
+            out.append(ident)
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), changed
+
+
+def normalize_c_code(code: str) -> list[str]:
+    """Return anti-obfuscation normalized C views: decoded escapes, folded adjacent strings,
+    collapsed `##`, and multi-level expanded object-like & function-like C macros."""
+    decoded = DOUBLE_QUOTED_STR_RE.sub(
+        lambda m: '"' + _decode_c_string_body(m.group(1)) + '"', code
+    )
+    folded = _fold_c_adjacent_strings(decoded)
     pasted = re.sub(r"\s*##\s*", "", folded)
 
-    # Expand simple single-line function-like macros (e.g. `#define P(a,b) a##b` + `P(SSL_, read)`).
-    expanded_fragments: list[str] = []
-    macro_defs: dict[str, tuple[list[str], str]] = {}
-    for m in re.finditer(
-        r"(?m)^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*([^\n]+)$",
-        folded,
-    ):
-        mname = m.group(1)
-        params = [p.strip() for p in m.group(2).split(",") if p.strip()]
-        body = m.group(3).strip()
-        if params and ("##" in body or any(p in body for p in params)):
-            macro_defs[mname] = (params, body)
+    # Parse single-line function-like (`#define M(a,b) ...`) and object-like (`#define M ...`) macros.
+    func_macros: dict[str, tuple[list[str], str]] = {}
+    obj_macros: dict[str, str] = {}
+    for line in folded.splitlines():
+        mf = re.match(
+            r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)\)[ \t]*([^\n]*)$",
+            line,
+        )
+        if mf:
+            mname = mf.group(1)
+            params = [p.strip() for p in mf.group(2).split(",") if p.strip()]
+            body = mf.group(3).strip()
+            if params and body and not re.search(rf"\b{re.escape(mname)}\b", body):
+                func_macros[mname] = (params, body)
+            continue
+        mo = re.match(
+            r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)[ \t]+([^\n]+)$",
+            line,
+        )
+        if mo:
+            mname = mo.group(1)
+            body = mo.group(2).strip()
+            # Keep non-self-referential object macros (skip pure numeric constants to avoid churn).
+            if (
+                body
+                and not re.fullmatch(r"(?:0x[0-9a-fA-F]+|\d+)[uUlL]*", body)
+                and not re.search(rf"\b{re.escape(mname)}\b", body)
+            ):
+                obj_macros[mname] = body
 
-    if macro_defs:
-        non_define_lines = "\n".join(
+    expanded_view: str | None = None
+    if func_macros or obj_macros:
+        non_define = "\n".join(
             line
             for line in folded.splitlines()
             if not re.match(r"^\s*#\s*define\b", line)
         )
-        for mname, (params, body) in macro_defs.items():
-            call_re = re.compile(rf"\b{re.escape(mname)}\s*\(")
-            for cm in call_re.finditer(non_define_lines):
-                arg_str = _extract_balanced_delim(non_define_lines, cm.end() - 1, "(", ")")
-                if arg_str is None:
-                    continue
-                args = _split_top_level_args(arg_str)
-                if len(args) != len(params):
-                    continue
-                inst = body
-                for pname, aval in zip(params, args):
-                    inst = re.sub(rf"\b{re.escape(pname)}\b", aval.strip(), inst)
-                inst = re.sub(r"\s*##\s*", "", inst)
-                inst = re.sub(r'"\s*"', "", inst)
-                expanded_fragments.append(inst)
+        cur = non_define
+        max_len = max(len(folded) * 4, 262_144)
+        for _ in range(8):
+            nxt = _replace_c_object_macros(cur, obj_macros)
+            nxt, f_changed = _expand_c_func_macros_once(nxt, func_macros)
+            nxt = re.sub(r"\s*##\s*", "", nxt)
+            nxt = _fold_c_adjacent_strings(nxt)
+            if len(nxt) > max_len:
+                break
+            if nxt == cur and not f_changed:
+                break
+            cur = nxt
+        if cur != non_define:
+            expanded_view = cur
 
     views = [code, folded, pasted]
-    if expanded_fragments:
-        views.append("\n".join(expanded_fragments))
+    if expanded_view is not None:
+        views.append(expanded_view)
     return views
 
 
@@ -511,6 +611,58 @@ def _extract_allowlisted_prog_field(expr: str) -> str | None:
     return field if field in ALLOWED_BPF_URETPROBE_FUNCS else None
 
 
+def _strip_rust_string_literals(expr: str) -> str:
+    """Replace Rust normal, byte, raw, and char literals with empty placeholders so literal
+    contents (e.g., `"retprobe: false "`) can never spoof Rust AST/struct field checks."""
+    out: list[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        # Raw string literal: r"...", r#"..."#, br#"..."#
+        if ch == "r" or (ch == "b" and i + 1 < n and expr[i + 1] == "r"):
+            j = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while j < n and expr[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and expr[j] == '"':
+                closing = '"' + ("#" * hashes)
+                end_pos = expr.find(closing, j + 1)
+                if end_pos != -1:
+                    out.append('""')
+                    i = end_pos + len(closing)
+                    continue
+        # Normal/byte double-quoted string literal
+        if ch == '"' or (ch == "b" and i + 1 < n and expr[i + 1] == '"'):
+            j = i + (2 if ch == "b" else 1)
+            while j < n:
+                if expr[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif expr[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append('""')
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_c_uretprobe_func_name(decl: str) -> str | None:
+    """Extract BPF uretprobe function name from a declaration following `SEC("uretprobe...")`."""
+    m_macro = re.search(r"\bBPF_(?:KRETPROBE|URETPROBE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)", decl)
+    if m_macro:
+        return m_macro.group(1)
+    m_fn = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", decl)
+    if m_fn:
+        return m_fn.group(1)
+    return None
+
+
 def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
     errors: list[str] = []
     code = strip_c_rust_comments(raw_text, is_rust=False)
@@ -533,6 +685,7 @@ def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
     for view in views:
         for m in GO_URET_SEC_C_RE.finditer(view):
             sec, decl = m.group(1), m.group(2)
+            fn_name = _extract_c_uretprobe_func_name(decl)
             if _is_go_identifier(sec) or _is_go_identifier(decl):
                 key = ("sec", sec)
                 if key not in seen_uret:
@@ -546,6 +699,21 @@ def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
                     seen_uret.add(key)
                     errors.append(
                         f"{rel_label}: forbidden GnuTLS x509_crt_import uretprobe in SEC(\"{sec}\")"
+                    )
+            if sec != "uretprobe":
+                key = ("unlisted_sec", sec)
+                if key not in seen_uret:
+                    seen_uret.add(key)
+                    errors.append(
+                        f"{rel_label}: unlisted uretprobe section SEC(\"{sec}\") (only exact SEC(\"uretprobe\") allowlist permitted)"
+                    )
+            if fn_name is None or fn_name not in ALLOWED_BPF_URETPROBE_FUNCS:
+                key = ("unlisted_fn", fn_name or "<unknown>")
+                if key not in seen_uret:
+                    seen_uret.add(key)
+                    errors.append(
+                        f"{rel_label}: unlisted SEC(\"{sec}\") uretprobe function '{fn_name or '<unknown>'}' "
+                        f"(not in strict ALLOWED_BPF_URETPROBE_FUNCS allowlist)"
                     )
 
         for m in GO_BPF_URETPROBE_C_RE.finditer(view):
@@ -563,6 +731,13 @@ def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
                     seen_uret.add(key)
                     errors.append(
                         f"{rel_label}: forbidden GnuTLS x509_crt_import BPF_URETPROBE('{fn}')"
+                    )
+            if fn not in ALLOWED_BPF_URETPROBE_FUNCS:
+                key = ("unlisted_bpf_uretprobe", fn)
+                if key not in seen_uret:
+                    seen_uret.add(key)
+                    errors.append(
+                        f"{rel_label}: unlisted BPF_URETPROBE('{fn}') (not in strict ALLOWED_BPF_URETPROBE_FUNCS allowlist)"
                     )
 
     return errors
@@ -621,19 +796,35 @@ def scan_rust_source(rel_label: str, raw_text: str) -> list[str]:
                 f"(retprobe=`{retprobe_arg}`; non-`false` retprobe is restricted to audited allowlist)"
             )
         else:
-            opts_text = ", ".join(call_args)
-            retprobe_vals = re.findall(r"\bretprobe\s*:\s*([^,}\s]+)", opts_text)
-            if retprobe_vals and all(v == "false" for v in retprobe_vals):
-                continue
-            if (
-                retprobe_vals
-                and all(v == "true" for v in retprobe_vals)
-                and allowlisted_prog is not None
-            ):
-                continue
+            # `attach_uprobe_with_opts(pid, binary_path, func_offset, opts)` -> exact 4th arg (`opts`).
+            # Strip string literals inside `opts` and enforce an explicit struct literal with a literal
+            # boolean `retprobe` field so path literals like `"/tmp/retprobe: false "` or opaque vars fail closed.
+            if len(call_args) >= 4:
+                opts_clean = _strip_rust_string_literals(call_args[3]).strip()
+                m_struct = re.match(
+                    r"^(?:[A-Za-z_][A-Za-z0-9_:]*(?:\s*::\s*<[^()]*>)?\s*)?\{(.*)\}$",
+                    opts_clean,
+                    re.DOTALL,
+                )
+                if m_struct:
+                    fields = _split_top_level_args(m_struct.group(1))
+                    retprobe_vals: list[str] = []
+                    for field in fields:
+                        mf = re.match(r"^retprobe\s*:\s*(.+)$", field.strip(), re.DOTALL)
+                        if mf:
+                            retprobe_vals.append(mf.group(1).strip())
+                    if len(retprobe_vals) == 1 and retprobe_vals[0] == "false":
+                        continue
+                    if (
+                        len(retprobe_vals) == 1
+                        and retprobe_vals[0] == "true"
+                        and allowlisted_prog is not None
+                    ):
+                        continue
             errors.append(
                 f"{rel_label}: unallowlisted `{method}` on `{target_expr}` "
-                f"(must set explicit literal `retprobe: false`, or `retprobe: true` on audited allowlist)"
+                f"(4th `opts` argument must be an explicit struct literal with literal `retprobe: false`, "
+                f"or `retprobe: true` on audited allowlist)"
             )
 
     return errors
@@ -987,13 +1178,13 @@ SITE_XSS_RE = re.compile(
     r"|\[\s*['\"`](?:innerHTML|outerHTML|eval|Function)['\"`]\s*\]"
     r"|\binsertAdjacentHTML\s*\("
     r"|\bdocument\s*\.\s*write(?:ln)?\s*\("
-    r"|\beval\s*\("
-    r"|(?:\bnew\s+)?\bFunction\s*\("
+    r"|\beval\b"
+    r"|\bFunction\b"
     r")"
 )
 SITE_UNSAFE_CSP_RE = re.compile(r"(?i)'unsafe-(?:inline|eval)'")
 SITE_EXTERNAL_CSS_URL_RE = re.compile(
-    r"(?i)(?:url\(\s*[\"']?(?:https?:)?//|cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|ajax\.googleapis\.com|code\.jquery\.com)"
+    r"(?i)(?:url\(\s*[\"']?(?:https?:)?//|@import\s+[\"'](?:https?:)?//|cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|ajax\.googleapis\.com|code\.jquery\.com)"
 )
 SITE_ALLOWED_REPO_HREF_RE = re.compile(r"^https://github\.com/ionix-labs/tls-xray(?:/|$)")
 SITE_RESOURCE_TAGS = frozenset(
@@ -1020,6 +1211,7 @@ class SiteHtmlValidator(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.rel_label = rel_label
         self.errors: list[str] = []
+        self._has_csp = False
         self._in_script = False
         self._script_body: list[str] = []
         self._in_style = False
@@ -1028,6 +1220,10 @@ class SiteHtmlValidator(HTMLParser):
     def _validate_tag(self, tag: str, attrs: list[tuple[str, str | None]], self_closing: bool) -> None:
         tag_low = tag.lower()
         attr_map: dict[str, str] = {}
+
+        # 0. Ban `<base>` tags completely (prevents base-URL hijacking of relative assets/scripts).
+        if tag_low == "base":
+            self.errors.append(f"{self.rel_label}: forbidden <base> tag in docs/site HTML")
 
         for raw_name, raw_val in attrs:
             name = raw_name.lower()
@@ -1046,29 +1242,49 @@ class SiteHtmlValidator(HTMLParser):
                     f"{self.rel_label}: forbidden javascript: URI in attribute '{raw_name}' on <{tag_low}>"
                 )
 
-            # 3. Reject external CSS url(...) inside inline style attribute.
+            # 3. Reject external CSS url(...) / @import inside inline style attribute.
             if name == "style" and SITE_EXTERNAL_CSS_URL_RE.search(val):
                 self.errors.append(
                     f"{self.rel_label}: forbidden external asset URL in style attribute on <{tag_low}>"
                 )
 
-            # 4. Reject external or protocol-relative asset URLs on resource tags.
+            # 4. Reject external, protocol-relative, or forbidden data: URLs on resource tags
+            #    (parsing EVERY comma-separated candidate URL in `srcset`).
             if tag_low in SITE_RESOURCE_TAGS and name in SITE_RESOURCE_ATTRS:
-                trimmed = val.strip()
-                if _is_external_or_proto_relative(trimmed):
-                    self.errors.append(
-                        f"{self.rel_label}: forbidden external/protocol-relative URL '{trimmed}' on <{tag_low} {name}>"
-                    )
-                elif trimmed.lower().startswith("data:"):
-                    # Only allow empty data:, favicon on <link rel="icon">
-                    if not (
-                        tag_low == "link"
-                        and name == "href"
-                        and trimmed == "data:,"
-                    ):
+                if name == "srcset":
+                    for raw_entry in val.split(","):
+                        entry = raw_entry.strip()
+                        if not entry:
+                            continue
+                        cand_url = entry.split()[0]
+                        if _is_external_or_proto_relative(cand_url):
+                            self.errors.append(
+                                f"{self.rel_label}: forbidden external/protocol-relative srcset URL '{cand_url}' on <{tag_low}>"
+                            )
+                        elif _is_javascript_uri(cand_url):
+                            self.errors.append(
+                                f"{self.rel_label}: forbidden javascript: srcset URL '{cand_url}' on <{tag_low}>"
+                            )
+                        elif cand_url.lower().startswith("data:"):
+                            self.errors.append(
+                                f"{self.rel_label}: forbidden data: srcset URL '{cand_url}' on <{tag_low}>"
+                            )
+                else:
+                    trimmed = val.strip()
+                    if _is_external_or_proto_relative(trimmed):
                         self.errors.append(
-                            f"{self.rel_label}: forbidden data: URI '{trimmed}' on <{tag_low} {name}>"
+                            f"{self.rel_label}: forbidden external/protocol-relative URL '{trimmed}' on <{tag_low} {name}>"
                         )
+                    elif trimmed.lower().startswith("data:"):
+                        # Only allow empty data:, favicon on <link rel="icon">
+                        if not (
+                            tag_low == "link"
+                            and name == "href"
+                            and trimmed == "data:,"
+                        ):
+                            self.errors.append(
+                                f"{self.rel_label}: forbidden data: URI '{trimmed}' on <{tag_low} {name}>"
+                            )
 
         # 5. `<script>` must specify a local relative `src` (never inline or external).
         if tag_low == "script":
@@ -1090,10 +1306,12 @@ class SiteHtmlValidator(HTMLParser):
                 self._in_script = True
                 self._script_body = []
 
-        # 6. `<meta http-equiv="Content-Security-Policy">` must not contain unsafe-inline / unsafe-eval.
+        # 6. Require `<meta http-equiv="Content-Security-Policy" content="...">` without unsafe-inline / unsafe-eval.
         if tag_low == "meta":
             if attr_map.get("http-equiv", "").strip().lower() == "content-security-policy":
                 csp = attr_map.get("content", "")
+                if csp.strip():
+                    self._has_csp = True
                 if SITE_UNSAFE_CSP_RE.search(csp):
                     self.errors.append(
                         f"{self.rel_label}: forbidden 'unsafe-inline' or 'unsafe-eval' in CSP meta tag"
@@ -1147,6 +1365,10 @@ def scan_site_html(rel_label: str, html_text: str) -> list[str]:
     validator = SiteHtmlValidator(rel_label)
     validator.feed(html_text)
     validator.close()
+    if not validator._has_csp:
+        validator.errors.append(
+            f'{rel_label}: missing required non-empty <meta http-equiv="Content-Security-Policy" content="..."> tag'
+        )
     return validator.errors
 
 
@@ -1290,6 +1512,24 @@ def run_self_test() -> list[str]:
         "C paste macro #define P(a,b) a##b",
         scan_c_source("mac.c", "#define P(a,b) a##b\nint f() { return P(SSL_, read)(0); }\n"),
     )
+    expect_reject(
+        "C object macro #define PFX \"SSL_\" + adjacent string",
+        scan_c_source("mac_obj.c", '#define PFX "SSL_"\nconst char *s = PFX "read";\n'),
+    )
+    expect_reject(
+        "C multi-level nested token-paste macros",
+        scan_c_source(
+            "mac_nested.c",
+            "#define CAT(a,b) a##b\n#define XCAT(a,b) CAT(a,b)\n#define PFX SSL_\nint f() { return XCAT(PFX, write)(0); }\n",
+        ),
+    )
+    expect_reject(
+        "C unlisted SEC(uretprobe) function",
+        scan_c_source(
+            "uret_unlisted.c",
+            'SEC("uretprobe")\nint BPF_KRETPROBE(on_unlisted_exit, int ret) { return ret; }\n',
+        ),
+    )
     expect_reject("C line continuation gnutls_record_\\nrecv", scan_c_source("gcont.c", "int f() { return gnutls_record_\\\nrecv(0); }"))
     expect_reject("C token paste gnutls_record_##send", scan_c_source("gpaste.c", "#define G(x) gnutls_record_##send\n"))
     expect_reject(
@@ -1344,10 +1584,10 @@ def run_self_test() -> list[str]:
         ),
     )
     expect_pass(
-        "C non-Go uretprobe with algo_id parameter (no substring false positive)",
+        "C non-Go allowlisted uretprobe with algo_id parameter (no substring false positive)",
         scan_c_source(
             "algo_ok.c",
-            'SEC("uretprobe")\nint BPF_KRETPROBE(on_ssl_cipher_exit, int algo_id) { return algo_id; }',
+            'SEC("uretprobe")\nint BPF_KRETPROBE(on_ssl_handshake_exit, int algo_id) { return algo_id; }',
         ),
     )
     expect_pass(
@@ -1422,6 +1662,41 @@ def run_self_test() -> list[str]:
         scan_rust_source(
             "r5.rs",
             "progs.on_go_x509_parse_cert.attach_uprobe_with_opts(-1, p, off, custom_opts);",
+        ),
+    )
+    expect_reject(
+        "Rust Turbofish attach_uprobe::<&str>(true)",
+        scan_rust_source(
+            "r_turbofish.rs",
+            "progs.on_go_x509_parse_cert.attach_uprobe::<&str>(true, -1, p, off);",
+        ),
+    )
+    expect_reject(
+        "Rust attach_uprobe_with_opts path-literal retprobe:false spoofing",
+        scan_rust_source(
+            "r_spoof_path.rs",
+            'progs.on_go_x509_parse_cert.attach_uprobe_with_opts(-1, "/tmp/retprobe: false ", off, evil_opts);',
+        ),
+    )
+    expect_reject(
+        "Rust attach_uprobe_with_opts struct string-literal spoofing",
+        scan_rust_source(
+            "r_spoof_field.rs",
+            'progs.on_go_x509_parse_cert.attach_uprobe_with_opts::<&str>(-1, p, off, UprobeOpts { func_name: "retprobe: false ".into(), ..evil_opts });',
+        ),
+    )
+    expect_pass(
+        "Rust valid attach_uprobe_with_opts explicit retprobe: false",
+        scan_rust_source(
+            "r_opts_ok_false.rs",
+            "progs.on_go_x509_parse_cert.attach_uprobe_with_opts(-1, p, off, UprobeOpts { retprobe: false, ..Default::default() });",
+        ),
+    )
+    expect_pass(
+        "Rust valid allowlisted attach_uprobe_with_opts explicit retprobe: true",
+        scan_rust_source(
+            "r_opts_ok_true.rs",
+            "progs.on_d2i_x509_exit.attach_uprobe_with_opts(-1, p, off, UprobeOpts { retprobe: true, ..Default::default() });",
         ),
     )
     expect_pass(
@@ -1527,6 +1802,41 @@ def run_self_test() -> list[str]:
     expect_reject("Hygiene site document.writeln", scan_hygiene_text("docs/site/app.js", "document.writeln(x);"))
     expect_reject("Hygiene site Function(", scan_hygiene_text("docs/site/app.js", "const f = Function('return 1');"))
     expect_reject("Hygiene site eval(", scan_hygiene_text("docs/site/app.js", "eval('1+1');"))
+    expect_reject("Hygiene site bare eval ref", scan_hygiene_text("docs/site/app.js", "const e = eval; e('1+1');"))
+    expect_reject("Hygiene site window.eval ref", scan_hygiene_text("docs/site/app.js", "window.eval('1+1');"))
+    expect_reject("Hygiene site globalThis.Function ref", scan_hygiene_text("docs/site/app.js", "const F = globalThis.Function;"))
+    expect_reject("Hygiene site CSS @import https", scan_hygiene_text("docs/site/style.css", '@import "https://evil.example/a.css";'))
+    expect_reject("Hygiene site CSS @import proto-rel", scan_hygiene_text("docs/site/style.css", "@import '//evil.example/a.css';"))
+    expect_reject(
+        "Hygiene site missing CSP meta tag",
+        scan_site_html(
+            "docs/site/index.html",
+            '<link rel="icon" href="data:,"><script src="./app.js"></script>',
+        ),
+    )
+    expect_reject(
+        "Hygiene site empty CSP meta tag",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="   "><script src="./app.js"></script>',
+        ),
+    )
+    expect_reject(
+        "Hygiene site multi-candidate srcset external URL",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">'
+            '<img srcset="./local-1x.png 1x, https://evil.example/2x.png 2x">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site forbidden <base> tag",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">'
+            '<base href="https://evil.example/">',
+        ),
+    )
     expect_reject("Hygiene site inline <script>", scan_hygiene_text("docs/site/index.html", "<script>alert(1)</script>"))
     expect_reject("Hygiene site <script src> with inline body", scan_hygiene_text("docs/site/index.html", '<script src="./app.js">alert(1)</script>'))
     expect_reject("Hygiene site inline onclick", scan_hygiene_text("docs/site/index.html", '<button onclick="run()">x</button>'))
@@ -1542,7 +1852,9 @@ def run_self_test() -> list[str]:
         "Hygiene clean docs/site",
         scan_hygiene_text(
             "docs/site/index.html",
-            '<link rel="icon" href="data:,"><a href="https://github.com/ionix-labs/tls-xray">repo</a>'
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<link rel="icon" href="data:,"><img srcset="./a-1x.png 1x, ./a-2x.png 2x">'
+            '<a href="https://github.com/ionix-labs/tls-xray">repo</a>'
             '<a href="https://github.com/ionix-labs/tls-xray/releases">rel</a><script src="./app.js"></script>',
         )
         + scan_hygiene_text("docs/site/app.js", "const el = document.createElement('div'); el.textContent = 'ok';"),
