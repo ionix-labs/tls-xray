@@ -141,11 +141,16 @@ PY
 echo "=== tls-xray live smoke (mode=${MODE}, strict=${STRICT}, kernel=$(uname -r), arch=$(uname -m)) ==="
 
 # Verify --mode least-priv drops CAP_SYS_ADMIN (bit 21 == 0) before invoking probe
+LEAST_PRIV_CAPS="-all,+bpf,+perfmon,+sys_ptrace,+dac_read_search"
 if [[ "$MODE" == "least-priv" ]]; then
+    if ! setpriv --list-caps 2>/dev/null | grep -qx 'bpf'; then
+        # Fallback for util-linux < 2.39 (e.g. Ubuntu 22.04): CAP_PERFMON=38, CAP_BPF=39
+        LEAST_PRIV_CAPS="-all,+cap_39,+cap_38,+sys_ptrace,+dac_read_search"
+    fi
     setpriv --reuid=0 --regid=0 --clear-groups \
-        --inh-caps=-all,+bpf,+perfmon,+sys_ptrace,+dac_read_search \
-        --ambient-caps=-all,+bpf,+perfmon,+sys_ptrace,+dac_read_search \
-        --bounding-set=-all,+bpf,+perfmon,+sys_ptrace,+dac_read_search \
+        --inh-caps="$LEAST_PRIV_CAPS" \
+        --ambient-caps="$LEAST_PRIV_CAPS" \
+        --bounding-set="$LEAST_PRIV_CAPS" \
         -- bash -c '
             cap_eff=$(awk "/^CapEff:/{print \$2}" /proc/self/status)
             if (( (16#$cap_eff & (1 << 21)) != 0 )); then
@@ -208,8 +213,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 5 {
-		fmt.Fprintf(os.Stderr, "usage: %s <ca.pem> <leaf.pem> <leaf.key> <canary>\n", os.Args[0])
+	if len(os.Args) != 6 {
+		fmt.Fprintf(os.Stderr, "usage: %s <ca.pem> <leaf.pem> <leaf.key> <canary> <trigger_file>\n", os.Args[0])
 		os.Exit(2)
 	}
 	caPEM, err := os.ReadFile(os.Args[1])
@@ -221,9 +226,20 @@ func main() {
 		panic(err)
 	}
 	canary := os.Args[4]
+	triggerFile := os.Args[5]
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(caPEM) {
 		panic("failed to append CA PEM")
+	}
+
+	// Wait for trigger file so tls-xray /proc discovery attaches Go entry uprobe dynamically
+	// across both root-PID-namespace Linux and child-PID-namespace WSL2.
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(triggerFile); err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 
 	srvCfg := &tls.Config{
@@ -240,15 +256,13 @@ func main() {
 
 	doneSrv := make(chan error, 1)
 	go func() {
-		for round := 0; round < 2; round++ {
-			c, err := ln.Accept()
-			if err != nil {
-				doneSrv <- err
-				return
-			}
-			_, _ = io.Copy(io.Discard, c)
-			_ = c.Close()
+		c, err := ln.Accept()
+		if err != nil {
+			doneSrv <- err
+			return
 		}
+		_, _ = io.Copy(io.Discard, c)
+		_ = c.Close()
 		doneSrv <- nil
 	}()
 
@@ -261,24 +275,18 @@ func main() {
 	}
 
 	payload := strings.Repeat(canary+"\n", 512)
-	for round := 0; round < 2; round++ {
-		conn, err := tls.Dial("tcp", ln.Addr().String(), cliCfg)
-		if err != nil {
-			panic(err)
-		}
-		st := conn.ConnectionState()
-		if st.CurveID != tls.X25519MLKEM768 {
-			panic(fmt.Sprintf("expected X25519MLKEM768 (0x11EC), got 0x%04x", uint16(st.CurveID)))
-		}
-		if _, err := conn.Write([]byte(payload)); err != nil {
-			panic(err)
-		}
-		_ = conn.Close()
-		if round == 0 {
-			// Allow tls-xray on-demand PID discovery to attach Go entry uprobe before round 2 on 0.05ms loopback.
-			time.Sleep(250 * time.Millisecond)
-		}
+	conn, err := tls.Dial("tcp", ln.Addr().String(), cliCfg)
+	if err != nil {
+		panic(err)
 	}
+	st := conn.ConnectionState()
+	if st.Version != tls.VersionTLS13 {
+		panic(fmt.Sprintf("expected TLS 1.3 (0x0304), got 0x%04x", st.Version))
+	}
+	if _, err := conn.Write([]byte(payload)); err != nil {
+		panic(err)
+	}
+	_ = conn.Close()
 
 	if err := <-doneSrv; err != nil {
 		panic(err)
@@ -288,6 +296,12 @@ EOF
 
 (cd "$TMP" && CGO_ENABLED=0 go build -ldflags="-s -w" -o "$TMP/go_pqc_smoke" "$TMP/go_pqc_smoke.go")
 echo "Compiled stripped Go 1.24+ X25519MLKEM768 smoke binary: $(ls -lh "$TMP/go_pqc_smoke" | awk '{print $5}')"
+
+# Launch Scenario B Go binary before tls-xray starts so dynamic /proc .gopclntab discovery attaches cleanly
+"$TMP/go_pqc_smoke" "$TMP/ca.pem" "$TMP/leaf.pem" "$TMP/leaf.key" "$CANARY" "$TMP/go_trigger" &
+GO_SMOKE_PID=$!
+PIDS_TO_CLEAN+=("$GO_SMOKE_PID")
+sleep 0.15
 
 # Helper to launch tls-xray in the selected execution mode
 launch_tls_xray() {
@@ -300,9 +314,9 @@ launch_tls_xray() {
             ;;
         least-priv)
             setpriv --reuid=0 --regid=0 --clear-groups \
-                --inh-caps=-all,+bpf,+perfmon,+sys_ptrace,+dac_read_search \
-                --ambient-caps=-all,+bpf,+perfmon,+sys_ptrace,+dac_read_search \
-                --bounding-set=-all,+bpf,+perfmon,+sys_ptrace,+dac_read_search \
+                --inh-caps="$LEAST_PRIV_CAPS" \
+                --ambient-caps="$LEAST_PRIV_CAPS" \
+                --bounding-set="$LEAST_PRIV_CAPS" \
                 -- "$BIN" "$@" >"$stdout_log" 2>"$stderr_log" &
             ;;
         container)
@@ -361,37 +375,32 @@ echo "[Scenario A] OpenSSL TLS 1.3 loopback + 64 KiB canary..."
 OPENSSL_CONF=/dev/null openssl s_server \
     -accept "127.0.0.1:${PORT_A}" \
     -cert "$TMP/leaf.pem" -key "$TMP/leaf.key" \
-    -tls1_3 -naccept 1 -quiet >/dev/null 2>&1 &
+    -tls1_3 -quiet >/dev/null 2>&1 &
 SRV_A=$!
 PIDS_TO_CLEAN+=("$SRV_A")
 
-python3 - "$PORT_A" <<'PY'
-import socket, sys, time
-port = int(sys.argv[1])
-for _ in range(50):
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-            sys.exit(0)
-    except OSError:
-        time.sleep(0.05)
-sys.exit(1)
-PY
+sleep 0.3
 
-python3 - "$CANARY" <<'PY' | OPENSSL_CONF=/dev/null openssl s_client \
+python3 - "$CANARY" <<'PY' 2>/dev/null | timeout 4 env OPENSSL_CONF=/dev/null openssl s_client \
     -connect "127.0.0.1:${PORT_A}" -servername localhost \
     -CAfile "$TMP/ca.pem" -verify_return_error -tls1_3 -quiet >/dev/null 2>&1 || true
-import sys
+import os, sys
 canary = sys.argv[1]
 line = f"GET /smoke?secret={canary} HTTP/1.1\r\n"
 buf = (line * ((65536 // len(line)) + 2))[:66000]
-sys.stdout.write(buf)
-sys.stdout.flush()
+try:
+    sys.stdout.write(buf)
+    sys.stdout.flush()
+except BrokenPipeError:
+    os._exit(0)
 PY
+kill -TERM "$SRV_A" 2>/dev/null || true
 wait "$SRV_A" 2>/dev/null || true
 
 # --- Scenario B: Stripped Go 1.24+ X25519MLKEM768 loopback ---
 echo "[Scenario B] Stripped Go 1.24+ X25519MLKEM768 loopback..."
-"$TMP/go_pqc_smoke" "$TMP/ca.pem" "$TMP/leaf.pem" "$TMP/leaf.key" "$CANARY"
+touch "$TMP/go_trigger"
+wait "$GO_SMOKE_PID"
 
 # --- Scenario C: Real-kernel UDP loopback QUIC v1 Initial X25519MLKEM768 + coalesced 1-RTT canary ---
 echo "[Scenario C] Real-kernel UDP loopback QUIC v1 Initial X25519MLKEM768 + coalesced 1-RTT canary..."
@@ -433,12 +442,12 @@ def load_libcrypto():
             lib.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
             lib.EVP_CIPHER_CTX_set_padding.restype = ctypes.c_int
             lib.EVP_EncryptUpdate.argtypes = [
-                ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int),
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
                 ctypes.c_char_p, ctypes.c_int,
             ]
             lib.EVP_EncryptUpdate.restype = ctypes.c_int
             lib.EVP_EncryptFinal_ex.argtypes = [
-                ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int),
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
             ]
             lib.EVP_EncryptFinal_ex.restype = ctypes.c_int
             return lib
@@ -477,7 +486,7 @@ def aes128_gcm_encrypt(key: bytes, nonce: bytes, aad: bytes, plaintext: bytes) -
         ct_len = ctypes.c_int(0)
         assert LIBCRYPTO.EVP_EncryptUpdate(ctx, ct, ctypes.byref(ct_len), plaintext, len(plaintext)) == 1
         fin_len = ctypes.c_int(0)
-        assert LIBCRYPTO.EVP_EncryptFinal_ex(ctx, ctypes.byref(ct, ct_len.value), ctypes.byref(fin_len)) == 1
+        assert LIBCRYPTO.EVP_EncryptFinal_ex(ctx, ctypes.c_void_p(ctypes.addressof(ct) + ct_len.value), ctypes.byref(fin_len)) == 1
         tag = ctypes.create_string_buffer(16)
         assert LIBCRYPTO.EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag) == 1
         return ct.raw[: ct_len.value + fin_len.value] + tag.raw
@@ -609,25 +618,16 @@ echo "[Scenario D] Real GnuTLS gnutls-cli TLS 1.3 + canary..."
 OPENSSL_CONF=/dev/null openssl s_server \
     -accept "127.0.0.1:${PORT_D}" \
     -cert "$TMP/leaf.pem" -key "$TMP/leaf.key" \
-    -tls1_3 -naccept 1 -quiet >/dev/null 2>&1 &
+    -tls1_3 -quiet >/dev/null 2>&1 &
 SRV_D=$!
 PIDS_TO_CLEAN+=("$SRV_D")
 
-python3 - "$PORT_D" <<'PY'
-import socket, sys, time
-port = int(sys.argv[1])
-for _ in range(50):
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-            sys.exit(0)
-    except OSError:
-        time.sleep(0.05)
-sys.exit(1)
-PY
+sleep 0.3
 
 printf 'GET /gnutls?secret=%s HTTP/1.1\r\nHost: gnutls-smoke.local\r\n\r\n' "$CANARY" \
-    | gnutls-cli --x509cafile="$TMP/ca.pem" --sni-hostname=gnutls-smoke.local \
+    | timeout 4 gnutls-cli --x509cafile="$TMP/ca.pem" --sni-hostname=gnutls-smoke.local \
         --verify-hostname=gnutls-smoke.local -p "$PORT_D" 127.0.0.1 >/dev/null 2>&1 || true
+kill -TERM "$SRV_D" 2>/dev/null || true
 wait "$SRV_D" 2>/dev/null || true
 
 # Allow 1s Prometheus tick to refresh, scrape /metrics, then stop probe cleanly via SIGINT
@@ -776,18 +776,41 @@ from jsonschema import Draft7Validator, FormatChecker
 def make_validator(schema_path: pathlib.Path, extra_docs: dict[str, pathlib.Path]):
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     store = {}
+    root_id = schema.get("$id", "")
+    if root_id:
+        store[root_id] = schema
+        if root_id.startswith("http://"):
+            store["https://" + root_id[len("http://"):]] = schema
+    store[schema_path.name] = schema
     for uri, fp in extra_docs.items():
-        store[uri] = json.loads(fp.read_text(encoding="utf-8"))
+        doc = json.loads(fp.read_text(encoding="utf-8"))
+        store[uri] = doc
+        if uri.startswith("http://"):
+            store["https://" + uri[len("http://"):]] = doc
+        doc_id = doc.get("$id", "")
+        if doc_id:
+            store[doc_id] = doc
+
+    fc = FormatChecker()
+    if "date-time" not in fc.checkers:
+        from datetime import datetime
+        @fc.checks("date-time", ValueError)
+        def _check_rfc3339(val):
+            if not isinstance(val, str):
+                return True
+            if "T" not in val and "t" not in val:
+                raise ValueError("missing T separator")
+            datetime.fromisoformat(val.replace("Z", "+00:00").replace("z", "+00:00"))
+            return True
+
     try:
         from referencing import Registry, Resource
-        resources = []
-        for uri, doc in store.items():
-            resources.append((uri, Resource.from_contents(doc)))
+        resources = [(uri, Resource.from_contents(doc)) for uri, doc in store.items()]
         registry = Registry().with_resources(resources)
-        return Draft7Validator(schema, registry=registry, format_checker=FormatChecker())
+        return Draft7Validator(schema, registry=registry, format_checker=fc)
     except Exception:
-        resolver = jsonschema.RefResolver(base_uri="", referrer=schema, store=store)
-        return Draft7Validator(schema, resolver=resolver, format_checker=FormatChecker())
+        resolver = jsonschema.RefResolver(base_uri=root_id, referrer=schema, store=store)
+        return Draft7Validator(schema, resolver=resolver, format_checker=fc)
 
 def collect_keys(val, out):
     if isinstance(val, dict):

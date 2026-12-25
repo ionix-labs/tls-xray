@@ -1813,6 +1813,14 @@ static __always_inline int enter_gnutls_vfy(void *session, void *status_ptr) {
 }
 
 SEC("uprobe")
+int BPF_KPROBE(on_gnutls_vfy_enter, void *session, const void *data, unsigned int elements,
+               unsigned int *status) {
+    (void)data;
+    (void)elements;
+    return enter_gnutls_vfy(session, status);
+}
+
+SEC("uprobe")
 int BPF_KPROBE(on_gnutls_vfy3_enter, void *session, const char *hostname, unsigned int *status) {
     (void)hostname;
     return enter_gnutls_vfy(session, status);

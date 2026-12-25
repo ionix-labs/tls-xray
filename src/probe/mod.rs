@@ -675,6 +675,20 @@ mod linux_impl {
                 }
             }
 
+            if let Some(&off) = target.gnutls_symbols.get("gnutls_certificate_verify_peers") {
+                if let (Ok(l_en), Ok(l_ex)) = (
+                    progs
+                        .on_gnutls_vfy_enter
+                        .attach_uprobe(false, -1, p, off as usize),
+                    progs
+                        .on_gnutls_vfy_exit
+                        .attach_uprobe(true, -1, p, off as usize),
+                ) {
+                    target_links.push(l_en);
+                    target_links.push(l_ex);
+                }
+            }
+
             if let Some(&off) = target
                 .gnutls_symbols
                 .get("gnutls_certificate_verify_peers3")

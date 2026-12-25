@@ -7872,8 +7872,9 @@ fn test_v050_gnutls_l2c_abi_discovery_correlation_and_verify_risk() {
     assert!(!is_tls_lib_name("libgnutls-dane.so.0"));
     assert!(!is_tls_lib_name("libgnutls.a"));
 
-    assert_eq!(L2_GNUTLS_SYMBOLS.len(), 5);
+    assert_eq!(L2_GNUTLS_SYMBOLS.len(), 6);
     assert!(L2_GNUTLS_SYMBOLS.contains(&"gnutls_x509_crt_import"));
+    assert!(L2_GNUTLS_SYMBOLS.contains(&"gnutls_certificate_verify_peers"));
     assert!(L2_GNUTLS_SYMBOLS.contains(&"gnutls_certificate_verify_peers3"));
     assert!(L2_GNUTLS_SYMBOLS.contains(&"gnutls_certificate_verify_peers2"));
     assert!(L2_GNUTLS_SYMBOLS

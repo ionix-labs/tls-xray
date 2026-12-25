@@ -129,6 +129,7 @@ pub const L2_GNUTLS_SYMBOLS: &[&str] = &[
     "gnutls_handshake",
     "gnutls_deinit",
     "gnutls_x509_crt_import",
+    "gnutls_certificate_verify_peers",
     "gnutls_certificate_verify_peers3",
     "gnutls_certificate_verify_peers2",
 ];
@@ -537,16 +538,21 @@ fn cstr_at(strtab: &[u8], off: usize) -> Option<&str> {
     std::str::from_utf8(&rest[..end]).ok()
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, Clone)]
+pub struct ElfInspectionResult {
+    pub openssl_symbols: HashMap<String, u64>,
+    pub gnutls_symbols: HashMap<String, u64>,
+    pub go_parse_cert_offset: Option<u64>,
+}
+
 /// Streaming `pread`-based ELF64 symbol resolver:
 /// - Reads ONLY headers, `PT_LOAD` (`PF_X`), `.dynsym`/`.symtab`, and `.gopclntab` (safe on 500 MiB binaries,
 ///   no full-file `fs::read()` OOM and no `memmap2` SIGBUS on truncated container files).
 /// - Strictly filters symbols to `STT_FUNC` inside `PF_X` `PT_LOAD` segments (`p_filesz`).
 /// - Resolves OpenSSL/BoringSSL C symbols, GnuTLS public X.509/handshake symbols, AND Go 1.18–1.25+ `.gopclntab` `crypto/x509.ParseCertificate`.
 #[cfg(target_os = "linux")]
-pub fn inspect_elf_streaming(
-    path: &Path,
-    check_go: bool,
-) -> Result<(HashMap<String, u64>, HashMap<String, u64>, Option<u64>)> {
+pub fn inspect_elf_streaming(path: &Path, check_go: bool) -> Result<ElfInspectionResult> {
     // P2-2: Open with O_NONBLOCK and verify fstat regular file to defeat FIFO/pipe blocking TOCTOU.
     let file = OpenOptions::new()
         .read(true)
@@ -613,7 +619,7 @@ pub fn inspect_elf_streaming(
         }
     }
     if exec_loads.is_empty() {
-        return Ok((HashMap::new(), HashMap::new(), None));
+        return Ok(ElfInspectionResult::default());
     }
 
     // 2. Read Section Headers (small table); drop shstrtab immediately after locating .text/.gopclntab.
@@ -626,7 +632,7 @@ pub fn inspect_elf_streaming(
         || shnum > 4096
         || shentsize != std::mem::size_of::<SectionHeader64<Endianness>>() as u64
     {
-        return Ok((HashMap::new(), HashMap::new(), None));
+        return Ok(ElfInspectionResult::default());
     }
     let sh_bytes = read_exact_bounded(&file, shoff, shnum * shentsize, &mut budget)?;
     let sheaders: &[SectionHeader64<Endianness>] =
@@ -841,7 +847,11 @@ pub fn inspect_elf_streaming(
         }
     }
 
-    Ok((openssl_syms, gnutls_syms, go_parse_cert_offset))
+    Ok(ElfInspectionResult {
+        openssl_symbols: openssl_syms,
+        gnutls_symbols: gnutls_syms,
+        go_parse_cert_offset,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -860,8 +870,11 @@ pub fn inspect_candidate(cand: &DiscoveryCandidate) -> CandidateInspection<Libra
         if !meta.is_file() || meta.len() < 64 {
             return Ok(None);
         }
-        let (openssl_symbols, gnutls_symbols, go_parse_cert_offset) =
-            inspect_elf_streaming(p, cand.check_go)?;
+        let ElfInspectionResult {
+            openssl_symbols,
+            gnutls_symbols,
+            go_parse_cert_offset,
+        } = inspect_elf_streaming(p, cand.check_go)?;
         if !openssl_symbols.is_empty()
             || !gnutls_symbols.is_empty()
             || go_parse_cert_offset.is_some()
