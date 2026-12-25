@@ -434,6 +434,9 @@ struct EarlyQuicPacket {
 #[derive(Debug)]
 pub struct Correlator {
     connections: HashMap<u64, ConnectionState>,
+    /// Secondary `pid -> {sock_cookie}` index kept strictly synchronized with `connections`
+    /// so `find_memory_bio_match` runs in O(K_pid) instead of O(N) full-table scans.
+    connections_by_pid: HashMap<u32, HashSet<u64>>,
     /// Bounded most-recent-first active authenticated QUIC connection keys per base 5-tuple/socket key.
     quic_active_flows: HashMap<u64, VecDeque<u64>>,
     /// Bounded lookup from `(base_flow_key, cid)` (client DCID or client SCID) -> connection key.
@@ -469,6 +472,7 @@ impl Correlator {
     pub fn with_limits(max_connections: usize, max_certs_per_conn: usize) -> Self {
         Self {
             connections: HashMap::new(),
+            connections_by_pid: HashMap::new(),
             quic_active_flows: HashMap::new(),
             quic_cid_to_flow: HashMap::new(),
             early_quic_packets: VecDeque::new(),
@@ -548,6 +552,57 @@ impl Correlator {
     #[inline]
     pub fn pending_orphan_count(&self) -> usize {
         self.pending_orphan_count
+    }
+
+    /// Number of connections indexed for a given `pid` in the secondary `connections_by_pid` index.
+    #[inline]
+    pub fn pid_indexed_connections(&self, pid: u32) -> usize {
+        self.connections_by_pid.get(&pid).map_or(0, HashSet::len)
+    }
+
+    /// Total number of `(pid, cookie)` entries across the secondary `connections_by_pid` index.
+    #[inline]
+    pub fn pid_index_total(&self) -> usize {
+        self.connections_by_pid.values().map(HashSet::len).sum()
+    }
+
+    fn index_connection_pid(&mut self, pid: u32, cookie: u64) {
+        self.connections_by_pid
+            .entry(pid)
+            .or_default()
+            .insert(cookie);
+    }
+
+    fn unindex_connection_pid(&mut self, pid: u32, cookie: u64) {
+        if let Some(cookies) = self.connections_by_pid.get_mut(&pid) {
+            cookies.remove(&cookie);
+            if cookies.is_empty() {
+                self.connections_by_pid.remove(&pid);
+            }
+        }
+    }
+
+    fn insert_connection(&mut self, cookie: u64, conn: ConnectionState) {
+        let new_pid = conn.pid;
+        if let Some(old) = self.connections.insert(cookie, conn) {
+            if old.pid != new_pid {
+                self.unindex_connection_pid(old.pid, cookie);
+            }
+        }
+        self.index_connection_pid(new_pid, cookie);
+    }
+
+    fn remove_connection(&mut self, cookie: u64) -> Option<ConnectionState> {
+        let removed = self.connections.remove(&cookie)?;
+        self.unindex_connection_pid(removed.pid, cookie);
+        Some(removed)
+    }
+
+    fn sync_connection_pid(&mut self, cookie: u64, old_pid: u32, new_pid: u32) {
+        if old_pid != new_pid {
+            self.unindex_connection_pid(old_pid, cookie);
+            self.index_connection_pid(new_pid, cookie);
+        }
     }
 
     /// Evict expired connections, orphans, and early QUIC packets at an explicit monotonic timestamp.
@@ -745,20 +800,23 @@ impl Correlator {
             let existed = self.connections.contains_key(&conn_key);
             if !existed {
                 self.ensure_capacity(ev.ts_ns);
-                self.connections
-                    .entry(conn_key)
-                    .or_insert_with(|| ConnectionState::from_event_ref(&ev, conn_key));
+                self.insert_connection(conn_key, ConnectionState::from_event_ref(&ev, conn_key));
             }
-            let out = {
+            let (out, pid_change) = {
                 let conn = self.connections.get_mut(&conn_key).expect("key checked");
                 conn.transport = Transport::Quic;
                 let out = conn
                     .quic_tracker
                     .get_or_insert_with(QuicInitialTracker::new)
                     .ingest(is_tx, ev.payload);
+                let mut pid_change = None;
                 if out.authenticated {
                     if existed {
+                        let old_pid = conn.pid;
                         conn.update_meta_ref(&ev);
+                        if old_pid != conn.pid {
+                            pid_change = Some((old_pid, conn.pid));
+                        }
                     }
                     if out.retry_reset {
                         conn.handshake = TlsHandshakeTracker::new();
@@ -770,8 +828,11 @@ impl Correlator {
                         conn.handshake.ingest_quic_rx(&out.server_crypto);
                     }
                 }
-                out
+                (out, pid_change)
             };
+            if let Some((old_pid, new_pid)) = pid_change {
+                self.sync_connection_pid(conn_key, old_pid, new_pid);
+            }
 
             if !out.authenticated {
                 return;
@@ -870,10 +931,17 @@ impl Correlator {
                     .ingest(is_tx, ev.payload)
             };
             if out.authenticated {
-                let conn = self.connections.get_mut(&conn_key).expect("key checked");
-                conn.update_meta_ref(&ev);
-                if !out.server_crypto.is_empty() {
-                    conn.handshake.ingest_quic_rx(&out.server_crypto);
+                let pid_change = {
+                    let conn = self.connections.get_mut(&conn_key).expect("key checked");
+                    let old_pid = conn.pid;
+                    conn.update_meta_ref(&ev);
+                    if !out.server_crypto.is_empty() {
+                        conn.handshake.ingest_quic_rx(&out.server_crypto);
+                    }
+                    (old_pid != conn.pid).then_some((old_pid, conn.pid))
+                };
+                if let Some((old_pid, new_pid)) = pid_change {
+                    self.sync_connection_pid(conn_key, old_pid, new_pid);
                 }
                 if self.pending_orphans_by_pid.contains_key(&ev.pid) {
                     self.drain_matching_orphans(ev.pid, ev.ts_ns);
@@ -926,16 +994,21 @@ impl Correlator {
         let pid = ev.pid;
         let ts_ns = ev.ts_ns;
 
-        let conn = if self.connections.contains_key(&cookie) {
-            let c = self.connections.get_mut(&cookie).expect("key checked");
-            c.update_meta_ref(&ev);
-            c
+        if self.connections.contains_key(&cookie) {
+            let pid_change = {
+                let c = self.connections.get_mut(&cookie).expect("key checked");
+                let old_pid = c.pid;
+                c.update_meta_ref(&ev);
+                (old_pid != c.pid).then_some((old_pid, c.pid))
+            };
+            if let Some((old_pid, new_pid)) = pid_change {
+                self.sync_connection_pid(cookie, old_pid, new_pid);
+            }
         } else {
             self.ensure_capacity(ev.ts_ns);
-            self.connections
-                .entry(cookie)
-                .or_insert_with(|| ConnectionState::from_event_ref(&ev, cookie))
-        };
+            self.insert_connection(cookie, ConnectionState::from_event_ref(&ev, cookie));
+        }
+        let conn = self.connections.get_mut(&cookie).expect("key checked");
 
         let mut cert_attached = false;
         match ev.kind {
@@ -1264,13 +1337,14 @@ impl Correlator {
         ssl_ptr: u64,
         cert: Option<&ParsedCertificate>,
     ) -> Option<u64> {
+        let cookies = self.connections_by_pid.get(&pid)?;
         let mut best: Option<(i32, u64, u64)> = None; // (score, time_delta, cookie)
         let mut ech_empty_candidates: Option<usize> = None;
 
-        for (&cookie, conn) in &self.connections {
-            if conn.pid != pid {
+        for &cookie in cookies {
+            let Some(conn) = self.connections.get(&cookie) else {
                 continue;
-            }
+            };
             // P1-7: Hard reject mismatched non-zero ssl_ptr to prevent cross-connection bleeding.
             if ssl_ptr != 0 && conn.ssl_ptr != 0 && conn.ssl_ptr != ssl_ptr {
                 continue;
@@ -1314,11 +1388,11 @@ impl Correlator {
                         // closed to prevent cross-connection certificate pollution.
                         if conn.handshake.ech_offered && conn.certs.is_empty() {
                             let count = *ech_empty_candidates.get_or_insert_with(|| {
-                                self.connections
-                                    .values()
+                                cookies
+                                    .iter()
+                                    .filter_map(|c_key| self.connections.get(c_key))
                                     .filter(|cand| {
-                                        cand.pid == pid
-                                            && cand.handshake.ech_offered
+                                        cand.handshake.ech_offered
                                             && cand.certs.is_empty()
                                             && !(ssl_ptr != 0
                                                 && cand.ssl_ptr != 0
@@ -1360,11 +1434,11 @@ impl Correlator {
                     } else if !ssl_matched {
                         if conn.handshake.ech_offered && conn.certs.is_empty() {
                             let count = *ech_empty_candidates.get_or_insert_with(|| {
-                                self.connections
-                                    .values()
+                                cookies
+                                    .iter()
+                                    .filter_map(|c_key| self.connections.get(c_key))
                                     .filter(|cand| {
-                                        cand.pid == pid
-                                            && cand.handshake.ech_offered
+                                        cand.handshake.ech_offered
                                             && cand.certs.is_empty()
                                             && !(ssl_ptr != 0
                                                 && cand.ssl_ptr != 0
@@ -1400,8 +1474,12 @@ impl Correlator {
             let candidate = (score, delta, cookie);
             match best {
                 None => best = Some(candidate),
-                Some((best_score, best_delta, _)) => {
-                    if score > best_score || (score == best_score && delta < best_delta) {
+                Some((best_score, best_delta, best_cookie)) => {
+                    if score > best_score
+                        || (score == best_score
+                            && (delta < best_delta
+                                || (delta == best_delta && cookie < best_cookie)))
+                    {
                         best = Some(candidate);
                     }
                 }
@@ -1455,7 +1533,7 @@ impl Correlator {
                 entries.select_nth_unstable_by_key(to_evict, |&(ts, cookie)| (ts, cookie));
             }
             for &(_, cookie) in &entries[..to_evict] {
-                self.connections.remove(&cookie);
+                self.remove_connection(cookie);
             }
             self.prune_quic_indices();
         }
@@ -1467,15 +1545,24 @@ impl Correlator {
         }
         let inc_ttl = self.incomplete_ttl_ns;
         let cmp_ttl = self.completed_ttl_ns;
-        self.connections.retain(|_, conn| {
+        let mut evicted: Vec<(u32, u64)> = Vec::new();
+        self.connections.retain(|&cookie, conn| {
             let age = now_ns.saturating_sub(conn.last_seen_ns);
             let ttl = if conn.is_completed() {
                 cmp_ttl
             } else {
                 inc_ttl
             };
-            age <= ttl
+            if age <= ttl {
+                true
+            } else {
+                evicted.push((conn.pid, cookie));
+                false
+            }
         });
+        for (pid, cookie) in evicted {
+            self.unindex_connection_pid(pid, cookie);
+        }
         self.prune_quic_indices();
         let max_orphan_age = MEMORY_BIO_WINDOW_NS.saturating_mul(2);
         let mut new_count = 0usize;

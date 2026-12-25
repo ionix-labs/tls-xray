@@ -48,13 +48,18 @@ fn is_private_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // RFC 6598 CGNAT 100.64.0.0/10
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2) // RFC 5737 TEST-NET-1 192.0.2.0/24
+                || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100) // RFC 5737 TEST-NET-2 198.51.100.0/24
+                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113) // RFC 5737 TEST-NET-3 203.0.113.0/24
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // RFC 2544 benchmark 198.18.0.0/15
         }
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (seg0 & 0xfe00) == 0xfc00 // RFC 4193 ULA fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (segs[0] & 0xfe00) == 0xfc00 // RFC 4193 ULA fc00::/7
+                || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // RFC 3849 documentation 2001:db8::/32
         }
     }
 }
@@ -72,6 +77,11 @@ fn is_internal_or_private_host(host: &str) -> bool {
     }
     const INTERNAL_SUFFIXES: &[&str] = &[
         ".localhost",
+        ".test",
+        ".example",
+        ".invalid",
+        ".private",
+        ".alt",
         ".local",
         ".internal",
         ".localdomain",
@@ -117,7 +127,11 @@ fn is_internal_or_private_only(cert: &ParsedCertificate) -> bool {
             }
         }
     }
-    saw_any
+    // Certificates lacking any SAN DNS, SAN IP, or Subject CN cannot be classified PublicTrusted.
+    if !saw_any {
+        return true;
+    }
+    true
 }
 
 /// Classify a certificate's trust scope for CA/B Forum SC-081v3 enforcement vs advisory reporting.

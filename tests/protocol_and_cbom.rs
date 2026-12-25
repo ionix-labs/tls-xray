@@ -33,10 +33,10 @@ use tls_xray::model::{
 };
 use tls_xray::probe::cgroup::parse_proc_cgroup;
 use tls_xray::probe::discovery::{
-    is_tls_lib_filename, is_tls_lib_name, process_discovery_candidates, strip_elf_symbol_version,
-    validate_elf_host_header, CandidateInspection, DiscoveryCache, DiscoveryCandidate,
-    ElfReadBudget, UprobeLinkRegistry, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64,
-    MAX_ATTACHED_INODES, MAX_ELF_TOTAL_READ_BYTES,
+    is_tls_lib_filename, is_tls_lib_name, process_discovery_candidates, resolve_confined_root_with,
+    strip_elf_symbol_version, validate_elf_host_header, CandidateInspection, CanonicalFileKey,
+    DiscoveryCache, DiscoveryCandidate, ElfReadBudget, UprobeLinkRegistry, ELF_MACHINE_AARCH64,
+    ELF_MACHINE_X86_64, MAX_ATTACHED_INODES, MAX_ELF_TOTAL_READ_BYTES,
 };
 use tls_xray::probe::{
     diagnose_bpf_load_error, is_likely_unbackported_kernel, parse_os_error_from_display,
@@ -5442,6 +5442,8 @@ fn test_r3_p1_4_and_p2_7_uprobe_registry_capacity_gate_and_evict_before_attach()
             fallback_path: None,
             dev: key.0,
             ino: key.1,
+            alt_inode: None,
+            canonical_key: None,
             check_go: false,
             is_system: false,
         });
@@ -8305,4 +8307,412 @@ fn test_v050_sc081_100d_countdown_trust_scope_risk_parity_cbom_cli_and_metrics()
     assert_eq!(snap.sc081_private_pki_advisories, 2);
     assert_eq!(snap.sc081_100d_at_risk, 3);
     assert_eq!(snap.sc081_100d_countdown_days, 80);
+}
+
+#[test]
+fn test_r2_p2_1_confined_root_symlink_resolution_and_overlayfs_dedup() {
+    use std::collections::HashMap;
+
+    // 1. Confined /proc/1/root symlink resolution: absolute symlinks, chained relative symlinks,
+    //    parent-dir clamping, and loop protection must NEVER escape the host root.
+    let root = PathBuf::from("/proc/1/root");
+    let mut links: HashMap<PathBuf, PathBuf> = HashMap::new();
+    links.insert(root.join("lib64"), PathBuf::from("/usr/lib64"));
+    links.insert(
+        root.join("usr").join("lib64").join("libssl.so.3"),
+        PathBuf::from("/opt/openssl-4.0/lib64/libssl.so.4"),
+    );
+    links.insert(
+        root.join("opt")
+            .join("openssl-4.0")
+            .join("lib64")
+            .join("libssl.so.4"),
+        PathBuf::from("../../../../opt/real/libssl.so.4.0.4"),
+    );
+    links.insert(
+        root.join("usr").join("lib64").join("loop_a.so"),
+        PathBuf::from("/usr/lib64/loop_b.so"),
+    );
+    links.insert(
+        root.join("usr").join("lib64").join("loop_b.so"),
+        PathBuf::from("loop_a.so"),
+    );
+
+    let (full, logical) = resolve_confined_root_with(&root, Path::new("/lib64/libssl.so.3"), |p| {
+        Ok(links.get(p).cloned())
+    })
+    .expect("chained confined symlink resolution should succeed");
+    assert_eq!(
+        full,
+        root.join("opt").join("real").join("libssl.so.4.0.4"),
+        "absolute and ../../../../ symlinks must remain confined under /proc/1/root"
+    );
+    assert_eq!(
+        logical,
+        PathBuf::from("/")
+            .join("opt")
+            .join("real")
+            .join("libssl.so.4.0.4")
+    );
+
+    // Symlink loop must fail cleanly instead of hanging.
+    let loop_err = resolve_confined_root_with(&root, Path::new("/usr/lib64/loop_a.so"), |p| {
+        Ok(links.get(p).cloned())
+    });
+    assert!(loop_err.is_err(), "symlink loop must fail closed");
+
+    // Real filesystem symlink test on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::symlink;
+        use tls_xray::probe::discovery::resolve_confined_root_path;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tls_xray_confined_symlink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("usr/lib64")).unwrap();
+        std::fs::create_dir_all(tmp.join("opt/real")).unwrap();
+        std::fs::write(tmp.join("opt/real/libssl.so.4.0.4"), vec![0u8; 128]).unwrap();
+        symlink("/usr/lib64", tmp.join("lib64")).unwrap();
+        symlink(
+            "/opt/real/libssl.so.4.0.4",
+            tmp.join("usr/lib64/libssl.so.4"),
+        )
+        .unwrap();
+
+        let (fs_full, fs_logical) =
+            resolve_confined_root_path(&tmp, Path::new("/lib64/libssl.so.4"))
+                .expect("real confined symlink must resolve inside tmp root");
+        assert_eq!(fs_full, tmp.join("opt/real/libssl.so.4.0.4"));
+        assert_eq!(fs_logical, PathBuf::from("/opt/real/libssl.so.4.0.4"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // 2. Overlayfs (dev, ino) mismatch dedup:
+    //    Case A: SYS_DIRS attaches via overlay stat inode (dev=90, ino=100) + canonical_key;
+    //    subsequent /proc/<pid>/maps candidate with backing inode (dev=8, ino=5000) + alt_inode=(90,100)
+    //    and same canonical_key MUST NOT duplicate-attach.
+    let ck = CanonicalFileKey {
+        mnt_ns_dev: 4,
+        mnt_ns_ino: 4026532200,
+        logical_path: PathBuf::from("/usr/lib64/libssl.so.3.5.10"),
+    };
+    let sys_cand = DiscoveryCandidate {
+        path: PathBuf::from("/usr/lib64/libssl.so.3.5.10"),
+        fallback_path: None,
+        dev: 90,
+        ino: 100,
+        alt_inode: None,
+        canonical_key: Some(ck.clone()),
+        check_go: false,
+        is_system: true,
+    };
+    let maps_cand = DiscoveryCandidate {
+        path: PathBuf::from("/proc/1234/root/usr/lib64/libssl.so.3.5.10"),
+        fallback_path: Some(PathBuf::from("/usr/lib64/libssl.so.3.5.10")),
+        dev: 8,
+        ino: 5000,
+        alt_inode: Some((90, 100)),
+        canonical_key: Some(ck.clone()),
+        check_go: false,
+        is_system: false,
+    };
+
+    let mut reg = UprobeLinkRegistry::<u32>::new(16, 3);
+    let mut cache = DiscoveryCache::new();
+    let mut inspect_calls = 0usize;
+    let attached = process_discovery_candidates(
+        &[sys_cand.clone(), maps_cand.clone()],
+        None,
+        &mut reg,
+        &mut cache,
+        false,
+        |c| {
+            inspect_calls += 1;
+            CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system))
+        },
+        |r, &(dev, ino, ref path, is_sys)| r.insert((dev, ino), path.clone(), is_sys, vec![1u32]),
+    );
+    assert_eq!(
+        attached, 1,
+        "overlayfs SYS_DIRS + /proc/maps must attach once"
+    );
+    assert_eq!(
+        inspect_calls, 1,
+        "duplicate overlayfs candidate must skip ELF inspection"
+    );
+    assert_eq!(reg.len(), 1);
+
+    //    Case B: Reverse order (/proc/<pid>/maps attaches first with backing inode + alt_inode,
+    //    then SYS_DIRS scans overlay stat inode) -> still attaches once, stays alive via alias,
+    //    and cleans up aliases upon eviction!
+    let mut reg2 = UprobeLinkRegistry::<u32>::new(16, 2);
+    let mut cache2 = DiscoveryCache::new();
+    let mut inspect_calls2 = 0usize;
+    let attached2 = process_discovery_candidates(
+        &[maps_cand.clone(), sys_cand.clone()],
+        None,
+        &mut reg2,
+        &mut cache2,
+        false,
+        |c| {
+            inspect_calls2 += 1;
+            CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system))
+        },
+        |r, &(dev, ino, ref path, is_sys)| r.insert((dev, ino), path.clone(), is_sys, vec![1u32]),
+    );
+    assert_eq!(
+        attached2, 1,
+        "reverse-order /proc/maps + SYS_DIRS must attach once"
+    );
+    assert_eq!(inspect_calls2, 1);
+
+    // Liveness check using only the overlayfs alias inode keeps the primary entry alive.
+    let alias_live: HashSet<(u64, u64)> = [(90, 100)].into_iter().collect();
+    for _ in 0..3 {
+        let _ = process_discovery_candidates(
+            &[],
+            Some(&alias_live),
+            &mut reg2,
+            &mut cache2,
+            false,
+            |_| CandidateInspection::<()>::NoSymbols,
+            |_, _| false,
+        );
+    }
+    assert_eq!(
+        reg2.len(),
+        1,
+        "live overlayfs alias must prevent premature eviction"
+    );
+
+    // Once neither backing nor alias inode is live for 2 rounds, eviction clears aliases cleanly.
+    let empty_live: HashSet<(u64, u64)> = HashSet::new();
+    for _ in 0..2 {
+        let _ = process_discovery_candidates(
+            &[],
+            Some(&empty_live),
+            &mut reg2,
+            &mut cache2,
+            false,
+            |_| CandidateInspection::<()>::NoSymbols,
+            |_, _| false,
+        );
+    }
+    assert_eq!(reg2.len(), 0);
+    assert!(!cache2.is_known_candidate(&sys_cand));
+    assert!(!cache2.is_known_candidate(&maps_cand));
+}
+
+#[test]
+fn test_r2_p2_2_sc081_empty_identifiers_and_rfc_reserved_ranges() {
+    use tls_xray::x509::{classify_cert_trust_scope, CertTrustScope};
+
+    let nb = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+    let na = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let base_cert = || {
+        let mut c = synthetic_cert(nb, na, false, "1.2.840.10045.4.3.2");
+        c.subject_cn = None;
+        c.san_dns.clear();
+        c.san_ips.clear();
+        c.is_self_signed = false;
+        c.has_ct_scts = true;
+        c.has_cabf_policy_oid = true;
+        c
+    };
+
+    // Empty SAN DNS, empty SAN IPs, and subject_cn == None MUST NEVER be classified PublicTrusted.
+    let empty_id_cert = base_cert();
+    assert_eq!(
+        classify_cert_trust_scope(&empty_id_cert),
+        CertTrustScope::LikelyPrivatePki
+    );
+
+    // RFC 2606 (.test, .example, .invalid, .localhost) + .private + .alt -> LikelyPrivatePki
+    for host in [
+        "api.service.test",
+        "portal.example",
+        "broken.invalid",
+        "app.localhost",
+        "db.mesh.private",
+        "overlay.alt",
+    ] {
+        let mut c = base_cert();
+        c.san_dns = vec![host.to_string()];
+        assert_eq!(
+            classify_cert_trust_scope(&c),
+            CertTrustScope::LikelyPrivatePki,
+            "reserved/private DNS '{host}' must classify as LikelyPrivatePki"
+        );
+    }
+
+    // RFC 5737 (192.0.2/24, 198.51.100/24, 203.0.113/24), RFC 2544 (198.18/15), RFC 3849 (2001:db8::/32)
+    for ip in [
+        "192.0.2.10",
+        "198.51.100.42",
+        "203.0.113.99",
+        "198.18.0.1",
+        "198.19.255.254",
+        "2001:db8::1",
+        "2001:db8:abcd::42",
+    ] {
+        let mut c = base_cert();
+        c.san_ips = vec![ip.to_string()];
+        assert_eq!(
+            classify_cert_trust_scope(&c),
+            CertTrustScope::LikelyPrivatePki,
+            "reserved/documentation IP '{ip}' must classify as LikelyPrivatePki"
+        );
+    }
+
+    // Public DNS & public IPs with public CA signals still classify PublicTrusted.
+    let mut pub_dns = base_cert();
+    pub_dns.san_dns = vec!["api.cloudflare.com".to_string()];
+    assert_eq!(
+        classify_cert_trust_scope(&pub_dns),
+        CertTrustScope::PublicTrusted
+    );
+
+    let mut pub_v4 = base_cert();
+    pub_v4.san_ips = vec!["1.1.1.1".to_string()];
+    assert_eq!(
+        classify_cert_trust_scope(&pub_v4),
+        CertTrustScope::PublicTrusted
+    );
+
+    let mut pub_v6 = base_cert();
+    pub_v6.san_ips = vec!["2606:4700:4700::1111".to_string()];
+    assert_eq!(
+        classify_cert_trust_scope(&pub_v6),
+        CertTrustScope::PublicTrusted
+    );
+}
+
+#[test]
+fn test_r2_p2_3_correlator_pid_secondary_index_sync_match_evict_cleanup() {
+    let mut corr = Correlator::with_limits(4, 4).with_ttls(1_000_000_000, 2_000_000_000);
+    let ch_body = build_client_hello_body(
+        "idx.example.com",
+        &["h2"],
+        &[0x1302],
+        &[TLS_VERSION_1_3],
+        &[0x11EC],
+        &[(0x11EC, 32)],
+        false,
+    );
+    let ch = wrap_tls_record(0x16, 0x0301, &wrap_handshake_msg(0x01, &ch_body));
+    let leaf_der = generate_test_cert_der("idx.example.com", &["idx.example.com"], &[], false);
+
+    // 1. Insert connections across multiple PIDs, including a connection starting with pid=0
+    //    whose pid later populates to 2002 via metadata update.
+    corr.ingest(KernelEvent {
+        ts_ns: 100_000_000,
+        sock_cookie: 101,
+        cgroup_id: 0,
+        ssl_ptr: 0,
+        kind: EventKind::TlsTx,
+        pid: 0,
+        tid: 0,
+        verify_ret: 0,
+        src_ip: None,
+        dst_ip: None,
+        src_port: 40001,
+        dst_port: 443,
+        cert_source: CertSource::PeerD2i,
+        cert_index: 0,
+        flags: 0,
+        comm: String::new(),
+        payload: ch.clone(),
+    });
+    assert_eq!(corr.pid_indexed_connections(0), 1);
+    assert_eq!(corr.pid_index_total(), 1);
+
+    // Updating metadata with pid=2002 must move cookie 101 from pid 0 to pid 2002.
+    corr.ingest(KernelEvent {
+        ts_ns: 110_000_000,
+        sock_cookie: 101,
+        cgroup_id: 0,
+        ssl_ptr: 0,
+        kind: EventKind::TlsRx,
+        pid: 2002,
+        tid: 2002,
+        verify_ret: 0,
+        src_ip: None,
+        dst_ip: None,
+        src_port: 40001,
+        dst_port: 443,
+        cert_source: CertSource::PeerD2i,
+        cert_index: 0,
+        flags: 0,
+        comm: "worker".to_string(),
+        payload: vec![],
+    });
+    assert_eq!(corr.pid_indexed_connections(0), 0);
+    assert_eq!(corr.pid_indexed_connections(2002), 1);
+    assert_eq!(corr.pid_index_total(), corr.active_count());
+
+    // 2. Orphan Memory BIO DER event for pid=2002 resolves via O(K) pid index.
+    corr.ingest(KernelEvent {
+        ts_ns: 120_000_000,
+        sock_cookie: 0,
+        cgroup_id: 0,
+        ssl_ptr: 0,
+        kind: EventKind::X509Der,
+        pid: 2002,
+        tid: 2002,
+        verify_ret: 0,
+        src_ip: None,
+        dst_ip: None,
+        src_port: 0,
+        dst_port: 0,
+        cert_source: CertSource::GoX509,
+        cert_index: 0,
+        flags: 0,
+        comm: "worker".to_string(),
+        payload: leaf_der,
+    });
+    let obs = corr.observations();
+    assert_eq!(obs.len(), 1);
+    assert!(
+        obs[0].leaf_cert.is_some(),
+        "orphan DER must attach via pid secondary index after pid 0 -> 2002 transition"
+    );
+
+    // 3. Fill beyond max_connections=4 to trigger capacity eviction; secondary index must stay exact.
+    for i in 0u64..6 {
+        corr.ingest(KernelEvent {
+            ts_ns: 200_000_000 + i * 10_000_000,
+            sock_cookie: 200 + i,
+            cgroup_id: 0,
+            ssl_ptr: 0,
+            kind: EventKind::TlsTx,
+            pid: 3000 + (i as u32 % 3),
+            tid: 3000,
+            verify_ret: 0,
+            src_ip: None,
+            dst_ip: None,
+            src_port: 41000 + i as u16,
+            dst_port: 443,
+            cert_source: CertSource::PeerD2i,
+            cert_index: 0,
+            flags: 0,
+            comm: "curl".to_string(),
+            payload: ch.clone(),
+        });
+        assert_eq!(
+            corr.pid_index_total(),
+            corr.active_count(),
+            "secondary pid index count must strictly match active_count after capacity eviction"
+        );
+    }
+
+    // 4. TTL expiration clears both primary connections map and secondary pid index completely.
+    corr.evict_expired_at(10_000_000_000);
+    assert_eq!(corr.active_count(), 0);
+    assert_eq!(corr.pid_index_total(), 0);
+    assert_eq!(corr.pid_indexed_connections(2002), 0);
+    assert_eq!(corr.pid_indexed_connections(3000), 0);
 }

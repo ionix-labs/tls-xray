@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 use std::fs::{self, File, OpenOptions};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "linux")]
@@ -106,6 +107,118 @@ const fn host_elf_machine() -> u16 {
 pub const MAX_NEGATIVE_INODES: usize = 8_192;
 pub const MAX_ATTACHED_INODES: usize = 256;
 pub const EVICT_AFTER_MISSED_ROUNDS: u32 = 3;
+pub const MAX_CONFINED_SYMLINK_HOPS: usize = 16;
+
+/// Mount-namespace-scoped canonical file identity used to deduplicate overlayfs `(dev, ino)`
+/// mismatches between `stat(2)` on container/host system paths and `/proc/[pid]/maps` backing inodes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CanonicalFileKey {
+    pub mnt_ns_dev: u64,
+    pub mnt_ns_ino: u64,
+    pub logical_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+enum PathStep {
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn path_to_steps(path: &Path) -> Vec<PathStep> {
+    let mut steps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => steps.push(PathStep::Root),
+            Component::CurDir => {}
+            Component::ParentDir => steps.push(PathStep::Parent),
+            Component::Normal(seg) => steps.push(PathStep::Normal(seg.to_os_string())),
+        }
+    }
+    steps
+}
+
+fn join_under_root(root: &Path, parts: &[OsString]) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for part in parts {
+        out.push(part);
+    }
+    out
+}
+
+fn build_logical_path(parts: &[OsString]) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for part in parts {
+        out.push(part);
+    }
+    out
+}
+
+/// Resolve `logical_path` confined strictly inside `root` (e.g. `/proc/1/root`), following both
+/// relative and absolute symlinks relative to `root` without ever escaping `root`, using a
+/// caller-supplied `read_link_fn` (`Ok(Some(target))` for symlinks, `Ok(None)` for regular files/dirs).
+pub fn resolve_confined_root_with<F>(
+    root: &Path,
+    logical_path: &Path,
+    mut read_link_fn: F,
+) -> Result<(PathBuf, PathBuf)>
+where
+    F: FnMut(&Path) -> Result<Option<PathBuf>>,
+{
+    let mut queue: VecDeque<PathStep> = path_to_steps(logical_path).into();
+    let mut resolved: Vec<OsString> = Vec::new();
+    let mut hops: usize = 0;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Root => resolved.clear(),
+            PathStep::Parent => {
+                resolved.pop();
+            }
+            PathStep::Normal(seg) => {
+                resolved.push(seg);
+                let current = join_under_root(root, &resolved);
+                if let Some(target) = read_link_fn(&current)? {
+                    hops += 1;
+                    if hops > MAX_CONFINED_SYMLINK_HOPS {
+                        bail!(
+                            "symlink resolution exceeded {MAX_CONFINED_SYMLINK_HOPS} hops under {}",
+                            root.display()
+                        );
+                    }
+                    if target.is_absolute() {
+                        resolved.clear();
+                    } else {
+                        resolved.pop();
+                    }
+                    let target_steps = path_to_steps(&target);
+                    for s in target_steps.into_iter().rev() {
+                        queue.push_front(s);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((
+        join_under_root(root, &resolved),
+        build_logical_path(&resolved),
+    ))
+}
+
+/// Resolve `logical_path` confined strictly under `root` on the real filesystem, ensuring absolute
+/// symlinks inside `/proc/1/root` (or `/proc/[pid]/root`) resolve relative to `root` rather than
+/// escaping back to the container's own `/`.
+pub fn resolve_confined_root_path(root: &Path, logical_path: &Path) -> Result<(PathBuf, PathBuf)> {
+    resolve_confined_root_with(root, logical_path, |candidate| {
+        let meta = std::fs::symlink_metadata(candidate)?;
+        if meta.file_type().is_symlink() {
+            Ok(Some(std::fs::read_link(candidate)?))
+        } else {
+            Ok(None)
+        }
+    })
+}
 
 static UPROBE_CAPACITY_REJECTIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -194,6 +307,10 @@ pub fn is_tls_lib_filename(path: &Path) -> bool {
 pub struct DiscoveryCache {
     /// Backing `(dev, ino)` inodes that currently have uprobes attached.
     pub attached_inodes: HashSet<(u64, u64)>,
+    /// Secondary `(dev, ino)` aliases (overlayfs `stat(2)` inode vs `/proc/*/maps` backing inode) -> primary attached key.
+    pub attached_inode_aliases: HashMap<(u64, u64), (u64, u64)>,
+    /// Canonical `(mnt_ns, logical_path)` keys -> primary attached key.
+    pub attached_canonical_keys: HashMap<CanonicalFileKey, (u64, u64)>,
     /// Backing `(dev, ino)` inodes inspected with 0 matching TLS/Go symbols.
     pub negative_inodes: HashSet<(u64, u64)>,
     /// Backing `(dev, ino)` inodes skipped while `UprobeLinkRegistry` is full (prevents 3s ELF parse storms).
@@ -208,8 +325,27 @@ impl DiscoveryCache {
 
     pub fn is_known(&self, key: &(u64, u64)) -> bool {
         self.attached_inodes.contains(key)
+            || self.attached_inode_aliases.contains_key(key)
             || self.negative_inodes.contains(key)
             || self.capacity_rejected_inodes.contains(key)
+    }
+
+    pub fn is_known_candidate(&self, cand: &DiscoveryCandidate) -> bool {
+        let primary = (cand.dev, cand.ino);
+        if self.is_known(&primary) {
+            return true;
+        }
+        if let Some(alt) = cand.alt_inode {
+            if self.is_known(&alt) {
+                return true;
+            }
+        }
+        if let Some(ref ck) = cand.canonical_key {
+            if self.attached_canonical_keys.contains_key(ck) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn mark_attached(&mut self, key: (u64, u64)) {
@@ -218,8 +354,52 @@ impl DiscoveryCache {
         self.attached_inodes.insert(key);
     }
 
+    pub fn mark_attached_candidate(&mut self, cand: &DiscoveryCandidate) {
+        let primary = (cand.dev, cand.ino);
+        self.mark_attached(primary);
+        if let Some(alt) = cand.alt_inode {
+            if alt != primary {
+                self.negative_inodes.remove(&alt);
+                self.capacity_rejected_inodes.remove(&alt);
+                self.attached_inode_aliases.insert(alt, primary);
+            }
+        }
+        if let Some(ref ck) = cand.canonical_key {
+            self.attached_canonical_keys.insert(ck.clone(), primary);
+        }
+    }
+
+    /// Resolve a secondary inode alias or canonical path back to its primary attached `(dev, ino)` key.
+    pub fn attached_primary_for_alias(
+        &self,
+        inode: (u64, u64),
+        alt_inode: Option<(u64, u64)>,
+        canonical_key: Option<&CanonicalFileKey>,
+    ) -> Option<(u64, u64)> {
+        if self.attached_inodes.contains(&inode) {
+            return Some(inode);
+        }
+        if let Some(&primary) = self.attached_inode_aliases.get(&inode) {
+            return Some(primary);
+        }
+        if let Some(alt) = alt_inode {
+            if self.attached_inodes.contains(&alt) {
+                return Some(alt);
+            }
+            if let Some(&primary) = self.attached_inode_aliases.get(&alt) {
+                return Some(primary);
+            }
+        }
+        if let Some(ck) = canonical_key {
+            if let Some(&primary) = self.attached_canonical_keys.get(ck) {
+                return Some(primary);
+            }
+        }
+        None
+    }
+
     pub fn mark_negative(&mut self, key: (u64, u64)) {
-        if self.attached_inodes.contains(&key) {
+        if self.attached_inodes.contains(&key) || self.attached_inode_aliases.contains_key(&key) {
             return;
         }
         if self.negative_inodes.len() >= MAX_NEGATIVE_INODES {
@@ -231,7 +411,10 @@ impl DiscoveryCache {
     /// Record an inode skipped because the uprobe registry reached its hard cap.
     /// Returns `true` the first time `key` is rejected in the current full-capacity window.
     pub fn mark_capacity_rejected(&mut self, key: (u64, u64)) -> bool {
-        if self.attached_inodes.contains(&key) || self.capacity_rejected_inodes.contains(&key) {
+        if self.attached_inodes.contains(&key)
+            || self.attached_inode_aliases.contains_key(&key)
+            || self.capacity_rejected_inodes.contains(&key)
+        {
             return false;
         }
         if self.capacity_rejected_inodes.len() >= MAX_NEGATIVE_INODES {
@@ -256,12 +439,17 @@ impl DiscoveryCache {
     /// Remove evicted inodes from `attached_inodes`, clear deferred capacity-rejected inodes when
     /// slots were freed, and prune stale non-live `negative_inodes`.
     pub fn evict_inodes(&mut self, evicted: &[(u64, u64)], live_inodes: &HashSet<(u64, u64)>) {
-        for key in evicted {
-            self.attached_inodes.remove(key);
-            self.negative_inodes.remove(key);
-            self.capacity_rejected_inodes.remove(key);
-        }
         if !evicted.is_empty() {
+            let evicted_set: HashSet<(u64, u64)> = evicted.iter().copied().collect();
+            for key in &evicted_set {
+                self.attached_inodes.remove(key);
+                self.negative_inodes.remove(key);
+                self.capacity_rejected_inodes.remove(key);
+            }
+            self.attached_inode_aliases
+                .retain(|_, primary| !evicted_set.contains(primary));
+            self.attached_canonical_keys
+                .retain(|_, primary| !evicted_set.contains(primary));
             self.capacity_rejected_inodes.clear();
         } else if !live_inodes.is_empty() && !self.capacity_rejected_inodes.is_empty() {
             // Reclaim exited processes' overflow inodes on every scan round so sustained full-cap
@@ -282,6 +470,8 @@ pub struct DiscoveryCandidate {
     pub fallback_path: Option<PathBuf>,
     pub dev: u64,
     pub ino: u64,
+    pub alt_inode: Option<(u64, u64)>,
+    pub canonical_key: Option<CanonicalFileKey>,
     pub check_go: bool,
     pub is_system: bool,
 }
@@ -334,8 +524,19 @@ where
     FAttach: FnMut(&mut UprobeLinkRegistry<L>, &T) -> bool,
 {
     if let Some(live) = live_inodes {
-        let evicted = registry.record_scan_round(live);
-        cache.evict_inodes(&evicted, live);
+        let mut expanded_live: Option<HashSet<(u64, u64)>> = None;
+        if !cache.attached_inode_aliases.is_empty() {
+            for (alias, &primary) in &cache.attached_inode_aliases {
+                if live.contains(alias) && !live.contains(&primary) {
+                    expanded_live
+                        .get_or_insert_with(|| live.clone())
+                        .insert(primary);
+                }
+            }
+        }
+        let effective_live = expanded_live.as_ref().unwrap_or(live);
+        let evicted = registry.record_scan_round(effective_live);
+        cache.evict_inodes(&evicted, effective_live);
     }
     if !registry.is_full() && !cache.capacity_rejected_inodes.is_empty() {
         cache.clear_capacity_rejected();
@@ -346,7 +547,7 @@ where
 
     for cand in candidates {
         let key = (cand.dev, cand.ino);
-        if cache.is_known(&key) {
+        if cache.is_known_candidate(cand) {
             continue;
         }
         if !registry.can_attach(&key) {
@@ -356,7 +557,7 @@ where
         match inspect(cand) {
             CandidateInspection::Target(target) => {
                 if attach(registry, &target) {
-                    cache.mark_attached(key);
+                    cache.mark_attached_candidate(cand);
                     attached_count += 1;
                 } else if !registry.can_attach(&key) {
                     record_capacity_rejection(
@@ -911,12 +1112,15 @@ pub fn inspect_candidate(cand: &DiscoveryCandidate) -> CandidateInspection<Libra
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn collect_candidate_for_path(
     path: &Path,
+    canonical_key: Option<CanonicalFileKey>,
     check_go: bool,
     is_system: bool,
     cache: &DiscoveryCache,
     batch_seen: &mut HashSet<(u64, u64)>,
+    batch_seen_canonical: &mut HashSet<CanonicalFileKey>,
     live_inodes: &mut HashSet<(u64, u64)>,
     out: &mut Vec<DiscoveryCandidate>,
 ) {
@@ -926,17 +1130,25 @@ fn collect_candidate_for_path(
     }
     let key = (meta.dev(), meta.ino());
     live_inodes.insert(key);
-    if cache.attached_inodes.contains(&key)
-        || cache.negative_inodes.contains(&key)
-        || !batch_seen.insert(key)
-    {
+    if let Some(primary) = cache.attached_primary_for_alias(key, None, canonical_key.as_ref()) {
+        live_inodes.insert(primary);
         return;
+    }
+    if cache.is_known(&key) || !batch_seen.insert(key) {
+        return;
+    }
+    if let Some(ref ck) = canonical_key {
+        if !batch_seen_canonical.insert(ck.clone()) {
+            return;
+        }
     }
     out.push(DiscoveryCandidate {
         path: path.to_path_buf(),
         fallback_path: None,
         dev: key.0,
         ino: key.1,
+        alt_inode: None,
+        canonical_key,
         check_go,
         is_system,
     });
@@ -947,6 +1159,7 @@ fn collect_candidates_for_pid_with_seen(
     pid: u32,
     cache: &DiscoveryCache,
     batch_seen: &mut HashSet<(u64, u64)>,
+    batch_seen_canonical: &mut HashSet<CanonicalFileKey>,
     live_inodes: &mut HashSet<(u64, u64)>,
     out: &mut Vec<DiscoveryCandidate>,
 ) {
@@ -959,7 +1172,9 @@ fn collect_candidates_for_pid_with_seen(
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .filter(|s| s.starts_with('/') && !s.ends_with(" (deleted)"));
-    let allow_host_fallback = same_mnt_ns(pid);
+    let pid_mnt_ns = mnt_ns_id(Some(pid));
+    let allow_host_fallback = pid_mnt_ns.is_some() && pid_mnt_ns == mnt_ns_id(None);
+    let proc_root = PathBuf::from(format!("/proc/{pid}/root"));
 
     for line in maps.lines() {
         let Some((dev, ino, mapped)) = parse_maps_exec_entry(line) else {
@@ -972,17 +1187,57 @@ fn collect_candidates_for_pid_with_seen(
         }
         let backing_key = (dev, ino);
         live_inodes.insert(backing_key);
-        if cache.attached_inodes.contains(&backing_key)
-            || cache.negative_inodes.contains(&backing_key)
+
+        let (resolved_proc_path, logical_path) =
+            resolve_confined_root_path(&proc_root, Path::new(mapped)).unwrap_or_else(|_| {
+                (
+                    PathBuf::from(format!("/proc/{pid}/root{mapped}")),
+                    PathBuf::from(mapped),
+                )
+            });
+        let stat_inode = fs::metadata(&resolved_proc_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+            .filter(|&k| k != backing_key);
+        if let Some(alt) = stat_inode {
+            live_inodes.insert(alt);
+        }
+        let canonical_key = pid_mnt_ns.map(|(mnt_ns_dev, mnt_ns_ino)| CanonicalFileKey {
+            mnt_ns_dev,
+            mnt_ns_ino,
+            logical_path: logical_path.clone(),
+        });
+
+        if let Some(primary) =
+            cache.attached_primary_for_alias(backing_key, stat_inode, canonical_key.as_ref())
+        {
+            live_inodes.insert(primary);
+            continue;
+        }
+        if cache.is_known(&backing_key)
+            || stat_inode.is_some_and(|alt| cache.is_known(&alt))
             || !batch_seen.insert(backing_key)
         {
             continue;
         }
+        if let Some(alt) = stat_inode {
+            if !batch_seen.insert(alt) {
+                continue;
+            }
+        }
+        if let Some(ref ck) = canonical_key {
+            if !batch_seen_canonical.insert(ck.clone()) {
+                continue;
+            }
+        }
+
         out.push(DiscoveryCandidate {
-            path: PathBuf::from(format!("/proc/{pid}/root{mapped}")),
-            fallback_path: allow_host_fallback.then(|| PathBuf::from(mapped)),
+            path: resolved_proc_path,
+            fallback_path: allow_host_fallback.then_some(logical_path),
             dev,
             ino,
+            alt_inode: stat_inode,
+            canonical_key,
             check_go: is_main_exe,
             is_system: false,
         });
@@ -994,11 +1249,13 @@ fn collect_candidates_for_pid_with_seen(
 pub fn collect_candidates_for_pid(pid: u32, cache: &DiscoveryCache) -> Vec<DiscoveryCandidate> {
     let mut candidates = Vec::new();
     let mut batch_seen = HashSet::new();
+    let mut batch_seen_canonical = HashSet::new();
     let mut live_inodes = HashSet::new();
     collect_candidates_for_pid_with_seen(
         pid,
         cache,
         &mut batch_seen,
+        &mut batch_seen_canonical,
         &mut live_inodes,
         &mut candidates,
     );
@@ -1015,15 +1272,34 @@ pub fn collect_discovery_candidates(
 ) -> CandidateScanResult {
     let mut candidates = Vec::new();
     let mut batch_seen = HashSet::new();
+    let mut batch_seen_canonical = HashSet::new();
     let mut live_inodes = HashSet::new();
+    let self_mnt_ns = mnt_ns_id(None);
 
     for p in explicit_paths {
+        let (resolved_path, canonical_key) = if p.is_absolute() {
+            match resolve_confined_root_path(Path::new("/"), p) {
+                Ok((full, logical)) => (
+                    full,
+                    self_mnt_ns.map(|(mnt_ns_dev, mnt_ns_ino)| CanonicalFileKey {
+                        mnt_ns_dev,
+                        mnt_ns_ino,
+                        logical_path: logical,
+                    }),
+                ),
+                Err(_) => (p.clone(), None),
+            }
+        } else {
+            (p.clone(), None)
+        };
         collect_candidate_for_path(
-            p,
+            &resolved_path,
+            canonical_key,
             true,
             true,
             cache,
             &mut batch_seen,
+            &mut batch_seen_canonical,
             &mut live_inodes,
             &mut candidates,
         );
@@ -1045,47 +1321,78 @@ pub fn collect_discovery_candidates(
             "/opt/openssl/lib64",
             "/opt/openssl/lib",
         ];
-        let scan_sys_dir = |dir_path: &Path,
-                            cache: &DiscoveryCache,
-                            batch_seen: &mut HashSet<(u64, u64)>,
-                            live_inodes: &mut HashSet<(u64, u64)>,
-                            candidates: &mut Vec<DiscoveryCandidate>| {
-            let Ok(entries) = fs::read_dir(dir_path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if is_tls_lib_filename(&p) {
+        let scan_sys_dir_confined =
+            |root: &Path,
+             dir: &str,
+             mnt_ns: Option<(u64, u64)>,
+             cache: &DiscoveryCache,
+             batch_seen: &mut HashSet<(u64, u64)>,
+             batch_seen_canonical: &mut HashSet<CanonicalFileKey>,
+             live_inodes: &mut HashSet<(u64, u64)>,
+             candidates: &mut Vec<DiscoveryCandidate>| {
+                let Ok((resolved_dir, logical_dir)) =
+                    resolve_confined_root_path(root, Path::new(dir))
+                else {
+                    return;
+                };
+                let Ok(entries) = fs::read_dir(&resolved_dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    if !is_tls_lib_filename(Path::new(&fname)) {
+                        continue;
+                    }
+                    let entry_logical = logical_dir.join(&fname);
+                    let Ok((resolved_file, canonical_logical)) =
+                        resolve_confined_root_path(root, &entry_logical)
+                    else {
+                        continue;
+                    };
+                    let canonical_key = mnt_ns.map(|(mnt_ns_dev, mnt_ns_ino)| CanonicalFileKey {
+                        mnt_ns_dev,
+                        mnt_ns_ino,
+                        logical_path: canonical_logical,
+                    });
                     collect_candidate_for_path(
-                        &p,
+                        &resolved_file,
+                        canonical_key,
                         false,
                         true,
                         cache,
                         batch_seen,
+                        batch_seen_canonical,
                         live_inodes,
                         candidates,
                     );
                 }
-            }
-        };
-        let host_root_differs = !same_mnt_ns(1);
+            };
+        let pid1_mnt_ns = mnt_ns_id(Some(1));
+        let host_root_differs = pid1_mnt_ns.is_some() && pid1_mnt_ns != self_mnt_ns;
+        let host_root = Path::new("/proc/1/root");
         for dir in SYS_DIRS {
-            scan_sys_dir(
-                Path::new(dir),
+            scan_sys_dir_confined(
+                Path::new("/"),
+                dir,
+                self_mnt_ns,
                 cache,
                 &mut batch_seen,
+                &mut batch_seen_canonical,
                 &mut live_inodes,
                 &mut candidates,
             );
             if host_root_differs {
                 // Inside `--pid=host` containers (Docker/Podman/Kubernetes DaemonSet), pre-attach
                 // host system TLS libraries (e.g. libgnutls.so.30, /opt/openssl-4.0/lib64/libssl.so.4)
-                // via `/proc/1/root` so short-lived host CLIs never race on-demand `/proc` discovery.
-                let host_dir = PathBuf::from(format!("/proc/1/root{dir}"));
-                scan_sys_dir(
-                    &host_dir,
+                // via `/proc/1/root` with confined symlink resolution so absolute symlinks never
+                // escape back to the container rootfs.
+                scan_sys_dir_confined(
+                    host_root,
+                    dir,
+                    pid1_mnt_ns,
                     cache,
                     &mut batch_seen,
+                    &mut batch_seen_canonical,
                     &mut live_inodes,
                     &mut candidates,
                 );
@@ -1104,6 +1411,7 @@ pub fn collect_discovery_candidates(
                 pid,
                 cache,
                 &mut batch_seen,
+                &mut batch_seen_canonical,
                 &mut live_inodes,
                 &mut candidates,
             );
@@ -1117,14 +1425,13 @@ pub fn collect_discovery_candidates(
 }
 
 #[cfg(target_os = "linux")]
-fn same_mnt_ns(pid: u32) -> bool {
-    let Ok(self_ns) = fs::metadata("/proc/self/ns/mnt") else {
-        return false;
+fn mnt_ns_id(pid: Option<u32>) -> Option<(u64, u64)> {
+    let path = match pid {
+        Some(p) => format!("/proc/{p}/ns/mnt"),
+        None => "/proc/self/ns/mnt".to_string(),
     };
-    let Ok(pid_ns) = fs::metadata(format!("/proc/{pid}/ns/mnt")) else {
-        return false;
-    };
-    self_ns.dev() == pid_ns.dev() && self_ns.ino() == pid_ns.ino()
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 #[cfg(target_os = "linux")]
