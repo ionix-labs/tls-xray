@@ -23,11 +23,12 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define MAX_REC_ITERS     12
 #define MSG_SKIP_MASK     (0x02U | 0x2000U) /* MSG_PEEK | MSG_ERRQUEUE (UDP allows MSG_TRUNC; TCP fails closed on MSG_TRUNC_FLAG) */
 #define MSG_TRUNC_FLAG    0x20U             /* MSG_TRUNC: fail-closed on TCP (never read stale user buffer) */
-#define TLS_ACTIVE_NS        5000000000ULL
-#define GO_CERT_BUDGET       16U
-#define GO_SELFSIGNED_BUDGET 4U
-#define GO_REFILL_INTERVAL_NS 250000000ULL /* 250 ms saturated token refill window */
-#define GO_REFILL_STEP       4U
+#define TLS_ACTIVE_NS          5000000000ULL
+#define GO_CERT_BUDGET         16U
+#define GO_SELFSIGNED_BUDGET   4U
+#define GNUTLS_FALLBACK_BUDGET 16U
+#define GO_REFILL_INTERVAL_NS  250000000ULL /* 250 ms saturated token refill window */
+#define GO_REFILL_STEP         4U
 
 #define QUIC_V1_MAGIC     0x00000001U
 #define QUIC_V2_MAGIC     0x6b3343cfU
@@ -106,6 +107,7 @@ struct gnutls_datum_abi {
 struct gnutls_vfy_ctx {
     __u64 session;
     __u64 status_ptr;
+    __u64 enter_ns;
     __u32 depth;
     __u32 _pad;
 };
@@ -115,6 +117,8 @@ struct tgid_tls_state {
     __u64 last_refill_ns;
     __s32 go_cert_budget;
     __s32 go_selfsigned_budget;
+    __s32 gnutls_fallback_budget;
+    __u32 _pad;
 };
 
 struct tls_xray_scratch_l1 {
@@ -218,6 +222,7 @@ static __always_inline void stamp_tgid_tls_active(void) {
             .last_refill_ns = now,
             .go_cert_budget = (__s32)GO_CERT_BUDGET,
             .go_selfsigned_budget = (__s32)GO_SELFSIGNED_BUDGET,
+            .gnutls_fallback_budget = (__s32)GNUTLS_FALLBACK_BUDGET,
         };
         bpf_map_update_elem(&tgid_tls_map, &tgid, &init, BPF_NOEXIST);
         return;
@@ -228,6 +233,8 @@ static __always_inline void stamp_tgid_tls_active(void) {
         if (__sync_val_compare_and_swap(&ts->last_refill_ns, prev_refill, now) == prev_refill) {
             refill_token_bucket(&ts->go_cert_budget, (__s32)GO_REFILL_STEP, (__s32)GO_CERT_BUDGET);
             refill_token_bucket(&ts->go_selfsigned_budget, 1, (__s32)GO_SELFSIGNED_BUDGET);
+            refill_token_bucket(&ts->gnutls_fallback_budget, (__s32)GO_REFILL_STEP,
+                                (__s32)GNUTLS_FALLBACK_BUDGET);
         }
     }
 }
@@ -1708,6 +1715,7 @@ int BPF_KPROBE(on_gnutls_x509_crt_import, void *cert, const void *datum_ptr, uns
 
     struct hs_ctx *h = bpf_map_lookup_elem(&hs_map, &tid);
     struct ssl_conn_state *cs = NULL;
+    struct tgid_tls_state *fallback_ts = NULL;
     __u64 cookie = 0;
     __u64 ssl_ptr = 0;
     __u8 idx = 0;
@@ -1730,11 +1738,13 @@ int BPF_KPROBE(on_gnutls_x509_crt_import, void *cert, const void *datum_ptr, uns
         if (idx >= 12)
             return 0;
     } else {
-        struct tgid_tls_state *ts = bpf_map_lookup_elem(&tgid_tls_map, &tgid);
-        if (!ts)
+        fallback_ts = bpf_map_lookup_elem(&tgid_tls_map, &tgid);
+        if (!fallback_ts)
             return 0;
-        __u64 last = *(volatile __u64 *)&ts->last_tls_ns;
+        __u64 last = *(volatile __u64 *)&fallback_ts->last_tls_ns;
         if (last == 0 || (now > last && (now - last) >= TLS_ACTIVE_NS))
+            return 0;
+        if (*(volatile __s32 *)&fallback_ts->gnutls_fallback_budget <= 0)
             return 0;
     }
 
@@ -1763,9 +1773,15 @@ int BPF_KPROBE(on_gnutls_x509_crt_import, void *cert, const void *datum_ptr, uns
     if (bpf_probe_read_user(sc->data, der_len, (const void *)d.data) < 0 || sc->data[0] != 0x30)
         goto out_release;
 
-    /* Drop p11-kit DER self-signed root CAs (idx > 0) while preserving self-signed leaf certs (idx == 0). */
-    if (idx > 0 && tls_xray_der_is_self_signed(slot, der_len))
+    /* Drop p11-kit DER self-signed root CAs:
+     * - Active handshake (has_hs): drop self-signed at idx > 0 while preserving self-signed leaves (idx == 0).
+     * - Cross-thread fallback (!has_hs): always drop self-signed certs and enforce per-tgid atomic rate limit. */
+    if ((!has_hs || idx > 0) && tls_xray_der_is_self_signed(slot, der_len))
         goto out_release;
+    if (!has_hs) {
+        if (!fallback_ts || !try_consume_token(&fallback_ts->gnutls_fallback_budget))
+            goto out_release;
+    }
 
     fill_common_hdr(&sc->hdr, EV_X509_DER, cookie, ssl_ptr, NULL);
     sc->hdr.data_len = der_len;
@@ -1795,17 +1811,27 @@ out_release:
 }
 
 static __always_inline int enter_gnutls_vfy(void *session, void *status_ptr) {
-    if (!status_ptr)
-        return 0;
     __u64 tid = bpf_get_current_pid_tgid();
+    __u64 now = bpf_ktime_get_ns();
     struct gnutls_vfy_ctx *v = bpf_map_lookup_elem(&gnutls_vfy_map, &tid);
     if (v) {
-        v->depth += 1;
+        __u64 entered = *(volatile __u64 *)&v->enter_ns;
+        if (now > entered && (now - entered) > TLS_ACTIVE_NS) {
+            /* Stale entry left by an abnormal unwind (> 5s): self-heal instead of wedging. */
+            v->session = (__u64)session;
+            v->status_ptr = (__u64)status_ptr;
+            v->enter_ns = now;
+            v->depth = 1;
+        } else {
+            /* Keep nested enter/exit balanced (including status_ptr == NULL) without clobbering outer ctx. */
+            v->depth += 1;
+        }
         return 0;
     }
     struct gnutls_vfy_ctx init = {
         .session = (__u64)session,
         .status_ptr = (__u64)status_ptr,
+        .enter_ns = now,
         .depth = 1,
     };
     bpf_map_update_elem(&gnutls_vfy_map, &tid, &init, BPF_ANY);
@@ -1845,10 +1871,13 @@ int BPF_KRETPROBE(on_gnutls_vfy_exit, int ret) {
     __u64 status_ptr = v->status_ptr;
     bpf_map_delete_elem(&gnutls_vfy_map, &tid);
 
+    if (!status_ptr)
+        return 0;
+
     __s32 vfy_ret = -1;
     if (ret == 0) {
         __u32 status = 0;
-        if (status_ptr && bpf_probe_read_user(&status, sizeof(status), (const void *)status_ptr) == 0) {
+        if (bpf_probe_read_user(&status, sizeof(status), (const void *)status_ptr) == 0) {
             vfy_ret = (status == 0) ? 1 : 0;
         }
     } else if (ret < 0) {
