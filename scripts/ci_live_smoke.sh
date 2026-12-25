@@ -429,7 +429,11 @@ needle = f"127.0.0.1:{sys.argv[1]}".encode("ascii")
 for p in sorted(glob.glob("/proc/[0-9]*/cmdline")):
     try:
         raw = pathlib.Path(p).read_bytes()
-        if b"tls-xray" in raw and needle in raw:
+        argv = [arg for arg in raw.split(b"\x00") if arg]
+        if not argv:
+            continue
+        exe_name = pathlib.PurePosixPath(argv[0].decode("utf-8", errors="ignore")).name
+        if exe_name == "tls-xray" and any(needle in arg for arg in argv[1:]):
             print(pathlib.Path(p).parent.name)
             break
     except OSError:
