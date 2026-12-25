@@ -1045,9 +1045,13 @@ pub fn collect_discovery_candidates(
             "/opt/openssl/lib64",
             "/opt/openssl/lib",
         ];
-        for dir in SYS_DIRS {
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
+        let scan_sys_dir = |dir_path: &Path,
+                            cache: &DiscoveryCache,
+                            batch_seen: &mut HashSet<(u64, u64)>,
+                            live_inodes: &mut HashSet<(u64, u64)>,
+                            candidates: &mut Vec<DiscoveryCandidate>| {
+            let Ok(entries) = fs::read_dir(dir_path) else {
+                return;
             };
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -1057,11 +1061,34 @@ pub fn collect_discovery_candidates(
                         false,
                         true,
                         cache,
-                        &mut batch_seen,
-                        &mut live_inodes,
-                        &mut candidates,
+                        batch_seen,
+                        live_inodes,
+                        candidates,
                     );
                 }
+            }
+        };
+        let host_root_differs = !same_mnt_ns(1);
+        for dir in SYS_DIRS {
+            scan_sys_dir(
+                Path::new(dir),
+                cache,
+                &mut batch_seen,
+                &mut live_inodes,
+                &mut candidates,
+            );
+            if host_root_differs {
+                // Inside `--pid=host` containers (Docker/Podman/Kubernetes DaemonSet), pre-attach
+                // host system TLS libraries (e.g. libgnutls.so.30, /opt/openssl-4.0/lib64/libssl.so.4)
+                // via `/proc/1/root` so short-lived host CLIs never race on-demand `/proc` discovery.
+                let host_dir = PathBuf::from(format!("/proc/1/root{dir}"));
+                scan_sys_dir(
+                    &host_dir,
+                    cache,
+                    &mut batch_seen,
+                    &mut live_inodes,
+                    &mut candidates,
+                );
             }
         }
     }
