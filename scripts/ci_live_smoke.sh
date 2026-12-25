@@ -134,6 +134,17 @@ cleanup() {
             wait "$pid" 2>/dev/null || true
         fi
     done
+    if [[ -n "${CONTAINER_RT:-}" && -d "${TMP:-}" ]]; then
+        local cidfile cid
+        for cidfile in "$TMP"/probe*.cid; do
+            if [[ -s "$cidfile" ]]; then
+                cid="$(tr -d '[:space:]' < "$cidfile" 2>/dev/null || true)"
+                if [[ -n "$cid" ]]; then
+                    "$CONTAINER_RT" rm -f "$cid" >/dev/null 2>&1 || true
+                fi
+            fi
+        done
+    fi
     rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -435,7 +446,7 @@ if [[ "$MODE" == "container" ]]; then
     fi
     CTR_ID="$(cat "$TMP/probe.cid")"
     CTR_PID="$("$CONTAINER_RT" inspect -f '{{.State.Pid}}' "$CTR_ID" 2>/dev/null | tr -d '[:space:]')"
-    if [[ -z "$CTR_PID" || ! "$CTR_PID" =~ ^[1-9][0-9]*$ || ! -r "/proc/${CTR_PID}/status" ]]; then
+    if [[ -z "$CTR_PID" || ! "$CTR_PID" =~ ^[1-9][0-9]*$ ]] || (( CTR_PID <= 1 )) || [[ ! -r "/proc/${CTR_PID}/status" ]]; then
         echo "ERROR: unable to inspect running containerized tls-xray PID (cid=${CTR_ID}, pid='${CTR_PID}') in /proc for NoNewPrivs/CapEff check" >&2
         exit 1
     fi
