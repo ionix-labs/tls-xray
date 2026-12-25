@@ -24,10 +24,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify release version parity, static security & hygiene gate, and Helm/JSON lint
+      - name: Verify release version parity, static security & hygiene gate, and Helm/JSON/script lint
         run: |
           python3 scripts/verify_security_gates.py --self-test --static --hygiene --version-tag "${GITHUB_REF_NAME}"
           jq . deploy/grafana-dashboard.json >/dev/null
+          bash -n bench/run_benchmark.sh
+          bash -n scripts/ci_live_smoke.sh
+          node --check docs/site/app.js
+          python3 -m py_compile scripts/verify_security_gates.py scripts/scan_top50_images.py scripts/generate_top50_report.py
           helm lint deploy/helm/tls-xray
           helm template tls-xray deploy/helm/tls-xray --set serviceMonitor.enabled=true >/dev/null
 
@@ -71,7 +75,7 @@ jobs:
 
       - name: Live kernel zero-plaintext & least-privilege smoke (${{ matrix.target }})
         timeout-minutes: 3
-        run: sudo bash scripts/ci_live_smoke.sh --strict --mode least-priv --bin target/release/tls-xray
+        run: sudo env "PATH=$PATH" bash scripts/ci_live_smoke.sh --strict --mode least-priv --bin target/release/tls-xray
 
       - name: Package release tarball
         run: |

@@ -173,6 +173,10 @@ if [[ "$MODE" == "least-priv" ]]; then
         --bounding-set="$LEAST_PRIV_CAPS" \
         -- bash -c '
             cap_eff=$(awk "/^CapEff:/{print \$2}" /proc/self/status)
+            if [[ -z "$cap_eff" || ! "$cap_eff" =~ ^[0-9a-fA-F]+$ ]]; then
+                echo "ERROR: empty or invalid CapEff=\"$cap_eff\" in /proc/self/status" >&2
+                exit 1
+            fi
             if (( (16#$cap_eff & (1 << 21)) != 0 )); then
                 echo "ERROR: CAP_SYS_ADMIN (bit 21) is still set in CapEff=0x$cap_eff" >&2
                 exit 1
@@ -330,7 +334,8 @@ fi
 launch_tls_xray() {
     local stdout_log="$1"
     local stderr_log="$2"
-    shift 2
+    local cidfile="$3"
+    shift 3
     case "$MODE" in
         native)
             "$BIN" "$@" >"$stdout_log" 2>"$stderr_log" &
@@ -343,7 +348,8 @@ launch_tls_xray() {
                 -- "$BIN" "$@" >"$stdout_log" 2>"$stderr_log" &
             ;;
         container)
-            "$CONTAINER_RT" run --rm --pid=host --network=host --read-only \
+            rm -f "$cidfile"
+            "$CONTAINER_RT" run --rm --cidfile "$cidfile" --pid=host --network=host --read-only \
                 --cap-drop=ALL --cap-add=BPF --cap-add=PERFMON --cap-add=SYS_PTRACE --cap-add=DAC_READ_SEARCH \
                 --security-opt no-new-privileges:true \
                 --security-opt seccomp=unconfined \
@@ -409,7 +415,7 @@ except Exception:
 }
 
 # 3. Start main live tls-xray probe (CBOM 1.7 + observations JSON + Prometheus metrics)
-launch_tls_xray "$TMP/stdout.jsonl" "$TMP/stderr.log" \
+launch_tls_xray "$TMP/stdout.jsonl" "$TMP/stderr.log" "$TMP/probe.cid" \
     scan --duration 30s \
     --cbom "$TMP/cbom17.json" --cbom-spec 1.7 \
     --json "$TMP/obs.json" \
@@ -421,40 +427,33 @@ PIDS_TO_CLEAN+=("$PROBE_PID")
 wait_for_probe_ready "$PROBE_PID" "$METRICS_PORT" "$TMP/stderr.log"
 grep -E 'tls-xray attached' "$TMP/stderr.log"
 
-# Verify container mode enforces NoNewPrivs == 1 and CAP_SYS_ADMIN == 0 on the live probe process
+# Verify container mode enforces NoNewPrivs == 1 and CAP_SYS_ADMIN == 0 on the exact launched container PID via --cidfile
 if [[ "$MODE" == "container" ]]; then
-    CTR_PID="$(python3 - "$METRICS_PORT" <<'PY'
-import glob, pathlib, sys
-needle = f"127.0.0.1:{sys.argv[1]}".encode("ascii")
-for p in sorted(glob.glob("/proc/[0-9]*/cmdline")):
-    try:
-        raw = pathlib.Path(p).read_bytes()
-        argv = [arg for arg in raw.split(b"\x00") if arg]
-        if not argv:
-            continue
-        exe_name = pathlib.PurePosixPath(argv[0].decode("utf-8", errors="ignore")).name
-        if exe_name == "tls-xray" and any(needle in arg for arg in argv[1:]):
-            print(pathlib.Path(p).parent.name)
-            break
-    except OSError:
-        continue
-PY
-)"
-    if [[ -z "$CTR_PID" || ! -r "/proc/${CTR_PID}/status" ]]; then
-        echo "ERROR: unable to locate running containerized tls-xray PID in /proc for NoNewPrivs/CapEff check" >&2
+    if [[ ! -s "$TMP/probe.cid" ]]; then
+        echo "ERROR: container cidfile $TMP/probe.cid missing or empty" >&2
+        exit 1
+    fi
+    CTR_ID="$(cat "$TMP/probe.cid")"
+    CTR_PID="$("$CONTAINER_RT" inspect -f '{{.State.Pid}}' "$CTR_ID" 2>/dev/null | tr -d '[:space:]')"
+    if [[ -z "$CTR_PID" || ! "$CTR_PID" =~ ^[1-9][0-9]*$ || ! -r "/proc/${CTR_PID}/status" ]]; then
+        echo "ERROR: unable to inspect running containerized tls-xray PID (cid=${CTR_ID}, pid='${CTR_PID}') in /proc for NoNewPrivs/CapEff check" >&2
         exit 1
     fi
     CTR_NNP="$(awk '/^NoNewPrivs:/{print $2}' "/proc/${CTR_PID}/status")"
     CTR_CAPEFF="$(awk '/^CapEff:/{print $2}' "/proc/${CTR_PID}/status")"
-    if [[ "$CTR_NNP" != "1" ]]; then
+    if [[ -z "$CTR_NNP" || "$CTR_NNP" != "1" ]]; then
         echo "ERROR: container tls-xray pid=${CTR_PID} expected NoNewPrivs==1, got '${CTR_NNP}'" >&2
+        exit 1
+    fi
+    if [[ -z "$CTR_CAPEFF" || ! "$CTR_CAPEFF" =~ ^[0-9a-fA-F]+$ ]]; then
+        echo "ERROR: container tls-xray pid=${CTR_PID} returned empty or invalid CapEff='${CTR_CAPEFF}'" >&2
         exit 1
     fi
     if (( (16#$CTR_CAPEFF & (1 << 21)) != 0 )); then
         echo "ERROR: container tls-xray pid=${CTR_PID} still has CAP_SYS_ADMIN (bit 21) in CapEff=0x${CTR_CAPEFF}" >&2
         exit 1
     fi
-    echo "container self-check passed: pid=${CTR_PID} NoNewPrivs=${CTR_NNP} CapEff=0x${CTR_CAPEFF} (CAP_SYS_ADMIN=0)"
+    echo "container self-check passed: cid=${CTR_ID:0:12} pid=${CTR_PID} NoNewPrivs=${CTR_NNP} CapEff=0x${CTR_CAPEFF} (CAP_SYS_ADMIN=0)"
 fi
 
 # --- Scenario A: OpenSSL TLS 1.3 + 64 KiB canary ---
@@ -482,11 +481,12 @@ try:
 except BrokenPipeError:
     os._exit(0)
 PY
-if [[ "$SCEN_A_RC" -ne 0 && "$SCEN_A_RC" -ne 124 ]]; then
-    echo "WARNING: Scenario A openssl s_client exited with rc=${SCEN_A_RC}" >&2
-    if [[ "$STRICT" -eq 1 && ( "$SCEN_A_RC" -eq 126 || "$SCEN_A_RC" -eq 127 || ( "$SCEN_A_RC" -gt 128 && "$SCEN_A_RC" -ne 141 ) ) ]]; then
+if [[ "$SCEN_A_RC" -ne 0 && "$SCEN_A_RC" -ne 124 && "$SCEN_A_RC" -ne 141 ]]; then
+    if [[ "$STRICT" -eq 1 ]]; then
+        echo "ERROR: Scenario A openssl s_client failed with rc=${SCEN_A_RC} (--strict)" >&2
         exit "$SCEN_A_RC"
     fi
+    echo "WARNING: Scenario A openssl s_client exited with rc=${SCEN_A_RC}" >&2
 fi
 kill -TERM "$SRV_A" 2>/dev/null || true
 wait "$SRV_A" 2>/dev/null || true
@@ -727,11 +727,12 @@ if [[ "$HAS_GNUTLS" -eq 1 ]]; then
     printf 'GET /gnutls?secret=%s HTTP/1.1\r\nHost: gnutls-smoke.local\r\n\r\n' "$CANARY" \
         | timeout 4 gnutls-cli --x509cafile="$TMP/ca.pem" --sni-hostname=gnutls-smoke.local \
             --verify-hostname=gnutls-smoke.local -p "$PORT_D" 127.0.0.1 >/dev/null 2>&1 || SCEN_D_RC=$?
-    if [[ "$SCEN_D_RC" -ne 0 && "$SCEN_D_RC" -ne 124 ]]; then
-        echo "WARNING: Scenario D gnutls-cli exited with rc=${SCEN_D_RC}" >&2
-        if [[ "$STRICT" -eq 1 && ( "$SCEN_D_RC" -eq 126 || "$SCEN_D_RC" -eq 127 || ( "$SCEN_D_RC" -gt 128 && "$SCEN_D_RC" -ne 141 ) ) ]]; then
+    if [[ "$SCEN_D_RC" -ne 0 && "$SCEN_D_RC" -ne 124 && "$SCEN_D_RC" -ne 141 ]]; then
+        if [[ "$STRICT" -eq 1 ]]; then
+            echo "ERROR: Scenario D gnutls-cli failed with rc=${SCEN_D_RC} (--strict)" >&2
             exit "$SCEN_D_RC"
         fi
+        echo "WARNING: Scenario D gnutls-cli exited with rc=${SCEN_D_RC}" >&2
     fi
     kill -TERM "$SRV_D" 2>/dev/null || true
     wait "$SRV_D" 2>/dev/null || true
@@ -755,7 +756,7 @@ wait "$PROBE_PID"
 
 # 4. Lightweight CBOM 1.6 scan with OpenSSL loopback handshake (synchronized via /healthz)
 echo "[CBOM 1.6] Running readiness-synchronized CycloneDX 1.6 scan..."
-launch_tls_xray "$TMP/stdout16.jsonl" "$TMP/stderr16.log" \
+launch_tls_xray "$TMP/stdout16.jsonl" "$TMP/stderr16.log" "$TMP/probe16.cid" \
     scan --duration 15s \
     --cbom "$TMP/cbom16.json" --cbom-spec 1.6 \
     --metrics-addr "127.0.0.1:${METRICS_PORT_16}" \
@@ -777,11 +778,12 @@ printf 'GET /cbom16?secret=%s HTTP/1.1\r\n\r\n' "$CANARY" \
     | timeout 4 env OPENSSL_CONF=/dev/null openssl s_client \
         -connect "127.0.0.1:${PORT_16}" -servername localhost \
         -CAfile "$TMP/ca.pem" -verify_return_error -tls1_3 -quiet >/dev/null 2>&1 || CBOM16_CLI_RC=$?
-if [[ "$CBOM16_CLI_RC" -ne 0 && "$CBOM16_CLI_RC" -ne 124 ]]; then
-    echo "WARNING: CBOM 1.6 openssl s_client exited with rc=${CBOM16_CLI_RC}" >&2
-    if [[ "$STRICT" -eq 1 && ( "$CBOM16_CLI_RC" -eq 126 || "$CBOM16_CLI_RC" -eq 127 || ( "$CBOM16_CLI_RC" -gt 128 && "$CBOM16_CLI_RC" -ne 141 ) ) ]]; then
+if [[ "$CBOM16_CLI_RC" -ne 0 && "$CBOM16_CLI_RC" -ne 124 && "$CBOM16_CLI_RC" -ne 141 ]]; then
+    if [[ "$STRICT" -eq 1 ]]; then
+        echo "ERROR: CBOM 1.6 openssl s_client failed with rc=${CBOM16_CLI_RC} (--strict)" >&2
         exit "$CBOM16_CLI_RC"
     fi
+    echo "WARNING: CBOM 1.6 openssl s_client exited with rc=${CBOM16_CLI_RC}" >&2
 fi
 kill -TERM "$SRV_16" 2>/dev/null || true
 wait "$SRV_16" 2>/dev/null || true
