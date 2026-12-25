@@ -18,6 +18,7 @@
 #define CERT_SRC_VERIFY_STORE  1U
 #define CERT_SRC_LOCAL_I2D     2U
 #define CERT_SRC_GO_X509       3U
+#define CERT_SRC_GNUTLS_X509   4U
 
 #define FLAG_UDP_UNCONNECTED   0x01U
 

@@ -643,6 +643,72 @@ mod linux_impl {
                 }
             }
 
+            // Layer 2C: GnuTLS public X.509 DER & verify peers probes (zero record plaintext hooks)
+            if let Some(&off) = target.gnutls_symbols.get("gnutls_handshake") {
+                if let (Ok(l_en), Ok(l_ex)) = (
+                    progs
+                        .on_ssl_handshake_enter
+                        .attach_uprobe(false, -1, p, off as usize),
+                    progs
+                        .on_gnutls_handshake_exit
+                        .attach_uprobe(true, -1, p, off as usize),
+                ) {
+                    target_links.push(l_en);
+                    target_links.push(l_ex);
+                }
+            }
+
+            if let Some(&off) = target.gnutls_symbols.get("gnutls_deinit") {
+                if let Ok(l) = progs.on_ssl_free.attach_uprobe(false, -1, p, off as usize) {
+                    target_links.push(l);
+                }
+            }
+
+            // Entry-only uprobe on gnutls_x509_crt_import (ZERO uretprobe)
+            if let Some(&off) = target.gnutls_symbols.get("gnutls_x509_crt_import") {
+                if let Ok(l) =
+                    progs
+                        .on_gnutls_x509_crt_import
+                        .attach_uprobe(false, -1, p, off as usize)
+                {
+                    target_links.push(l);
+                }
+            }
+
+            if let Some(&off) = target
+                .gnutls_symbols
+                .get("gnutls_certificate_verify_peers3")
+            {
+                if let (Ok(l_en), Ok(l_ex)) = (
+                    progs
+                        .on_gnutls_vfy3_enter
+                        .attach_uprobe(false, -1, p, off as usize),
+                    progs
+                        .on_gnutls_vfy_exit
+                        .attach_uprobe(true, -1, p, off as usize),
+                ) {
+                    target_links.push(l_en);
+                    target_links.push(l_ex);
+                }
+            }
+
+            if let Some(&off) = target
+                .gnutls_symbols
+                .get("gnutls_certificate_verify_peers2")
+            {
+                if let (Ok(l_en), Ok(l_ex)) = (
+                    progs
+                        .on_gnutls_vfy2_enter
+                        .attach_uprobe(false, -1, p, off as usize),
+                    progs
+                        .on_gnutls_vfy_exit
+                        .attach_uprobe(true, -1, p, off as usize),
+                ) {
+                    target_links.push(l_en);
+                    target_links.push(l_ex);
+                }
+            }
+
             // Go >= 1.18 entry-only uprobe (NEVER uretprobe on Go!)
             if let Some(go_off) = target.go_parse_cert_offset {
                 if let Ok(l) =
@@ -687,7 +753,7 @@ mod linux_impl {
                     };
                     if !attached {
                         eprintln!(
-                            "tls-xray: warning: --lib {} could not be attached (missing file, unsupported ELF/arch, registry full, or no OpenSSL/Go TLS symbols)",
+                            "tls-xray: warning: --lib {} could not be attached (missing file, unsupported ELF/arch, registry full, or no OpenSSL/GnuTLS/Go TLS symbols)",
                             extra.display()
                         );
                     }

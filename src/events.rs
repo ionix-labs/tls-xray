@@ -30,6 +30,7 @@ pub const CERT_SRC_PEER_D2I: u8 = 0;
 pub const CERT_SRC_VERIFY_STORE: u8 = 1;
 pub const CERT_SRC_LOCAL_I2D: u8 = 2;
 pub const CERT_SRC_GO_X509: u8 = 3;
+pub const CERT_SRC_GNUTLS_X509: u8 = 4;
 
 pub const FLAG_UDP_UNCONNECTED: u8 = 0x01;
 
@@ -89,6 +90,7 @@ pub enum CertSource {
     VerifyStore,
     LocalI2d,
     GoX509,
+    GnuTlsX509,
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +220,7 @@ pub fn decode_ringbuf_event_ref(raw: &[u8]) -> Option<KernelEventRef<'_>> {
         CERT_SRC_VERIFY_STORE => CertSource::VerifyStore,
         CERT_SRC_LOCAL_I2D => CertSource::LocalI2d,
         CERT_SRC_GO_X509 => CertSource::GoX509,
+        CERT_SRC_GNUTLS_X509 => CertSource::GnuTlsX509,
         _ => CertSource::PeerD2i,
     };
 

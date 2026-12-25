@@ -7829,3 +7829,134 @@ fn test_v050_openssl40_sm2mlkem768_and_rfc8998_codepoints_and_cbom17() {
     );
     assert_eq!(c_pk["cryptoProperties"]["oid"], "1.2.156.10197.1.301");
 }
+
+// ---------------------------------------------------------------------------
+// v0.5.0 Module 3: Layer-2C GnuTLS Public X.509 ABI, Discovery, Correlation & Risk
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_v050_gnutls_l2c_abi_discovery_correlation_and_verify_risk() {
+    use tls_xray::events::CERT_SRC_GNUTLS_X509;
+    use tls_xray::probe::discovery::L2_GNUTLS_SYMBOLS;
+
+    // 1. Discovery whitelist & symbol table hygiene (zero gnutls_record_* or export symbols)
+    assert!(is_tls_lib_name("libgnutls.so"));
+    assert!(is_tls_lib_name("libgnutls.so.30"));
+    assert!(is_tls_lib_name("libgnutls.so.30.37.1"));
+    assert!(is_tls_lib_filename(Path::new(
+        "/usr/lib/x86_64-linux-gnu/libgnutls.so.30"
+    )));
+    assert!(!is_tls_lib_name("libgnutlsxx.so.30"));
+    assert!(!is_tls_lib_name("libgnutls-dane.so.0"));
+    assert!(!is_tls_lib_name("libgnutls.a"));
+
+    assert_eq!(L2_GNUTLS_SYMBOLS.len(), 5);
+    assert!(L2_GNUTLS_SYMBOLS.contains(&"gnutls_x509_crt_import"));
+    assert!(L2_GNUTLS_SYMBOLS.contains(&"gnutls_certificate_verify_peers3"));
+    assert!(L2_GNUTLS_SYMBOLS.contains(&"gnutls_certificate_verify_peers2"));
+    assert!(L2_GNUTLS_SYMBOLS
+        .iter()
+        .all(|s| !s.contains("record_") && !s.contains("export")));
+
+    // 2. RingBuf zero-copy decode for CERT_SRC_GNUTLS_X509 (= 4) with 112B RawEventHdr preserved
+    assert_eq!(std::mem::size_of::<RawEventHdr>(), 112);
+    assert_eq!(CERT_SRC_GNUTLS_X509, 4);
+    let cert_der =
+        generate_test_cert_der("gnutls.example.com", &["gnutls.example.com"], &[], false);
+    let mut raw = vec![0u8; 112 + cert_der.len()];
+    let hdr = RawEventHdr {
+        ts_ns: 1_000_000,
+        sock_cookie: 0x6701,
+        cgroup_id: 99,
+        ssl_ptr: 0x5555_1000,
+        kind: EV_X509_DER,
+        pid: 6701,
+        tid: 6701,
+        data_len: cert_der.len() as u32,
+        verify_ret: 0,
+        src_port: 44444,
+        dst_port: 443,
+        ip_family: AF_INET_VAL,
+        cert_source: CERT_SRC_GNUTLS_X509,
+        cert_index: 0,
+        flags: 0,
+        src_ip: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        dst_ip: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        comm: *b"gnutls-cli\0\0\0\0\0\0",
+        _pad: 0,
+    };
+    unsafe {
+        std::ptr::write_unaligned(raw.as_mut_ptr() as *mut RawEventHdr, hdr);
+    }
+    raw[112..].copy_from_slice(&cert_der);
+    let decoded = decode_ringbuf_event_ref(&raw).expect("decode GnuTLS X509 event");
+    assert_eq!(decoded.cert_source, CertSource::GnuTlsX509);
+    assert_eq!(decoded.comm_str(), "gnutls-cli");
+    assert_eq!(decoded.payload, cert_der.as_slice());
+
+    // 3. Correlator links L1 TLS 1.3 + L2C GnuTlsX509 DER + EV_X509_VFY (ok, fail, unconfirmed)
+    let ch = wrap_tls_record(
+        0x16,
+        0x0301,
+        &wrap_handshake_msg(
+            0x01,
+            &build_client_hello_body(
+                "gnutls.example.com",
+                &["h2"],
+                &[0x1302],
+                &[TLS_VERSION_1_3],
+                &[0x11EC, 0x001D],
+                &[(0x11EC, 1216)],
+                false,
+            ),
+        ),
+    );
+    let sh = wrap_tls_record(
+        0x16,
+        0x0303,
+        &wrap_handshake_msg(
+            0x02,
+            &build_server_hello_body(false, 0x1302, Some(TLS_VERSION_1_3), Some((0x11EC, 1120))),
+        ),
+    );
+
+    let mut corr = Correlator::new();
+    corr.ingest(make_event(10_000, 0x6701, 6701, EventKind::TlsTx, ch));
+    corr.ingest(make_event(20_000, 0x6701, 6701, EventKind::TlsRx, sh));
+    let mut der_ev = make_event(30_000, 0x6701, 6701, EventKind::X509Der, cert_der);
+    der_ev.cert_source = CertSource::GnuTlsX509;
+    der_ev.comm = "gnutls-cli".to_string();
+    corr.ingest(der_ev);
+
+    // Before verify event -> unconfirmed GnuTLS reason
+    let obs_unverified = corr.observations();
+    assert_eq!(obs_unverified.len(), 1);
+    assert_eq!(obs_unverified[0].cert_source, Some(CertSource::GnuTlsX509));
+    assert_eq!(obs_unverified[0].chain_len, 1);
+    assert!(obs_unverified[0]
+        .risk_reasons
+        .iter()
+        .any(|r| r.contains("GnuTLS verify_peers not observed")));
+
+    // After verify_ret == 1 -> verified
+    let mut vfy_ok = make_event(40_000, 0x6701, 6701, EventKind::X509Verify, vec![]);
+    vfy_ok.verify_ret = 1;
+    corr.ingest(vfy_ok);
+    let obs_ok = corr.observations();
+    assert_eq!(obs_ok[0].cert_verify_ret, Some(1));
+    assert!(!obs_ok[0]
+        .risk_reasons
+        .iter()
+        .any(|r| r.contains("verify_peers")));
+
+    // Failed verify_ret == 0 -> Critical with GnuTLS message
+    let mut vfy_fail = make_event(50_000, 0x6701, 6701, EventKind::X509Verify, vec![]);
+    vfy_fail.verify_ret = 0;
+    corr.ingest(vfy_fail);
+    let obs_fail = corr.observations();
+    assert_eq!(obs_fail[0].risk_level, RiskLevel::Critical);
+    assert!(obs_fail[0]
+        .risk_reasons
+        .iter()
+        .any(|r| r.contains("GnuTLS verify_peers=0")));
+}

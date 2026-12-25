@@ -24,6 +24,10 @@ import tempfile
 
 
 FORBIDDEN_SSL_API_RE = re.compile(r"\b(SSL_(?:read|write|peek)(?:_ex|_early_data)?)\b")
+FORBIDDEN_GNUTLS_API_RE = re.compile(
+    r"\b(gnutls_record_(?:recv|send|cork|uncork)[A-Za-z0-9_]*)\b"
+)
+GNUTLS_IMPORT_IDENT_RE = re.compile(r"(?:on_gnutls_x509_crt_import|gnutls_x509_crt_import)")
 GO_URET_SEC_C_RE = re.compile(
     r'SEC\s*\(\s*"(uretprobe[^"]*)"\s*\)([^{;]+)',
     re.DOTALL,
@@ -247,6 +251,11 @@ def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
             if sym not in seen_ssl:
                 seen_ssl.add(sym)
                 errors.append(f"{rel_label}: forbidden '{sym}' reference in BPF code")
+        for m in FORBIDDEN_GNUTLS_API_RE.finditer(view):
+            sym = m.group(1)
+            if sym not in seen_ssl:
+                seen_ssl.add(sym)
+                errors.append(f"{rel_label}: forbidden '{sym}' reference in BPF code")
 
     seen_uret: set[tuple[str, str]] = set()
     for view in (code, pasted):
@@ -259,6 +268,13 @@ def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
                     errors.append(
                         f"{rel_label}: forbidden Go uretprobe in SEC(\"{sec}\") declaration"
                     )
+            if GNUTLS_IMPORT_IDENT_RE.search(sec) or GNUTLS_IMPORT_IDENT_RE.search(decl):
+                key = ("gnutls_import_sec", sec)
+                if key not in seen_uret:
+                    seen_uret.add(key)
+                    errors.append(
+                        f"{rel_label}: forbidden GnuTLS x509_crt_import uretprobe in SEC(\"{sec}\")"
+                    )
 
         for m in GO_BPF_URETPROBE_C_RE.finditer(view):
             fn = m.group(1)
@@ -268,6 +284,13 @@ def scan_c_source(rel_label: str, raw_text: str) -> list[str]:
                     seen_uret.add(key)
                     errors.append(
                         f"{rel_label}: forbidden Go BPF_URETPROBE('{fn}')"
+                    )
+            if GNUTLS_IMPORT_IDENT_RE.search(fn):
+                key = ("gnutls_import_uretprobe", fn)
+                if key not in seen_uret:
+                    seen_uret.add(key)
+                    errors.append(
+                        f"{rel_label}: forbidden GnuTLS x509_crt_import BPF_URETPROBE('{fn}')"
                     )
 
     return errors
@@ -279,23 +302,28 @@ def scan_rust_source(rel_label: str, raw_text: str) -> list[str]:
 
     for m in FORBIDDEN_SSL_API_RE.finditer(code):
         errors.append(f"{rel_label}: forbidden '{m.group(1)}' reference in Rust source")
+    for m in FORBIDDEN_GNUTLS_API_RE.finditer(code):
+        errors.append(f"{rel_label}: forbidden '{m.group(1)}' reference in Rust source")
 
     for m in RS_ATTACH_UPROBE_RE.finditer(code):
         method = m.group(1)
         receiver = _extract_rust_receiver(code, m.start())
-        if not _receiver_targets_go_probe(receiver):
+        is_go = _receiver_targets_go_probe(receiver)
+        is_gnutls_import = bool(GNUTLS_IMPORT_IDENT_RE.search(receiver))
+        if not is_go and not is_gnutls_import:
             continue
+        label = "Go probe" if is_go else "GnuTLS x509_crt_import probe"
         open_paren = m.end() - 1
         arg_list = _extract_balanced_parens(code, open_paren)
         if arg_list is None:
-            errors.append(f"{rel_label}: unclosed '{method}(' call on Go probe")
+            errors.append(f"{rel_label}: unclosed '{method}(' call on {label}")
             continue
 
         if method == "attach_uprobe":
             first_arg = _split_first_arg(arg_list)
             if first_arg != "false":
                 errors.append(
-                    f"{rel_label}: Go probe `{method}` must pass literal `false` as retprobe flag (found `{first_arg}`)"
+                    f"{rel_label}: {label} `{method}` must pass literal `false` as retprobe flag (found `{first_arg}`)"
                 )
         else:
             # Fail closed on attach_uprobe_with_opts unless literal `retprobe: false` is explicit
@@ -303,7 +331,7 @@ def scan_rust_source(rel_label: str, raw_text: str) -> list[str]:
             retprobe_vals = re.findall(r"\bretprobe\s*:\s*([^,}\s]+)", arg_list)
             if not retprobe_vals or any(v != "false" for v in retprobe_vals):
                 errors.append(
-                    f"{rel_label}: Go probe `{method}` must explicitly set literal `retprobe: false`"
+                    f"{rel_label}: {label} `{method}` must explicitly set literal `retprobe: false`"
                 )
 
     return errors
@@ -391,16 +419,32 @@ def inspect_single_bpf_elf(elf_path: pathlib.Path, label: str) -> tuple[list[str
 
     for idx, name in sections.items():
         low = name.lower()
-        if any(tok in low for tok in ("ssl_read", "ssl_write", "ssl_peek")):
+        if any(
+            tok in low
+            for tok in (
+                "ssl_read",
+                "ssl_write",
+                "ssl_peek",
+                "gnutls_record_recv",
+                "gnutls_record_send",
+                "gnutls_record_cork",
+                "gnutls_record_uncork",
+            )
+        ):
             errors.append(
-                f"BPF ELF ({label}) section [{idx}] '{name}' references forbidden SSL plaintext API"
+                f"BPF ELF ({label}) section [{idx}] '{name}' references forbidden plaintext TLS API"
             )
         if low.startswith("uretprobe") and _is_go_identifier(name):
             errors.append(
                 f"BPF ELF ({label}) section [{idx}] '{name}' is a forbidden Go uretprobe"
             )
+        if low.startswith("uretprobe") and GNUTLS_IMPORT_IDENT_RE.search(low):
+            errors.append(
+                f"BPF ELF ({label}) section [{idx}] '{name}' is a forbidden GnuTLS x509_crt_import uretprobe"
+            )
 
     saw_go_uprobe = False
+    saw_gnutls_import_uprobe = False
     for line in sym_out.splitlines():
         parts = line.split()
         if len(parts) < 8 or not parts[0].endswith(":"):
@@ -410,9 +454,9 @@ def inspect_single_bpf_elf(elf_path: pathlib.Path, label: str) -> tuple[list[str
         sym_name = parts[7]
         sec_name = sections.get(ndx, "")
 
-        if any(tok in sym_name for tok in ("SSL_read", "SSL_write", "SSL_peek")):
+        if any(tok in sym_name for tok in ("SSL_read", "SSL_write", "SSL_peek")) or FORBIDDEN_GNUTLS_API_RE.search(sym_name):
             errors.append(
-                f"BPF ELF ({label}) symbol '{sym_name}' (section '{sec_name}') references forbidden SSL plaintext API"
+                f"BPF ELF ({label}) symbol '{sym_name}' (section '{sec_name}') references forbidden plaintext TLS API"
             )
 
         is_go_sym = _is_go_identifier(sym_name)
@@ -424,13 +468,33 @@ def inspect_single_bpf_elf(elf_path: pathlib.Path, label: str) -> tuple[list[str
             elif sec_name == "uprobe":
                 saw_go_uprobe = True
 
+        if sym_name == "on_gnutls_x509_crt_import" and sym_type == "FUNC":
+            if sec_name.lower().startswith("uretprobe"):
+                errors.append(
+                    f"BPF ELF ({label}) GnuTLS function '{sym_name}' is illegally placed in uretprobe section '{sec_name}'"
+                )
+            elif sec_name == "uprobe":
+                saw_gnutls_import_uprobe = True
+
     if not saw_go_uprobe:
         errors.append(
             f"BPF ELF gate ({label}): expected Go entry-only uprobe `on_go_x509_parse_cert` in section `uprobe`"
         )
+    if not saw_gnutls_import_uprobe:
+        errors.append(
+            f"BPF ELF gate ({label}): expected GnuTLS entry-only uprobe `on_gnutls_x509_crt_import` in section `uprobe`"
+        )
 
     raw_elf = elf_path.read_bytes()
-    for forbidden in (b"SSL_read", b"SSL_write", b"SSL_peek"):
+    for forbidden in (
+        b"SSL_read",
+        b"SSL_write",
+        b"SSL_peek",
+        b"gnutls_record_recv",
+        b"gnutls_record_send",
+        b"gnutls_record_cork",
+        b"gnutls_record_uncork",
+    ):
         if forbidden in raw_elf:
             errors.append(
                 f"BPF ELF ({label}) binary contains forbidden string '{forbidden.decode()}'"
@@ -449,7 +513,8 @@ def run_bpf_elf_gate(repo_root: pathlib.Path, explicit_obj: str | None) -> list[
         if not errs:
             print(
                 f"BPF ELF gate passed for {elf_path} ({sec_cnt} sections inspected, "
-                f"on_go_x509_parse_cert verified in 'uprobe' section, zero SSL_read/SSL_write/SSL_peek)."
+                f"on_go_x509_parse_cert & on_gnutls_x509_crt_import verified in 'uprobe' section, "
+                f"zero SSL/GnuTLS plaintext record hooks)."
             )
         return errors
 
@@ -480,8 +545,8 @@ def run_bpf_elf_gate(repo_root: pathlib.Path, explicit_obj: str | None) -> list[
     if not errors:
         print(
             f"BPF ELF gate passed across {len(candidates)} skeleton(s) under {target_dir} "
-            f"({total_sections} total sections inspected, on_go_x509_parse_cert verified in 'uprobe', "
-            f"zero SSL_read/SSL_write/SSL_peek)."
+            f"({total_sections} total sections inspected, on_go_x509_parse_cert & "
+            f"on_gnutls_x509_crt_import verified in 'uprobe', zero SSL/GnuTLS plaintext record hooks)."
         )
 
     return errors
@@ -534,7 +599,7 @@ def run_self_test() -> list[str]:
         if errs:
             errors.append(f"self-test FAILED: unexpected rejection for `{name}`: {errs}")
 
-    # 1. Plaintext OpenSSL API variants (C & Rust)
+    # 1. Plaintext OpenSSL & GnuTLS API variants (C & Rust)
     for api in (
         "SSL_read",
         "SSL_write",
@@ -544,6 +609,13 @@ def run_self_test() -> list[str]:
         "SSL_peek_ex",
         "SSL_read_early_data",
         "SSL_write_early_data",
+        "gnutls_record_recv",
+        "gnutls_record_send",
+        "gnutls_record_send2",
+        "gnutls_record_recv_seq",
+        "gnutls_record_recv_packet",
+        "gnutls_record_cork",
+        "gnutls_record_uncork",
     ):
         expect_reject(f"C {api}", scan_c_source("test.c", f'SEC("uprobe/{api}") int hook(void) {{ return 0; }}'))
         expect_reject(f"Rust {api}", scan_rust_source("test.rs", f'const SYM: &str = "{api}";'))
@@ -554,6 +626,20 @@ def run_self_test() -> list[str]:
     expect_reject("C token paste SSL_##read", scan_c_source("paste1.c", "#define H(x) SSL_##read\n"))
     expect_reject("C token paste SSL_ ## write", scan_c_source("paste2.c", "#define H(x) SSL_ ## write\n"))
     expect_reject("C token paste SSL_##peek", scan_c_source("paste3.c", "#define H(x) SSL_##peek\n"))
+    expect_reject("C line continuation gnutls_record_\\nrecv", scan_c_source("gcont.c", "int f() { return gnutls_record_\\\nrecv(0); }"))
+    expect_reject("C token paste gnutls_record_##send", scan_c_source("gpaste.c", "#define G(x) gnutls_record_##send\n"))
+    expect_reject(
+        "C GnuTLS import uretprobe SEC",
+        scan_c_source("guret.c", 'SEC("uretprobe") int BPF_KRETPROBE(on_gnutls_x509_crt_import, int ret) { return 0; }'),
+    )
+    expect_reject(
+        "Rust GnuTLS import attach_uprobe(true)",
+        scan_rust_source("rguret.rs", "progs.on_gnutls_x509_crt_import.attach_uprobe(true, -1, p, off);"),
+    )
+    expect_pass(
+        "Rust valid GnuTLS import attach_uprobe(false)",
+        scan_rust_source("rgok.rs", "progs.on_gnutls_x509_crt_import.attach_uprobe(false, -1, p, off);"),
+    )
 
     # 3. Legitimate comments mentioning SSL_read / SSL_write must still pass
     expect_pass(

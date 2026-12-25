@@ -156,9 +156,15 @@ pub fn evaluate_risk(obs: &TlsCryptoObservation) -> (RiskLevel, Vec<String>) {
 
     if let Some(ret) = obs.cert_verify_ret {
         if ret <= 0 {
-            critical_reasons.push(format!(
-                "X.509 certificate verification failed (X509_verify_cert={ret})"
-            ));
+            if obs.cert_source == Some(CertSource::GnuTlsX509) {
+                critical_reasons.push(format!(
+                    "X.509 certificate verification failed (GnuTLS verify_peers={ret})"
+                ));
+            } else {
+                critical_reasons.push(format!(
+                    "X.509 certificate verification failed (X509_verify_cert={ret})"
+                ));
+            }
         }
     }
 
@@ -287,6 +293,11 @@ pub fn evaluate_risk(obs: &TlsCryptoObservation) -> (RiskLevel, Vec<String>) {
         if obs.cert_source == Some(CertSource::GoX509) && obs.cert_verify_ret.is_none() {
             medium_reasons
                 .push("Certificate verification result not observed (Go runtime)".to_string());
+        } else if obs.cert_source == Some(CertSource::GnuTlsX509) {
+            medium_reasons.push(
+                "Certificate verification not confirmed (GnuTLS verify_peers not observed)"
+                    .to_string(),
+            );
         } else {
             medium_reasons.push(
                 "Certificate verification not confirmed (X509_verify_cert not observed)"

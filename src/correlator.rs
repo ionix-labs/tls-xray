@@ -271,9 +271,12 @@ impl ConnectionState {
     }
 
     fn select_leaf_cert_ref(&self) -> Option<(&ParsedCertificate, CertSource, bool)> {
-        if let Some(leaf) =
-            self.select_leaf_ref_matching(|s| matches!(s, CertSource::PeerD2i | CertSource::GoX509))
-        {
+        if let Some(leaf) = self.select_leaf_ref_matching(|s| {
+            matches!(
+                s,
+                CertSource::PeerD2i | CertSource::GoX509 | CertSource::GnuTlsX509
+            )
+        }) {
             return Some(leaf);
         }
         if let Some(leaf) = self.select_leaf_ref_matching(|s| s == CertSource::LocalI2d) {
@@ -293,12 +296,17 @@ impl ConnectionState {
     }
 
     fn chain_len(&self) -> usize {
-        // Compute peer (OpenSSL/BoringSSL PeerD2i or GoX509) and local chain lengths separately
-        // so mTLS does not double-count.
+        // Compute peer (OpenSSL/BoringSSL PeerD2i, GoX509, or GnuTlsX509) and local chain lengths
+        // separately so mTLS does not double-count.
         let peer_count = self
             .certs
             .iter()
-            .filter(|c| matches!(c.source, CertSource::PeerD2i | CertSource::GoX509))
+            .filter(|c| {
+                matches!(
+                    c.source,
+                    CertSource::PeerD2i | CertSource::GoX509 | CertSource::GnuTlsX509
+                )
+            })
             .count();
         if peer_count > 0 {
             return peer_count;

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Dual BSD/GPL
-// tls-xray Layer 1 (TCP + QUIC Initial) & Layer 2 (OpenSSL + Go) CO-RE eBPF observability probe
+// tls-xray Layer 1 (TCP + QUIC Initial) & Layer 2 (OpenSSL + Go + GnuTLS) CO-RE eBPF observability probe
 // Zero-plaintext invariant:
 //   - TCP: strictly samples ContentType 0x16 (<= 8KB/dir); fail-closed on 0x17, invalid, >4 iovecs, -EFAULT.
 //   - QUIC: strictly samples RFC 9001/9369 Initial Long Header packets (public Initial Salt only), clamped
 //           in-kernel to the Initial varint Length so coalesced Handshake/1-RTT bytes NEVER touch RingBuf.
-//   - Layer 2: public X.509 DER only (d2i_X509 / i2d_X509 / Go crypto/x509.ParseCertificate entry uprobe).
-//   - Zero hooks on SSL_read / SSL_write. Zero uretprobes on Go functions (safe against runtime.morestack).
+//   - Layer 2: public X.509 DER only (d2i_X509 / i2d_X509 / Go crypto/x509.ParseCertificate / GnuTLS gnutls_x509_crt_import).
+//   - Zero hooks on SSL_read / SSL_write or GnuTLS record recv/send APIs. Zero uretprobes on Go functions (safe against runtime.morestack).
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
@@ -40,6 +40,7 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define SCRATCH_D2I     2U
 #define SCRATCH_I2D     3U
 #define SCRATCH_GO_X509 4U
+#define SCRATCH_GNUTLS  5U
 
 #define SCRATCH_QUIC_TX 0U
 #define SCRATCH_QUIC_RX 1U
@@ -96,6 +97,19 @@ struct ssl_conn_state {
 };
 struct der_ctx { __u64 ptr_slot, orig_ptr; };
 
+struct gnutls_datum_abi {
+    __u64 data;
+    __u32 size;
+    __u32 _pad;
+};
+
+struct gnutls_vfy_ctx {
+    __u64 session;
+    __u64 status_ptr;
+    __u32 depth;
+    __u32 _pad;
+};
+
 struct tgid_tls_state {
     __u64 last_tls_ns;
     __u64 last_refill_ns;
@@ -136,10 +150,11 @@ DEFINE_LRU_MAP(hs_map, __u64, struct hs_ctx, 16384);
 DEFINE_LRU_MAP(ssl_sock_map, struct ssl_key, struct ssl_conn_state, 16384);
 DEFINE_LRU_MAP(d2i_map, __u64, struct der_ctx, 4096);
 DEFINE_LRU_MAP(i2d_map, __u64, struct der_ctx, 4096);
+DEFINE_LRU_MAP(gnutls_vfy_map, __u64, struct gnutls_vfy_ctx, 4096);
 DEFINE_LRU_MAP(tgid_tls_map, __u32, struct tgid_tls_state, 8192);
 
 struct {
-    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY); __uint(max_entries, 5);
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY); __uint(max_entries, 6);
     __type(key, __u32); __type(value, struct tls_xray_scratch_l1);
 } scratch_map SEC(".maps");
 
@@ -1657,5 +1672,205 @@ int on_go_x509_parse_cert(struct pt_regs *ctx) {
 
 out_release:
     release_busy(&sc->in_use);
+    return 0;
+}
+
+/* --- Layer 2C: GnuTLS Public X.509 DER & Verify Peers Probes (Strictly Zero-Plaintext) ---
+ * Never hooks GnuTLS record recv/send/cork/uncork or gnutls_x509_crt_export*.
+ * `gnutls_handshake` entry reuses `on_ssl_handshake_enter`; `gnutls_deinit` reuses `on_ssl_free`. */
+
+SEC("uretprobe")
+int BPF_KRETPROBE(on_gnutls_handshake_exit, int ret) {
+    (void)ret;
+    __u64 tid = bpf_get_current_pid_tgid();
+    struct hs_ctx *h = bpf_map_lookup_elem(&hs_map, &tid);
+    if (!h)
+        return 0;
+    if (h->hs_depth > 0)
+        h->hs_depth -= 1;
+    /* Preserve hs_map and ssl_sock_map after gnutls_handshake returns 0 because gnutls-cli
+     * and libcurl-gnutls invoke gnutls_certificate_verify_peers3() -> gnutls_x509_crt_import()
+     * immediately AFTER gnutls_handshake() returns 0. */
+    h->last_tls_ns = bpf_ktime_get_ns();
+    return 0;
+}
+
+SEC("uprobe")
+int BPF_KPROBE(on_gnutls_x509_crt_import, void *cert, const void *datum_ptr, unsigned int format) {
+    (void)cert;
+    /* Strictly GNUTLS_X509_FMT_DER (0) only. */
+    if (format != 0U || !datum_ptr)
+        return 0;
+
+    __u64 tid = bpf_get_current_pid_tgid();
+    __u32 tgid = (__u32)(tid >> 32);
+    __u64 now = bpf_ktime_get_ns();
+
+    struct hs_ctx *h = bpf_map_lookup_elem(&hs_map, &tid);
+    struct ssl_conn_state *cs = NULL;
+    __u64 cookie = 0;
+    __u64 ssl_ptr = 0;
+    __u8 idx = 0;
+    int has_hs = 0;
+
+    if (h) {
+        if (h->hs_depth > 0) {
+            has_hs = 1;
+        } else {
+            __u64 last = *(volatile __u64 *)&h->last_tls_ns;
+            if (last != 0 && (now <= last || (now - last) < TLS_ACTIVE_NS))
+                has_hs = 1;
+        }
+    }
+
+    if (has_hs && h) {
+        cookie = resolve_l2_state(tid, h, &cs);
+        ssl_ptr = h->ssl_ptr;
+        idx = cs ? cs->peer_cert_idx : h->peer_cert_idx;
+        if (idx >= 12)
+            return 0;
+    } else {
+        struct tgid_tls_state *ts = bpf_map_lookup_elem(&tgid_tls_map, &tgid);
+        if (!ts)
+            return 0;
+        __u64 last = *(volatile __u64 *)&ts->last_tls_ns;
+        if (last == 0 || (now > last && (now - last) >= TLS_ACTIVE_NS))
+            return 0;
+    }
+
+    struct gnutls_datum_abi d = {};
+    if (bpf_probe_read_user(&d, sizeof(d), datum_ptr) < 0)
+        return 0;
+    if (!d.data || d.size < 32)
+        return 0;
+    if (d.size >= TLS_XRAY_MAX_DER) {
+        bump_stat(STAT_RINGBUF_DROPS_L2);
+        return 0;
+    }
+
+    __u32 der_len = d.size;
+    asm volatile("" : "+r"(der_len));
+    der_len &= (TLS_XRAY_MAX_DER - 1);
+    if (der_len < 32)
+        return 0;
+
+    __u32 slot = SCRATCH_GNUTLS;
+    struct tls_xray_scratch_l1 *sc = bpf_map_lookup_elem(&scratch_map, &slot);
+    if (!sc || !try_acquire_busy(&sc->in_use)) {
+        bump_stat(STAT_RINGBUF_DROPS_L2);
+        return 0;
+    }
+    if (bpf_probe_read_user(sc->data, der_len, (const void *)d.data) < 0 || sc->data[0] != 0x30)
+        goto out_release;
+
+    /* Drop p11-kit DER self-signed root CAs (idx > 0) while preserving self-signed leaf certs (idx == 0). */
+    if (idx > 0 && tls_xray_der_is_self_signed(slot, der_len))
+        goto out_release;
+
+    fill_common_hdr(&sc->hdr, EV_X509_DER, cookie, ssl_ptr, NULL);
+    sc->hdr.data_len = der_len;
+    sc->hdr.cert_source = CERT_SRC_GNUTLS_X509;
+    sc->hdr.cert_index = idx;
+
+    if (has_hs && h) {
+        __u8 next_idx = idx + 1;
+        if (cs) {
+            cs->peer_cert_idx = next_idx;
+            cs->peer_cert_pending = 1;
+        }
+        h->peer_cert_idx = next_idx;
+        h->peer_cert_pending = 1;
+    }
+
+    asm volatile("" : "+r"(der_len));
+    __u64 out_sz = sizeof(struct tls_xray_event_hdr) + ((__u64)der_len & (TLS_XRAY_MAX_DER - 1));
+    if (bpf_ringbuf_output(&events, sc, out_sz, 0) < 0)
+        bump_stat(STAT_RINGBUF_DROPS_L2);
+    else
+        bump_stat(STAT_DER_EVENTS_EMITTED);
+
+out_release:
+    release_busy(&sc->in_use);
+    return 0;
+}
+
+static __always_inline int enter_gnutls_vfy(void *session, void *status_ptr) {
+    if (!status_ptr)
+        return 0;
+    __u64 tid = bpf_get_current_pid_tgid();
+    struct gnutls_vfy_ctx *v = bpf_map_lookup_elem(&gnutls_vfy_map, &tid);
+    if (v) {
+        v->depth += 1;
+        return 0;
+    }
+    struct gnutls_vfy_ctx init = {
+        .session = (__u64)session,
+        .status_ptr = (__u64)status_ptr,
+        .depth = 1,
+    };
+    bpf_map_update_elem(&gnutls_vfy_map, &tid, &init, BPF_ANY);
+    return 0;
+}
+
+SEC("uprobe")
+int BPF_KPROBE(on_gnutls_vfy3_enter, void *session, const char *hostname, unsigned int *status) {
+    (void)hostname;
+    return enter_gnutls_vfy(session, status);
+}
+
+SEC("uprobe")
+int BPF_KPROBE(on_gnutls_vfy2_enter, void *session, unsigned int *status) {
+    return enter_gnutls_vfy(session, status);
+}
+
+SEC("uretprobe")
+int BPF_KRETPROBE(on_gnutls_vfy_exit, int ret) {
+    __u64 tid = bpf_get_current_pid_tgid();
+    struct gnutls_vfy_ctx *v = bpf_map_lookup_elem(&gnutls_vfy_map, &tid);
+    if (!v)
+        return 0;
+    if (v->depth > 1) {
+        v->depth -= 1;
+        return 0;
+    }
+    __u64 session = v->session;
+    __u64 status_ptr = v->status_ptr;
+    bpf_map_delete_elem(&gnutls_vfy_map, &tid);
+
+    __s32 vfy_ret = -1;
+    if (ret == 0) {
+        __u32 status = 0;
+        if (status_ptr && bpf_probe_read_user(&status, sizeof(status), (const void *)status_ptr) == 0) {
+            vfy_ret = (status == 0) ? 1 : 0;
+        }
+    } else if (ret < 0) {
+        vfy_ret = -1;
+    }
+
+    __u64 cookie = 0;
+    __u64 ssl_ptr = session;
+    struct hs_ctx *h = bpf_map_lookup_elem(&hs_map, &tid);
+    if (h) {
+        struct ssl_conn_state *cs = NULL;
+        cookie = resolve_l2_state(tid, h, &cs);
+        if (!ssl_ptr)
+            ssl_ptr = h->ssl_ptr;
+        if (cs)
+            cs->peer_cert_pending = 0;
+        h->peer_cert_pending = 0;
+    } else if (session) {
+        struct ssl_key k = { .tgid = (__u32)(tid >> 32), .ssl_ptr = session };
+        struct ssl_conn_state *cs = bpf_map_lookup_elem(&ssl_sock_map, &k);
+        if (cs) {
+            cookie = cs->sock_cookie;
+            cs->peer_cert_pending = 0;
+        }
+    }
+
+    struct tls_xray_event_hdr hdr;
+    fill_common_hdr(&hdr, EV_X509_VFY, cookie, ssl_ptr, NULL);
+    hdr.verify_ret = vfy_ret;
+    if (bpf_ringbuf_output(&events, &hdr, sizeof(hdr), 0) < 0)
+        bump_stat(STAT_RINGBUF_DROPS_L2);
     return 0;
 }
