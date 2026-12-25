@@ -454,7 +454,12 @@
   }
 
   async function loadDataset() {
-    const candidates = ["./data/top50_results.json", "../../reports/data/top50_results.json"];
+    const pathname =
+      typeof window !== "undefined" && window.location ? window.location.pathname || "" : "";
+    const candidates =
+      pathname.includes("/docs/site/") || pathname.endsWith("/docs/site")
+        ? ["../../reports/data/top50_results.json", "./data/top50_results.json"]
+        : ["./data/top50_results.json", "../../reports/data/top50_results.json"];
     let lastErr = null;
     for (const url of candidates) {
       try {
