@@ -38,6 +38,7 @@ jobs:
           test -n "$BPFTOOL"
           sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
           bpftool version
+          uname -m
           uname -r
           ls -lh /sys/kernel/btf/vmlinux
 

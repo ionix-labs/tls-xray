@@ -18,7 +18,7 @@
 2. **Zero Go `uretprobe` Crash Surface**:
    - Go runtime inspection uses entry-only `uprobe` on `crypto/x509.ParseCertificate` (never `uretprobe`), preventing goroutine stack-growth corruption.
 3. **Least-Privilege Runtime**:
-   - Kubernetes DaemonSet and Helm manifests run with `privileged: false`, dropping all capabilities except `CAP_BPF`, `CAP_PERFMON`, and `CAP_SYS_PTRACE` (no `CAP_SYS_ADMIN`, no host network write access).
+   - Kubernetes DaemonSet and Helm manifests run with `privileged: false`, dropping all capabilities except `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE`, and `CAP_DAC_READ_SEARCH` (`CAP_DAC_READ_SEARCH` is used strictly for cross-UID read-only `/proc/[pid]/root` ELF/uprobe discovery; never `CAP_SYS_ADMIN`, no host network write access).
    - `seccompProfile: { type: Unconfined }` is documented and scoped strictly because container runtime default seccomp filters block `perf_event_open(2)` for uprobe attachment when `CAP_SYS_ADMIN` is absent.
 
 ## Reporting a Vulnerability

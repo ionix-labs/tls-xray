@@ -21,6 +21,7 @@ concurrency:
 jobs:
   build-and-deploy:
     name: Build & Deploy GitHub Pages Scorecard
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

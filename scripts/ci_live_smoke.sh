@@ -77,12 +77,32 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-for tool in openssl gnutls-cli go python3; do
+for tool in openssl python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "ERROR: required tool '$tool' not found in PATH" >&2
         exit 1
     fi
 done
+
+HAS_GO=1
+if ! command -v go >/dev/null 2>&1; then
+    if [[ "$STRICT" -eq 1 ]]; then
+        echo "ERROR: required tool 'go' not found in PATH (--strict)" >&2
+        exit 1
+    fi
+    echo "WARNING: optional tool 'go' not found; skipping Scenario B (pass --strict to fail closed)" >&2
+    HAS_GO=0
+fi
+
+HAS_GNUTLS=1
+if ! command -v gnutls-cli >/dev/null 2>&1; then
+    if [[ "$STRICT" -eq 1 ]]; then
+        echo "ERROR: required tool 'gnutls-cli' not found in PATH (--strict)" >&2
+        exit 1
+    fi
+    echo "WARNING: optional tool 'gnutls-cli' not found; skipping Scenario D (pass --strict to fail closed)" >&2
+    HAS_GNUTLS=0
+fi
 
 if [[ "$MODE" == "least-priv" ]]; then
     if ! command -v setpriv >/dev/null 2>&1; then
@@ -123,11 +143,11 @@ CANARY_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 CANARY="TLSXRAY_CANARY_${CANARY_HEX}"
 
 # Reserve free loopback TCP/UDP ports
-read -r METRICS_PORT PORT_A PORT_D PORT_16 < <(python3 - <<'PY'
+read -r METRICS_PORT PORT_A PORT_D PORT_16 METRICS_PORT_16 < <(python3 - <<'PY'
 import socket
 ports = []
 socks = []
-for _ in range(4):
+for _ in range(5):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
     ports.append(str(s.getsockname()[1]))
@@ -294,14 +314,17 @@ func main() {
 }
 EOF
 
-(cd "$TMP" && CGO_ENABLED=0 go build -ldflags="-s -w" -o "$TMP/go_pqc_smoke" "$TMP/go_pqc_smoke.go")
-echo "Compiled stripped Go 1.24+ X25519MLKEM768 smoke binary: $(ls -lh "$TMP/go_pqc_smoke" | awk '{print $5}')"
+GO_SMOKE_PID=""
+if [[ "$HAS_GO" -eq 1 ]]; then
+    (cd "$TMP" && CGO_ENABLED=0 go build -ldflags="-s -w" -o "$TMP/go_pqc_smoke" "$TMP/go_pqc_smoke.go")
+    echo "Compiled stripped Go 1.24+ X25519MLKEM768 smoke binary: $(ls -lh "$TMP/go_pqc_smoke" | awk '{print $5}')"
 
-# Launch Scenario B Go binary before tls-xray starts so dynamic /proc .gopclntab discovery attaches cleanly
-"$TMP/go_pqc_smoke" "$TMP/ca.pem" "$TMP/leaf.pem" "$TMP/leaf.key" "$CANARY" "$TMP/go_trigger" &
-GO_SMOKE_PID=$!
-PIDS_TO_CLEAN+=("$GO_SMOKE_PID")
-sleep 0.15
+    # Launch Scenario B Go binary before tls-xray starts so dynamic /proc .gopclntab discovery attaches cleanly
+    "$TMP/go_pqc_smoke" "$TMP/ca.pem" "$TMP/leaf.pem" "$TMP/leaf.key" "$CANARY" "$TMP/go_trigger" &
+    GO_SMOKE_PID=$!
+    PIDS_TO_CLEAN+=("$GO_SMOKE_PID")
+    sleep 0.15
+fi
 
 # Helper to launch tls-xray in the selected execution mode
 launch_tls_xray() {
@@ -322,12 +345,67 @@ launch_tls_xray() {
         container)
             "$CONTAINER_RT" run --rm --pid=host --network=host --read-only \
                 --cap-drop=ALL --cap-add=BPF --cap-add=PERFMON --cap-add=SYS_PTRACE --cap-add=DAC_READ_SEARCH \
+                --security-opt no-new-privileges:true \
                 --security-opt seccomp=unconfined \
                 -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro \
                 -v "$TMP:$TMP:rw" \
                 "$CONTAINER_IMAGE" "$@" >"$stdout_log" 2>"$stderr_log" &
             ;;
     esac
+}
+
+# Wait until a local 127.0.0.1 TCP listener enters TCP_LISTEN (0A) in /proc/net/tcp without consuming connections
+wait_for_tcp_listen() {
+    local srv_pid="$1"
+    local port="$2"
+    local hex_port
+    hex_port="$(printf '%04X' "$port")"
+    for _ in $(seq 1 50); do
+        if ! kill -0 "$srv_pid" 2>/dev/null; then
+            echo "ERROR: test TLS server (pid=${srv_pid}, port=${port}) exited prematurely" >&2
+            return 1
+        fi
+        if awk -v hp="0100007F:${hex_port}" '$2 == hp && $4 == "0A" { found=1; exit } END { exit !found }' /proc/net/tcp 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "ERROR: test TLS server on 127.0.0.1:${port} did not reach TCP_LISTEN in time" >&2
+    return 1
+}
+
+# Wait until a launched tls-xray instance serves /healthz == ok and has attached >= 1 library
+wait_for_probe_ready() {
+    local probe_pid="$1"
+    local metrics_port="$2"
+    local stderr_log="$3"
+    local ready=0
+    local health=""
+    for _ in $(seq 1 100); do
+        if ! kill -0 "$probe_pid" 2>/dev/null; then
+            echo "ERROR: tls-xray exited prematurely before becoming ready:" >&2
+            cat "$stderr_log" >&2 || true
+            exit 1
+        fi
+        health="$(python3 -c "
+import urllib.request
+try:
+    with urllib.request.urlopen('http://127.0.0.1:${metrics_port}/healthz', timeout=0.5) as r:
+        print(r.read().decode().strip())
+except Exception:
+    pass
+" 2>/dev/null || true)"
+        if [[ "$health" == "ok" ]] && grep -Eq 'tls-xray attached .* uprobes attached to [1-9][0-9]* libraries' "$stderr_log"; then
+            ready=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [[ "$ready" -ne 1 ]]; then
+        echo "ERROR: tls-xray did not become ready (/healthz != ok or 0 attached libs):" >&2
+        cat "$stderr_log" >&2 || true
+        exit 1
+    fi
 }
 
 # 3. Start main live tls-xray probe (CBOM 1.7 + observations JSON + Prometheus metrics)
@@ -340,35 +418,40 @@ launch_tls_xray "$TMP/stdout.jsonl" "$TMP/stderr.log" \
 PROBE_PID=$!
 PIDS_TO_CLEAN+=("$PROBE_PID")
 
-# Wait for /healthz == ok and attached libraries > 0
-READY=0
-for _ in $(seq 1 100); do
-    if ! kill -0 "$PROBE_PID" 2>/dev/null; then
-        echo "ERROR: tls-xray exited prematurely before becoming ready:" >&2
-        cat "$TMP/stderr.log" >&2 || true
+wait_for_probe_ready "$PROBE_PID" "$METRICS_PORT" "$TMP/stderr.log"
+grep -E 'tls-xray attached' "$TMP/stderr.log"
+
+# Verify container mode enforces NoNewPrivs == 1 and CAP_SYS_ADMIN == 0 on the live probe process
+if [[ "$MODE" == "container" ]]; then
+    CTR_PID="$(python3 - "$METRICS_PORT" <<'PY'
+import glob, pathlib, sys
+needle = f"127.0.0.1:{sys.argv[1]}".encode("ascii")
+for p in sorted(glob.glob("/proc/[0-9]*/cmdline")):
+    try:
+        raw = pathlib.Path(p).read_bytes()
+        if b"tls-xray" in raw and needle in raw:
+            print(pathlib.Path(p).parent.name)
+            break
+    except OSError:
+        continue
+PY
+)"
+    if [[ -z "$CTR_PID" || ! -r "/proc/${CTR_PID}/status" ]]; then
+        echo "ERROR: unable to locate running containerized tls-xray PID in /proc for NoNewPrivs/CapEff check" >&2
         exit 1
     fi
-    HEALTH="$(python3 -c "
-import urllib.request
-try:
-    with urllib.request.urlopen('http://127.0.0.1:${METRICS_PORT}/healthz', timeout=0.5) as r:
-        print(r.read().decode().strip())
-except Exception:
-    pass
-" 2>/dev/null || true)"
-    if [[ "$HEALTH" == "ok" ]] && grep -Eq 'tls-xray attached .* uprobes attached to [1-9][0-9]* libraries' "$TMP/stderr.log"; then
-        READY=1
-        break
+    CTR_NNP="$(awk '/^NoNewPrivs:/{print $2}' "/proc/${CTR_PID}/status")"
+    CTR_CAPEFF="$(awk '/^CapEff:/{print $2}' "/proc/${CTR_PID}/status")"
+    if [[ "$CTR_NNP" != "1" ]]; then
+        echo "ERROR: container tls-xray pid=${CTR_PID} expected NoNewPrivs==1, got '${CTR_NNP}'" >&2
+        exit 1
     fi
-    sleep 0.1
-done
-
-if [[ "$READY" -ne 1 ]]; then
-    echo "ERROR: tls-xray did not become ready (/healthz != ok or 0 attached libs):" >&2
-    cat "$TMP/stderr.log" >&2 || true
-    exit 1
+    if (( (16#$CTR_CAPEFF & (1 << 21)) != 0 )); then
+        echo "ERROR: container tls-xray pid=${CTR_PID} still has CAP_SYS_ADMIN (bit 21) in CapEff=0x${CTR_CAPEFF}" >&2
+        exit 1
+    fi
+    echo "container self-check passed: pid=${CTR_PID} NoNewPrivs=${CTR_NNP} CapEff=0x${CTR_CAPEFF} (CAP_SYS_ADMIN=0)"
 fi
-grep -E 'tls-xray attached' "$TMP/stderr.log"
 
 # --- Scenario A: OpenSSL TLS 1.3 + 64 KiB canary ---
 echo "[Scenario A] OpenSSL TLS 1.3 loopback + 64 KiB canary..."
@@ -379,11 +462,12 @@ OPENSSL_CONF=/dev/null openssl s_server \
 SRV_A=$!
 PIDS_TO_CLEAN+=("$SRV_A")
 
-sleep 0.3
+wait_for_tcp_listen "$SRV_A" "$PORT_A"
 
+SCEN_A_RC=0
 python3 - "$CANARY" <<'PY' 2>/dev/null | timeout 4 env OPENSSL_CONF=/dev/null openssl s_client \
     -connect "127.0.0.1:${PORT_A}" -servername localhost \
-    -CAfile "$TMP/ca.pem" -verify_return_error -tls1_3 -quiet >/dev/null 2>&1 || true
+    -CAfile "$TMP/ca.pem" -verify_return_error -tls1_3 -quiet >/dev/null 2>&1 || SCEN_A_RC=$?
 import os, sys
 canary = sys.argv[1]
 line = f"GET /smoke?secret={canary} HTTP/1.1\r\n"
@@ -394,13 +478,23 @@ try:
 except BrokenPipeError:
     os._exit(0)
 PY
+if [[ "$SCEN_A_RC" -ne 0 && "$SCEN_A_RC" -ne 124 ]]; then
+    echo "WARNING: Scenario A openssl s_client exited with rc=${SCEN_A_RC}" >&2
+    if [[ "$STRICT" -eq 1 && ( "$SCEN_A_RC" -eq 126 || "$SCEN_A_RC" -eq 127 || ( "$SCEN_A_RC" -gt 128 && "$SCEN_A_RC" -ne 141 ) ) ]]; then
+        exit "$SCEN_A_RC"
+    fi
+fi
 kill -TERM "$SRV_A" 2>/dev/null || true
 wait "$SRV_A" 2>/dev/null || true
 
 # --- Scenario B: Stripped Go 1.24+ X25519MLKEM768 loopback ---
-echo "[Scenario B] Stripped Go 1.24+ X25519MLKEM768 loopback..."
-touch "$TMP/go_trigger"
-wait "$GO_SMOKE_PID"
+if [[ "$HAS_GO" -eq 1 ]]; then
+    echo "[Scenario B] Stripped Go 1.24+ X25519MLKEM768 loopback..."
+    touch "$TMP/go_trigger"
+    wait "$GO_SMOKE_PID"
+else
+    echo "[Scenario B] Skipped (go not installed; non-strict mode)"
+fi
 
 # --- Scenario C: Real-kernel UDP loopback QUIC v1 Initial X25519MLKEM768 + coalesced 1-RTT canary ---
 echo "[Scenario C] Real-kernel UDP loopback QUIC v1 Initial X25519MLKEM768 + coalesced 1-RTT canary..."
@@ -614,21 +708,32 @@ srv_sock.close()
 PY
 
 # --- Scenario D: Real GnuTLS gnutls-cli TLS 1.3 + canary ---
-echo "[Scenario D] Real GnuTLS gnutls-cli TLS 1.3 + canary..."
-OPENSSL_CONF=/dev/null openssl s_server \
-    -accept "127.0.0.1:${PORT_D}" \
-    -cert "$TMP/leaf.pem" -key "$TMP/leaf.key" \
-    -tls1_3 -quiet >/dev/null 2>&1 &
-SRV_D=$!
-PIDS_TO_CLEAN+=("$SRV_D")
+if [[ "$HAS_GNUTLS" -eq 1 ]]; then
+    echo "[Scenario D] Real GnuTLS gnutls-cli TLS 1.3 + canary..."
+    OPENSSL_CONF=/dev/null openssl s_server \
+        -accept "127.0.0.1:${PORT_D}" \
+        -cert "$TMP/leaf.pem" -key "$TMP/leaf.key" \
+        -tls1_3 -quiet >/dev/null 2>&1 &
+    SRV_D=$!
+    PIDS_TO_CLEAN+=("$SRV_D")
 
-sleep 0.3
+    wait_for_tcp_listen "$SRV_D" "$PORT_D"
 
-printf 'GET /gnutls?secret=%s HTTP/1.1\r\nHost: gnutls-smoke.local\r\n\r\n' "$CANARY" \
-    | timeout 4 gnutls-cli --x509cafile="$TMP/ca.pem" --sni-hostname=gnutls-smoke.local \
-        --verify-hostname=gnutls-smoke.local -p "$PORT_D" 127.0.0.1 >/dev/null 2>&1 || true
-kill -TERM "$SRV_D" 2>/dev/null || true
-wait "$SRV_D" 2>/dev/null || true
+    SCEN_D_RC=0
+    printf 'GET /gnutls?secret=%s HTTP/1.1\r\nHost: gnutls-smoke.local\r\n\r\n' "$CANARY" \
+        | timeout 4 gnutls-cli --x509cafile="$TMP/ca.pem" --sni-hostname=gnutls-smoke.local \
+            --verify-hostname=gnutls-smoke.local -p "$PORT_D" 127.0.0.1 >/dev/null 2>&1 || SCEN_D_RC=$?
+    if [[ "$SCEN_D_RC" -ne 0 && "$SCEN_D_RC" -ne 124 ]]; then
+        echo "WARNING: Scenario D gnutls-cli exited with rc=${SCEN_D_RC}" >&2
+        if [[ "$STRICT" -eq 1 && ( "$SCEN_D_RC" -eq 126 || "$SCEN_D_RC" -eq 127 || ( "$SCEN_D_RC" -gt 128 && "$SCEN_D_RC" -ne 141 ) ) ]]; then
+            exit "$SCEN_D_RC"
+        fi
+    fi
+    kill -TERM "$SRV_D" 2>/dev/null || true
+    wait "$SRV_D" 2>/dev/null || true
+else
+    echo "[Scenario D] Skipped (gnutls-cli not installed; non-strict mode)"
+fi
 
 # Allow 1s Prometheus tick to refresh, scrape /metrics, then stop probe cleanly via SIGINT
 sleep 1.5
@@ -644,30 +749,44 @@ PY
 kill -INT "$PROBE_PID" 2>/dev/null || true
 wait "$PROBE_PID"
 
-# 4. Lightweight 3s CBOM 1.6 scan with OpenSSL loopback handshake
-echo "[CBOM 1.6] Running lightweight 3s CycloneDX 1.6 scan..."
+# 4. Lightweight CBOM 1.6 scan with OpenSSL loopback handshake (synchronized via /healthz)
+echo "[CBOM 1.6] Running readiness-synchronized CycloneDX 1.6 scan..."
 launch_tls_xray "$TMP/stdout16.jsonl" "$TMP/stderr16.log" \
-    scan --duration 3s --cbom "$TMP/cbom16.json" --cbom-spec 1.6 --quiet
+    scan --duration 15s \
+    --cbom "$TMP/cbom16.json" --cbom-spec 1.6 \
+    --metrics-addr "127.0.0.1:${METRICS_PORT_16}" \
+    --format jsonl
 PROBE16_PID=$!
 PIDS_TO_CLEAN+=("$PROBE16_PID")
 
-sleep 0.6
+wait_for_probe_ready "$PROBE16_PID" "$METRICS_PORT_16" "$TMP/stderr16.log"
+
 OPENSSL_CONF=/dev/null openssl s_server \
     -accept "127.0.0.1:${PORT_16}" \
     -cert "$TMP/leaf.pem" -key "$TMP/leaf.key" \
     -tls1_3 -naccept 1 -quiet >/dev/null 2>&1 &
 SRV_16=$!
 PIDS_TO_CLEAN+=("$SRV_16")
-sleep 0.2
+wait_for_tcp_listen "$SRV_16" "$PORT_16"
+CBOM16_CLI_RC=0
 printf 'GET /cbom16?secret=%s HTTP/1.1\r\n\r\n' "$CANARY" \
-    | OPENSSL_CONF=/dev/null openssl s_client \
+    | timeout 4 env OPENSSL_CONF=/dev/null openssl s_client \
         -connect "127.0.0.1:${PORT_16}" -servername localhost \
-        -CAfile "$TMP/ca.pem" -verify_return_error -tls1_3 -quiet >/dev/null 2>&1 || true
+        -CAfile "$TMP/ca.pem" -verify_return_error -tls1_3 -quiet >/dev/null 2>&1 || CBOM16_CLI_RC=$?
+if [[ "$CBOM16_CLI_RC" -ne 0 && "$CBOM16_CLI_RC" -ne 124 ]]; then
+    echo "WARNING: CBOM 1.6 openssl s_client exited with rc=${CBOM16_CLI_RC}" >&2
+    if [[ "$STRICT" -eq 1 && ( "$CBOM16_CLI_RC" -eq 126 || "$CBOM16_CLI_RC" -eq 127 || ( "$CBOM16_CLI_RC" -gt 128 && "$CBOM16_CLI_RC" -ne 141 ) ) ]]; then
+        exit "$CBOM16_CLI_RC"
+    fi
+fi
+kill -TERM "$SRV_16" 2>/dev/null || true
 wait "$SRV_16" 2>/dev/null || true
+sleep 0.3
+kill -INT "$PROBE16_PID" 2>/dev/null || true
 wait "$PROBE16_PID"
 
 # 5. Unified fail-closed assertions (Canary, Metrics, Scenarios A/B/C/D, CycloneDX 1.6 & 1.7 Schemas)
-python3 - "$REPO_ROOT" "$TMP" "$CANARY" "$CANARY_HEX" "$STRICT" <<'PY'
+python3 - "$REPO_ROOT" "$TMP" "$CANARY" "$CANARY_HEX" "$STRICT" "$HAS_GO" "$HAS_GNUTLS" <<'PY'
 import json
 import pathlib
 import re
@@ -678,6 +797,8 @@ tmp = pathlib.Path(sys.argv[2])
 canary = sys.argv[3]
 canary_hex = sys.argv[4]
 strict = int(sys.argv[5])
+has_go = int(sys.argv[6])
+has_gnutls = int(sys.argv[7])
 
 errors = []
 
@@ -762,12 +883,22 @@ scen_d = any(
 
 if not scen_a:
     errors.append("Scenario A (OpenSSL TLS 1.3 + PeerD2i/LocalI2d + cert_verify_ret==1) FAILED")
-if not scen_b:
-    errors.append("Scenario B (Stripped Go 1.24+ X25519MLKEM768 + GoX509) FAILED")
+if has_go:
+    if not scen_b:
+        errors.append("Scenario B (Stripped Go 1.24+ X25519MLKEM768 + GoX509) FAILED")
+elif strict:
+    errors.append("Scenario B skipped while --strict is enabled")
+else:
+    print("WARNING: Scenario B skipped because go is unavailable (non-strict mode)", file=sys.stderr)
 if not scen_c:
     errors.append("Scenario C (QUIC v1 Initial X25519MLKEM768) FAILED")
-if not scen_d:
-    errors.append("Scenario D (GnuTLS gnutls-cli + GnuTlsX509 + cert_verify_ret==1) FAILED")
+if has_gnutls:
+    if not scen_d:
+        errors.append("Scenario D (GnuTLS gnutls-cli + GnuTlsX509 + cert_verify_ret==1) FAILED")
+elif strict:
+    errors.append("Scenario D skipped while --strict is enabled")
+else:
+    print("WARNING: Scenario D skipped because gnutls-cli is unavailable (non-strict mode)", file=sys.stderr)
 
 # 4. Offline CycloneDX 1.6 & 1.7 schema validation with FormatChecker
 import jsonschema
@@ -850,6 +981,9 @@ cbom16 = json.loads((tmp / "cbom16.json").read_text(encoding="utf-8"))
 v16_errs = list(v16.iter_errors(cbom16))
 if v16_errs:
     errors.append(f"cbom16.json failed CycloneDX 1.6 schema: {v16_errs[0].message}")
+cbom16_components = cbom16.get("components") or []
+if len(cbom16_components) == 0:
+    errors.append("cbom16.json has empty components list (expected > 0 cryptographic components)")
 keys16 = set()
 collect_keys(cbom16, keys16)
 for bad17 in ("citations", "certificateFileExtension", "relatedCryptographicAssets", "algorithmFamily", "ellipticCurve"):
@@ -895,7 +1029,7 @@ print(
     f"drops(l1={drops_l1},l2={drops_l2}) fail_closed={fail_closed} "
     f"tls_emitted={tls_emitted} der_emitted={der_emitted} appdata_0x17={appdata_0x17} "
     f"scenarios(A={scen_a},B={scen_b},C={scen_c},D={scen_d}) "
-    f"obs={len(obs)} cbom17_citations={len(citations)}"
+    f"obs={len(obs)} cbom16_components={len(cbom16_components)} cbom17_citations={len(citations)}"
 )
 
 if errors:
