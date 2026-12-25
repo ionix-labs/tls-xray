@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';">
+  <title>tls-xray — Top-50 Container PQC &amp; CA/B SC-081v3 Scorecard</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <span class="brand-badge">tls-xray</span>
+        <span class="version-pill" id="site-version">v0.4.0</span>
+        <span class="countdown-pill" id="sc081-countdown">SC-081v3 100-day milestone: calculating...</span>
+      </div>
+      <nav class="topbar-links" aria-label="Primary">
+        <a class="repo-link" href="https://github.com/ionix-labs/tls-xray" target="_blank" rel="noopener noreferrer">GitHub: ionix-labs/tls-xray</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Top-50 Container Image PQC &amp; CA/B SC-081v3 Scorecard</h1>
+      <p class="subtitle">
+        Live zero-plaintext kernel eBPF runtime audit of official container images for RFC 10024 ML-KEM
+        post-quantum key exchange, silent PQC downgrades, TLS 1.3 HelloRetryRequest (HRR), and CA/B Forum
+        Ballot SC-081v3 short-lived certificate readiness.
+      </p>
+      <div class="meta-strip" id="dataset-meta">Loading live audit metadata...</div>
+      <div class="quickstart-box">
+        <div class="quickstart-label">30-Second Least-Privilege Scan (No CAP_SYS_ADMIN, Zero Plaintext)</div>
+        <div class="quickstart-row">
+          <code id="quickstart-cmd">docker run --rm --pid=host --network=host --read-only --cap-drop=ALL --cap-add=BPF --cap-add=PERFMON --cap-add=SYS_PTRACE --cap-add=DAC_READ_SEARCH --security-opt seccomp=unconfined -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro ghcr.io/ionix-labs/tls-xray:v0.4.0 scan --duration 30s --cbom-spec 1.7</code>
+          <button type="button" class="btn btn-primary" id="copy-cmd-btn">Copy Command</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="kpi-grid" aria-label="Summary metrics">
+      <article class="kpi-card">
+        <div class="kpi-label">Total Images</div>
+        <div class="kpi-value" id="kpi-total">--</div>
+        <div class="kpi-sub" id="kpi-total-sub">Official container targets</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Live TLS Scanned</div>
+        <div class="kpi-value" id="kpi-scanned">--</div>
+        <div class="kpi-sub" id="kpi-scanned-sub">Active TLS handshakes observed</div>
+      </article>
+      <article class="kpi-card kpi-ok">
+        <div class="kpi-label">ML-KEM Hybrid PQC</div>
+        <div class="kpi-value" id="kpi-pqc">--</div>
+        <div class="kpi-sub" id="kpi-pqc-sub">Negotiated RFC 10024 PQC</div>
+      </article>
+      <article class="kpi-card kpi-warn">
+        <div class="kpi-label">Silent PQC Downgrades</div>
+        <div class="kpi-value" id="kpi-downgrade">--</div>
+        <div class="kpi-sub">Offered PQC, negotiated classical</div>
+      </article>
+      <article class="kpi-card kpi-info">
+        <div class="kpi-label">HelloRetryRequest (HRR)</div>
+        <div class="kpi-value" id="kpi-hrr">--</div>
+        <div class="kpi-sub">Extra RTT key_share retry</div>
+      </article>
+      <article class="kpi-card kpi-danger">
+        <div class="kpi-label">SC-081v3 Risk / Warning</div>
+        <div class="kpi-value" id="kpi-sc081">--</div>
+        <div class="kpi-sub">Active violation or &gt;47d/&gt;100d warning</div>
+      </article>
+    </section>
+
+    <section class="controls" aria-label="Filter and search controls">
+      <div class="control-group control-search">
+        <label for="filter-search">Search</label>
+        <input type="search" id="filter-search" placeholder="Image, stack, SNI, negotiated group, cert CN...">
+      </div>
+      <div class="control-group">
+        <label for="filter-category">Category</label>
+        <select id="filter-category">
+          <option value="all">All Categories</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <label for="filter-scope">Probe Scope</label>
+        <select id="filter-scope">
+          <option value="all">All Scopes</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <label for="filter-pqc">PQC Status</label>
+        <select id="filter-pqc">
+          <option value="all">All PQC Statuses</option>
+          <option value="PQC_HYBRID_STD">ML-KEM Hybrid (Standard)</option>
+          <option value="PQC_DOWNGRADE">Silent PQC Downgrade</option>
+          <option value="PQC_DRAFT">Draft PQC (Legacy)</option>
+          <option value="CLASSICAL_ONLY">Classical Only</option>
+          <option value="NO_TLS_CLIENT">No TLS Client</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <label for="filter-anomaly">HRR / Downgrade</label>
+        <select id="filter-anomaly">
+          <option value="all">All Handshakes</option>
+          <option value="downgrade">Silent PQC Downgrade</option>
+          <option value="hrr">HelloRetryRequest (HRR)</option>
+          <option value="either">Downgrade or HRR</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <label for="filter-sc081">SC-081v3 Risk</label>
+        <select id="filter-sc081">
+          <option value="all">All SC-081v3 States</option>
+          <option value="risk">Violation / Readiness Warning</option>
+          <option value="compliant">Compliant (47d)</option>
+          <option value="ca_na">CA / Non-Leaf N/A</option>
+          <option value="none">No Leaf Cert Observed</option>
+        </select>
+      </div>
+      <div class="control-actions">
+        <button type="button" class="btn btn-secondary" id="reset-filters-btn">Reset</button>
+      </div>
+    </section>
+
+    <div class="table-status-bar">
+      <span id="result-count">Loading...</span>
+      <span class="hint">Click any column header to sort; click a row to expand full telemetry details.</span>
+    </div>
+
+    <div id="error-banner" class="error-banner hidden" role="alert"></div>
+
+    <section class="table-wrap" aria-label="Container image results">
+      <table class="scorecard-table">
+        <thead>
+          <tr>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="image">Image</button></th>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="category">Category</button></th>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="probe_scope">Scope</button></th>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="kex">Negotiated KEX</button></th>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="pqc_status">PQC Status</button></th>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="anomaly">HRR / Downgrade</button></th>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="sc081">SC-081v3</button></th>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="risk">Risk</button></th>
+          </tr>
+        </thead>
+        <tbody id="scorecard-tbody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      Zero-dependency static scorecard &middot; Data loaded directly from <code>top50_results.json</code> &middot; Dual-licensed Apache-2.0 / MIT (eBPF Dual BSD/GPL)
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

@@ -23,9 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify release version parity, static security gate & Helm/JSON lint
+      - name: Verify release version parity, static security & hygiene gate, and Helm/JSON lint
         run: |
-          python3 scripts/verify_security_gates.py --self-test --static --version-tag "${GITHUB_REF_NAME}"
+          python3 scripts/verify_security_gates.py --self-test --static --hygiene --version-tag "${GITHUB_REF_NAME}"
           jq . deploy/grafana-dashboard.json >/dev/null
           helm lint deploy/helm/tls-xray
           helm template tls-xray deploy/helm/tls-xray >/dev/null

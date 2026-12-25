@@ -4,6 +4,7 @@ on:
   push:
     branches: [master, main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,30 +13,38 @@ jobs:
   verify-x86_64:
     name: Verify (x86_64)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Zero-plaintext & Go uretprobe static gate
-        run: python3 scripts/verify_security_gates.py --self-test --static
+      - name: Zero-plaintext, Go uretprobe & open-source hygiene static gate
+        run: python3 scripts/verify_security_gates.py --self-test --static --hygiene
 
-      - name: Validate Grafana dashboard JSON, Helm Chart & benchmark/Python script syntax
+      - name: Validate Grafana dashboard JSON, Helm Chart, Scorecard JS & script syntax
         run: |
           jq . deploy/grafana-dashboard.json >/dev/null
           bash -n bench/run_benchmark.sh
+          bash -n scripts/ci_live_smoke.sh
+          node --check docs/site/app.js
           python3 -m py_compile scripts/verify_security_gates.py scripts/scan_top50_images.py scripts/generate_top50_report.py
           helm lint deploy/helm/tls-xray
-          helm template tls-xray deploy/helm/tls-xray >/dev/null
+          helm template tls-xray deploy/helm/tls-xray --set serviceMonitor.enabled=true >/dev/null
 
-      - name: Install eBPF build toolchain
+      - name: Install eBPF build & live-smoke toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq binutils clang llvm libelf-dev zlib1g-dev libssl-dev pkg-config linux-tools-common linux-tools-generic
+          sudo apt-get install -y -qq binutils clang llvm libelf-dev zlib1g-dev libssl-dev pkg-config linux-tools-common linux-tools-generic gnutls-bin python3-jsonschema python3-rfc3339-validator
           BPFTOOL=$(find /usr/lib/linux-tools* -maxdepth 2 -name bpftool -type f -print -quit)
           test -n "$BPFTOOL"
           sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
           bpftool version
           uname -r
           ls -lh /sys/kernel/btf/vmlinux
+
+      - name: Setup Go 1.24 for stripped PQC live smoke
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
 
       - name: Compile C11 benchmark harness check
         run: |
@@ -53,7 +62,7 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Unit & CycloneDX 1.6 official schema tests
+      - name: Unit & CycloneDX 1.6 / 1.7 official schema tests
         run: cargo test --locked
 
       - name: Release build (x86_64 CO-RE single binary)
@@ -64,19 +73,34 @@ jobs:
       - name: BPF ELF section & symbol objective gate (x86_64)
         run: python3 scripts/verify_security_gates.py --bpf-elf
 
+      - name: Live kernel zero-plaintext & least-privilege smoke (x86_64)
+        timeout-minutes: 3
+        run: sudo bash scripts/ci_live_smoke.sh --strict --mode least-priv --bin target/release/tls-xray
+
   verify-aarch64:
     name: Verify (aarch64)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Zero-plaintext & Go uretprobe static gate (aarch64)
-        run: python3 scripts/verify_security_gates.py --self-test --static
+      - name: Zero-plaintext, Go uretprobe & open-source hygiene static gate (aarch64)
+        run: python3 scripts/verify_security_gates.py --self-test --static --hygiene
 
-      - name: Install eBPF build toolchain
+      - name: Validate Grafana dashboard JSON, Helm Chart, Scorecard JS & script syntax (aarch64)
+        run: |
+          jq . deploy/grafana-dashboard.json >/dev/null
+          bash -n bench/run_benchmark.sh
+          bash -n scripts/ci_live_smoke.sh
+          node --check docs/site/app.js
+          python3 -m py_compile scripts/verify_security_gates.py scripts/scan_top50_images.py scripts/generate_top50_report.py
+          helm lint deploy/helm/tls-xray
+          helm template tls-xray deploy/helm/tls-xray --set serviceMonitor.enabled=true >/dev/null
+
+      - name: Install eBPF build & live-smoke toolchain (aarch64)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq binutils clang llvm libelf-dev zlib1g-dev libssl-dev pkg-config linux-tools-common linux-tools-generic
+          sudo apt-get install -y -qq binutils clang llvm libelf-dev zlib1g-dev libssl-dev pkg-config linux-tools-common linux-tools-generic gnutls-bin python3-jsonschema python3-rfc3339-validator
           BPFTOOL=$(find /usr/lib/linux-tools* -maxdepth 2 -name bpftool -type f -print -quit)
           test -n "$BPFTOOL"
           sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
@@ -84,6 +108,11 @@ jobs:
           uname -m
           uname -r
           ls -lh /sys/kernel/btf/vmlinux
+
+      - name: Setup Go 1.24 for stripped PQC live smoke (aarch64)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
 
       - name: Compile C11 benchmark harness check (aarch64)
         run: |
@@ -101,7 +130,7 @@ jobs:
       - name: Clippy (-D warnings) (aarch64)
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Unit & CycloneDX 1.6 official schema tests (aarch64)
+      - name: Unit & CycloneDX 1.6 / 1.7 official schema tests (aarch64)
         run: cargo test --locked
 
       - name: Release build (aarch64 CO-RE single binary)
@@ -111,3 +140,7 @@ jobs:
 
       - name: BPF ELF section & symbol objective gate (aarch64)
         run: python3 scripts/verify_security_gates.py --bpf-elf
+
+      - name: Live kernel zero-plaintext & least-privilege smoke (aarch64)
+        timeout-minutes: 3
+        run: sudo bash scripts/ci_live_smoke.sh --strict --mode least-priv --bin target/release/tls-xray
