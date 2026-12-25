@@ -438,7 +438,87 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "Leaf certificates violating active CA/B SC-081v3 validity limits or exceeding upcoming 100-day / 47-day readiness milestones.",
+      "description": "Days remaining until the CA/B Forum Ballot SC-081v3 100-day maximum certificate validity milestone on 2027-03-15T00:00:00Z.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 30 },
+              { "color": "yellow", "value": 60 },
+              { "color": "green", "value": 90 }
+            ]
+          },
+          "unit": "d"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 12, "x": 0, "y": 14 },
+      "id": 13,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "min(tls_xray_sc081_100d_countdown_days)",
+          "legendFormat": "Days to 100d Milestone",
+          "refId": "A"
+        }
+      ],
+      "title": "SC-081v3 100-Day Countdown (2027-03-15)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "Observed leaf certificates in active window with validity exceeding the upcoming 100-day SC-081v3 limit.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 12, "x": 12, "y": 14 },
+      "id": 14,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(tls_xray_sc081_100d_at_risk)",
+          "legendFormat": "100-Day At-Risk Certs",
+          "refId": "A"
+        }
+      ],
+      "title": "SC-081v3 >100-Day At-Risk Leaf Certs",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "Publicly trusted leaf certificates violating active CA/B SC-081v3 limits, >100d at-risk certificates, private PKI/self-signed advisories, and 47-day readiness warnings.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -452,16 +532,24 @@
         },
         "overrides": [
           {
-            "matcher": { "id": "byName", "options": "Active SC-081v3 Violations" },
+            "matcher": { "id": "byName", "options": "Active SC-081v3 Violations (Public CA)" },
             "properties": [{ "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }]
           },
           {
             "matcher": { "id": "byName", "options": "47-Day / Future Readiness Warnings" },
             "properties": [{ "id": "color", "value": { "fixedColor": "yellow", "mode": "fixed" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": ">100-Day At-Risk Certs" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "orange", "mode": "fixed" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Private PKI / Self-Signed Advisories" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "blue", "mode": "fixed" } }]
           }
         ]
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 18 },
       "id": 9,
       "options": {
         "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true },
@@ -471,7 +559,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "expr": "sum(tls_xray_sc081_violations)",
-          "legendFormat": "Active SC-081v3 Violations",
+          "legendFormat": "Active SC-081v3 Violations (Public CA)",
           "refId": "A"
         },
         {
@@ -479,9 +567,21 @@
           "expr": "sum(tls_xray_sc081_future_warnings)",
           "legendFormat": "47-Day / Future Readiness Warnings",
           "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(tls_xray_sc081_100d_at_risk)",
+          "legendFormat": ">100-Day At-Risk Certs",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(tls_xray_sc081_private_pki_advisories)",
+          "legendFormat": "Private PKI / Self-Signed Advisories",
+          "refId": "D"
         }
       ],
-      "title": "Active SC-081v3 Violations & 47-Day Readiness Warnings",
+      "title": "SC-081v3 Violations, 100d At-Risk & Private PKI Advisories",
       "type": "timeseries"
     },
     {
@@ -513,7 +613,7 @@
           }
         ]
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 18 },
       "id": 10,
       "options": {
         "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true },
@@ -544,7 +644,7 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 },
       "id": 102,
       "title": "eBPF Zero-Plaintext Fast-Path Efficiency & RingBuf Health",
       "type": "row"
@@ -565,7 +665,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 23 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 27 },
       "id": 11,
       "options": {
         "legend": { "calcs": ["lastNotNull", "mean", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true },
@@ -627,7 +727,7 @@
           }
         ]
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 23 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 27 },
       "id": 12,
       "options": {
         "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true },

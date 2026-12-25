@@ -6,12 +6,13 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use serde::Serialize;
 
 use crate::events::ProbeStats;
 use crate::model::{RiskLevel, TlsCryptoObservation};
 use crate::probe::discovery::uprobe_capacity_rejection_count;
-use crate::x509::Sc081Status;
+use crate::x509::{days_until_sc081_100d_milestone, Sc081Status};
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -31,6 +32,9 @@ pub struct MetricsSnapshot {
     pub ech_offered: u64,
     pub sc081_active_violations: u64,
     pub sc081_future_warnings: u64,
+    pub sc081_100d_at_risk: u64,
+    pub sc081_private_pki_advisories: u64,
+    pub sc081_100d_countdown_days: i64,
     pub probe_stats: ProbeStats,
 }
 
@@ -40,8 +44,13 @@ impl MetricsSnapshot {
         observations: &[TlsCryptoObservation],
         probe_stats: ProbeStats,
     ) -> Self {
+        let countdown = observations
+            .iter()
+            .find_map(|o| o.sc081.as_ref().map(|s| s.days_until_100d_milestone))
+            .unwrap_or_else(|| days_until_sc081_100d_milestone(Utc::now()));
         let mut snap = Self {
             total_connections: observations.len() as u64,
+            sc081_100d_countdown_days: countdown,
             probe_stats,
             ..Self::default()
         };
@@ -63,12 +72,15 @@ impl MetricsSnapshot {
                 snap.ech_offered += 1;
             }
             if let Some(ref sc) = obs.sc081 {
-                match sc.status {
-                    Sc081Status::ActiveViolation { .. } | Sc081Status::InvalidDates => {
-                        snap.sc081_active_violations += 1
-                    }
-                    Sc081Status::FutureReadinessWarning { .. } => snap.sc081_future_warnings += 1,
-                    Sc081Status::Compliant47d | Sc081Status::NotApplicableCa => {}
+                if sc.is_public_active_violation() {
+                    snap.sc081_active_violations += 1;
+                } else if sc.is_private_pki_advisory() {
+                    snap.sc081_private_pki_advisories += 1;
+                } else if matches!(sc.status, Sc081Status::FutureReadinessWarning { .. }) {
+                    snap.sc081_future_warnings += 1;
+                }
+                if sc.exceeds_100d_limit {
+                    snap.sc081_100d_at_risk += 1;
                 }
             }
         }
@@ -131,7 +143,7 @@ pub fn render_prometheus_metrics(snap: &MetricsSnapshot) -> String {
 
     let _ = writeln!(
         out,
-        "# HELP tls_xray_sc081_violations Observed leaf certificates in active window violating active CA/B SC-081v3 validity limits."
+        "# HELP tls_xray_sc081_violations Observed publicly trusted leaf certificates violating active CA/B SC-081v3 limits or having invalid validity dates."
     );
     let _ = writeln!(out, "# TYPE tls_xray_sc081_violations gauge");
     let _ = writeln!(
@@ -149,6 +161,39 @@ pub fn render_prometheus_metrics(snap: &MetricsSnapshot) -> String {
         out,
         "tls_xray_sc081_future_warnings {}",
         snap.sc081_future_warnings
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP tls_xray_sc081_100d_at_risk Observed leaf certificates in active window exceeding the CA/B SC-081v3 100-day maximum validity limit."
+    );
+    let _ = writeln!(out, "# TYPE tls_xray_sc081_100d_at_risk gauge");
+    let _ = writeln!(
+        out,
+        "tls_xray_sc081_100d_at_risk {}",
+        snap.sc081_100d_at_risk
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP tls_xray_sc081_private_pki_advisories Observed self-signed or private PKI leaf certificates exceeding active CA/B SC-081v3 public CA limits (advisory)."
+    );
+    let _ = writeln!(out, "# TYPE tls_xray_sc081_private_pki_advisories gauge");
+    let _ = writeln!(
+        out,
+        "tls_xray_sc081_private_pki_advisories {}",
+        snap.sc081_private_pki_advisories
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP tls_xray_sc081_100d_countdown_days Days remaining until the CA/B SC-081v3 100-day maximum validity milestone (2027-03-15T00:00:00Z)."
+    );
+    let _ = writeln!(out, "# TYPE tls_xray_sc081_100d_countdown_days gauge");
+    let _ = writeln!(
+        out,
+        "tls_xray_sc081_100d_countdown_days {}",
+        snap.sc081_100d_countdown_days
     );
 
     let _ = writeln!(

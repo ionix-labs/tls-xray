@@ -8,7 +8,7 @@ use crate::tls::{
     lookup_cipher_suite, lookup_named_group, named_group_display, tls_version_name, NamedGroupKind,
     TLS_VERSION_1_1, TLS_VERSION_1_2, TLS_VERSION_1_3,
 };
-use crate::x509::{ParsedCertificate, Sc081Assessment, Sc081Status};
+use crate::x509::{CertTrustScope, ParsedCertificate, Sc081Assessment, Sc081Status};
 
 /// Unified runtime cryptographic risk level combining protocol, PQC, and CA/B SC-081 posture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -178,9 +178,20 @@ pub fn evaluate_risk(obs: &TlsCryptoObservation) -> (RiskLevel, Vec<String>) {
         match sc.status {
             Sc081Status::ActiveViolation { active_limit_days } => {
                 let days = sc.validity_days_ceil.unwrap_or(0);
-                critical_reasons.push(format!(
-                    "Active CA/B SC-081v3 violation: {days}d exceeds {active_limit_days}d limit"
-                ));
+                if sc.trust_scope == CertTrustScope::PublicTrusted {
+                    critical_reasons.push(format!(
+                        "Active CA/B SC-081v3 violation: {days}d exceeds {active_limit_days}d limit"
+                    ));
+                } else {
+                    let scope_label = match sc.trust_scope {
+                        CertTrustScope::SelfSigned => "self-signed",
+                        CertTrustScope::LikelyPrivatePki => "private PKI",
+                        CertTrustScope::PublicTrusted => "public",
+                    };
+                    medium_reasons.push(format!(
+                        "Advisory SC-081v3 lifetime ({scope_label}): {days}d exceeds {active_limit_days}d public CA limit"
+                    ));
+                }
             }
             Sc081Status::InvalidDates => {
                 critical_reasons.push(
@@ -365,8 +376,14 @@ pub fn classify_risk_level_ref(
             return RiskLevel::Critical;
         }
         match sc.status {
-            Sc081Status::ActiveViolation { .. } | Sc081Status::InvalidDates => {
+            Sc081Status::InvalidDates => {
                 return RiskLevel::Critical;
+            }
+            Sc081Status::ActiveViolation { .. } => {
+                if sc.trust_scope == CertTrustScope::PublicTrusted {
+                    return RiskLevel::Critical;
+                }
+                has_sc081_warning = true;
             }
             Sc081Status::FutureReadinessWarning { .. } => has_sc081_warning = true,
             Sc081Status::Compliant47d | Sc081Status::NotApplicableCa => {}

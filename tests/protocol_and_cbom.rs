@@ -425,6 +425,9 @@ fn synthetic_cert(
         not_before,
         not_after,
         is_ca,
+        is_self_signed: false,
+        has_ct_scts: false,
+        has_cabf_policy_oid: false,
         sig_alg_oid: sig_oid.to_string(),
         sig_alg_name: meta.name.to_string(),
         sig_alg_is_pqc: meta.is_pqc,
@@ -2332,6 +2335,9 @@ fn test_prometheus_metrics_rendering_and_live_http_server() {
         ech_offered: 3,
         sc081_active_violations: 1,
         sc081_future_warnings: 3,
+        sc081_100d_at_risk: 2,
+        sc081_private_pki_advisories: 1,
+        sc081_100d_countdown_days: 80,
         probe_stats,
     };
 
@@ -2353,6 +2359,12 @@ fn test_prometheus_metrics_rendering_and_live_http_server() {
         "tls_xray_sc081_violations 1",
         "# TYPE tls_xray_sc081_future_warnings gauge",
         "tls_xray_sc081_future_warnings 3",
+        "# TYPE tls_xray_sc081_100d_at_risk gauge",
+        "tls_xray_sc081_100d_at_risk 2",
+        "# TYPE tls_xray_sc081_private_pki_advisories gauge",
+        "tls_xray_sc081_private_pki_advisories 1",
+        "# TYPE tls_xray_sc081_100d_countdown_days gauge",
+        "tls_xray_sc081_100d_countdown_days 80",
         "tls_xray_ebpf_hotpath_skipped_total 1200",
         "tls_xray_ebpf_non_tls_done_total 45",
         "tls_xray_ebpf_appdata_0x17_done_total 300",
@@ -4349,6 +4361,9 @@ fn test_p1_9_quantum_safe_requires_both_sig_and_pubkey_pqc() {
         not_before: now - Duration::days(1),
         not_after: now + Duration::days(30),
         is_ca: false,
+        is_self_signed: false,
+        has_ct_scts: false,
+        has_cabf_policy_oid: false,
         sig_alg_oid: "2.16.840.1.101.3.4.3.18".to_string(),
         sig_alg_name: "ML-DSA-65".to_string(),
         sig_alg_is_pqc: true,
@@ -6569,12 +6584,19 @@ fn test_cyclonedx_17_cbom_full_matrix_isolation_and_cli() {
         "relatedCryptographicAssets",
         "ellipticCurve",
         "algorithmFamily",
+        "citations",
     ] {
         assert!(
             !keys_16.contains(forbidden_17_key),
             "CycloneDX 1.6 CBOM leaked 1.7 key `{forbidden_17_key}`"
         );
     }
+    assert!(
+        root_16["metadata"]["tools"]["components"][0]
+            .get("bom-ref")
+            .is_none(),
+        "CycloneDX 1.6 tool component must omit bom-ref for byte-level parity"
+    );
 
     // --- Verify CycloneDX 1.7 strict schema + ZERO deprecated 1.6 keys ---
     let json_17 = export_cbom_json_with_spec(&all_obs, CbomSpecVersion::V1_7).unwrap();
@@ -7959,4 +7981,327 @@ fn test_v050_gnutls_l2c_abi_discovery_correlation_and_verify_risk() {
         .risk_reasons
         .iter()
         .any(|r| r.contains("GnuTLS verify_peers=0")));
+}
+
+// ---------------------------------------------------------------------------
+// v0.5.0 Module 4A: CycloneDX 1.7 Root-Level Citations + 7 Negative Tampering Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_v050_cbom17_citations_coverage_and_7_negative_tampering_cases() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap();
+    let nb = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let na = nb + Duration::days(30);
+    let mut cert = synthetic_cert(nb, na, false, "1.2.840.10045.4.3.2");
+    cert.has_ct_scts = true;
+    cert.pubkey_oid = "1.2.840.10045.2.1".to_string();
+    cert.pubkey_alg_name = "ECDSA-P-256".to_string();
+    cert.pubkey_bits = Some(256);
+
+    let obs = TlsCryptoObservation {
+        sock_cookie: 0x17A1,
+        transport: Transport::Tcp,
+        pid: 1701,
+        comm: "curl".to_string(),
+        cgroup_id: 1,
+        container_id: None,
+        pod_uid: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+        src_port: 50001,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        dst_port: 443,
+        first_seen_ns: 100,
+        last_seen_ns: 200,
+        tls_version: Some(TLS_VERSION_1_3),
+        sni: Some("cite.example.com".to_string()),
+        alpn: vec!["h2".to_string()],
+        cipher_suite: Some(0x1302),
+        offered_groups: vec![0x11EC, 0x001D],
+        key_share_groups: vec![0x11EC],
+        offered_signature_algorithms: vec![0x0403],
+        offered_pqc_signature_algorithms: vec![],
+        negotiated_group: Some(0x11EC),
+        ech_offered: false,
+        ech_config_id: None,
+        hrr_triggered: false,
+        hrr_requested_group: None,
+        pqc_downgrade: false,
+        draft_pqc: false,
+        sc081: Some(evaluate_sc081(&cert, CertSource::PeerD2i, 0, now)),
+        leaf_cert: Some(cert),
+        cert_source: Some(CertSource::PeerD2i),
+        chain_len: 1,
+        cert_verify_ret: Some(1),
+        risk_level: RiskLevel::MediumHybridPartial,
+        risk_reasons: vec![],
+    };
+
+    // Empty observations -> no citations emitted in 1.7
+    let empty17_json = export_cbom_json_with_spec(&[], CbomSpecVersion::V1_7).unwrap();
+    let empty17: Value = serde_json::from_str(&empty17_json).unwrap();
+    validate_official_cyclonedx_17_cbom(&empty17);
+    assert!(empty17.get("citations").is_none());
+
+    // Positive 1.7 citations: tool bom-ref set, 3 groups covering 100% of components[]
+    let json17 =
+        export_cbom_json_with_spec(std::slice::from_ref(&obs), CbomSpecVersion::V1_7).unwrap();
+    let root17: Value = serde_json::from_str(&json17).unwrap();
+    validate_official_cyclonedx_17_cbom(&root17);
+
+    assert_eq!(
+        root17["metadata"]["tools"]["components"][0]["bom-ref"],
+        "tool:tls-xray:ebpf-probe"
+    );
+    let citations = root17["citations"]
+        .as_array()
+        .expect("1.7 CBOM must emit citations");
+    assert_eq!(citations.len(), 3);
+    let cite_refs: HashSet<&str> = citations
+        .iter()
+        .map(|c| c["bom-ref"].as_str().unwrap())
+        .collect();
+    assert!(cite_refs.contains("cite:ebpf:l1-handshakes"));
+    assert!(cite_refs.contains("cite:ebpf:l2-certificates"));
+    assert!(cite_refs.contains("cite:ebpf:derived-crypto-assets"));
+
+    let total_components = root17["components"].as_array().unwrap().len();
+    let mut covered_ptrs: HashSet<String> = HashSet::new();
+    for c in citations {
+        assert_eq!(c["attributedTo"], "tool:tls-xray:ebpf-probe");
+        let ptrs = c["pointers"].as_array().unwrap();
+        assert!(!ptrs.is_empty());
+        for p in ptrs {
+            let pstr = p.as_str().unwrap();
+            assert!(
+                root17.pointer(pstr).is_some(),
+                "RFC 6901 pointer {pstr} must resolve"
+            );
+            assert!(
+                covered_ptrs.insert(pstr.to_string()),
+                "duplicate pointer {pstr}"
+            );
+        }
+    }
+    assert_eq!(
+        covered_ptrs.len(),
+        total_components,
+        "citations must cover 100% of components[]"
+    );
+
+    // 1.6 isolation check: ZERO citations, ZERO tool bom-ref
+    let json16 = export_cbom_json_with_spec(&[obs], CbomSpecVersion::V1_6).unwrap();
+    let root16: Value = serde_json::from_str(&json16).unwrap();
+    validate_official_cyclonedx_16_cbom(&root16);
+    assert!(root16.get("citations").is_none());
+    assert!(root16["metadata"]["tools"]["components"][0]
+        .get("bom-ref")
+        .is_none());
+
+    // Negative 1: Injecting citations into CycloneDX 1.6 must fail bom-1.6.schema.json
+    let mut neg1_16 = root16.clone();
+    neg1_16
+        .as_object_mut()
+        .unwrap()
+        .insert("citations".to_string(), root17["citations"].clone());
+    assert!(
+        try_validate_official_cyclonedx_16_cbom(&neg1_16).is_err(),
+        "CycloneDX 1.6 schema must reject injected citations"
+    );
+
+    // Negative 2: Empty pointers array (violates minItems: 1)
+    let mut neg2 = root17.clone();
+    neg2["citations"][0]["pointers"] = Value::Array(vec![]);
+    assert!(try_validate_official_cyclonedx_17_cbom(&neg2).is_err());
+
+    // Negative 3: Both pointers and expressions present (violates oneOf)
+    let mut neg3 = root17.clone();
+    neg3["citations"][0].as_object_mut().unwrap().insert(
+        "expressions".to_string(),
+        serde_json::json!(["$.components[0]"]),
+    );
+    assert!(try_validate_official_cyclonedx_17_cbom(&neg3).is_err());
+
+    // Negative 4: Missing both attributedTo and process (violates anyOf)
+    let mut neg4 = root17.clone();
+    neg4["citations"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("attributedTo");
+    assert!(try_validate_official_cyclonedx_17_cbom(&neg4).is_err());
+
+    // Negative 5: Missing required timestamp
+    let mut neg5 = root17.clone();
+    neg5["citations"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("timestamp");
+    assert!(try_validate_official_cyclonedx_17_cbom(&neg5).is_err());
+
+    // Negative 6: Invalid RFC 3339 date-time format in citation timestamp
+    let mut neg6 = root17.clone();
+    neg6["citations"][0]["timestamp"] = Value::String("2026-13-99 not-a-date".to_string());
+    assert!(try_validate_official_cyclonedx_17_cbom(&neg6).is_err());
+
+    // Negative 7: Unknown extra property on citation (violates additionalProperties: false)
+    let mut neg7 = root17.clone();
+    neg7["citations"][0]
+        .as_object_mut()
+        .unwrap()
+        .insert("unknownField".to_string(), Value::Bool(true));
+    assert!(try_validate_official_cyclonedx_17_cbom(&neg7).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// v0.5.0 Module 4B: SC-081v3 100-Day Countdown, Public/Private Trust Scope, CLI & Metrics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_v050_sc081_100d_countdown_trust_scope_risk_parity_cbom_cli_and_metrics() {
+    use tls_xray::x509::{
+        classify_cert_trust_scope, days_until_sc081_100d_milestone, CertTrustScope,
+    };
+
+    // 1. Exact 100-day countdown math (2026-12-25 -> 80d, 2027-03-15+ -> 0d)
+    let d_xmas = Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap();
+    let d_milestone = Utc.with_ymd_and_hms(2027, 3, 15, 0, 0, 0).unwrap();
+    let d_after = Utc.with_ymd_and_hms(2027, 5, 1, 0, 0, 0).unwrap();
+    assert_eq!(days_until_sc081_100d_milestone(d_xmas), 80);
+    assert_eq!(days_until_sc081_100d_milestone(d_milestone), 0);
+    assert_eq!(days_until_sc081_100d_milestone(d_after), 0);
+
+    // 2. Real rcgen DER self-signed cert sets is_self_signed=true -> SelfSigned
+    let ss_der = generate_test_cert_der("dev.local", &["dev.local"], &[], false);
+    let ss_parsed = parse_x509_der(&ss_der).expect("parse self-signed DER");
+    assert!(ss_parsed.is_self_signed);
+    assert!(!ss_parsed.has_ct_scts);
+    assert!(!ss_parsed.has_cabf_policy_oid);
+    assert_eq!(
+        classify_cert_trust_scope(&ss_parsed),
+        CertTrustScope::SelfSigned
+    );
+
+    // 3. PublicTrusted vs LikelyPrivatePki vs SelfSigned on 250-day cert issued after 2026-03-15
+    let nb = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let na_250d = nb + Duration::days(250);
+
+    let mut cert_pub = synthetic_cert(nb, na_250d, false, "2.16.840.1.101.3.4.3.18");
+    cert_pub.has_ct_scts = true;
+    cert_pub.san_dns = vec!["api.example.com".to_string()];
+
+    // Even with CA/B policy OID, pure internal/private SANs remain LikelyPrivatePki
+    let mut cert_internal = cert_pub.clone();
+    cert_internal.has_ct_scts = false;
+    cert_internal.has_cabf_policy_oid = true;
+    cert_internal.san_dns = vec!["svc.default.svc.cluster.local".to_string()];
+    cert_internal.san_ips = vec!["10.0.0.5".to_string()];
+
+    let mut cert_ss = synthetic_cert(nb, na_250d, false, "2.16.840.1.101.3.4.3.18");
+    cert_ss.is_self_signed = true;
+    cert_ss.issuer_dn = cert_ss.subject_dn.clone();
+
+    let sc_pub = evaluate_sc081(&cert_pub, CertSource::PeerD2i, 0, d_xmas);
+    let sc_int = evaluate_sc081(&cert_internal, CertSource::PeerD2i, 0, d_xmas);
+    let sc_ss = evaluate_sc081(&cert_ss, CertSource::PeerD2i, 0, d_xmas);
+
+    assert_eq!(sc_pub.trust_scope, CertTrustScope::PublicTrusted);
+    assert_eq!(sc_int.trust_scope, CertTrustScope::LikelyPrivatePki);
+    assert_eq!(sc_ss.trust_scope, CertTrustScope::SelfSigned);
+    assert_eq!(sc_pub.days_until_100d_milestone, 80);
+    assert!(sc_pub.exceeds_100d_limit);
+    assert!(sc_int.exceeds_100d_limit);
+    assert!(sc_ss.exceeds_100d_limit);
+
+    let make_obs = |cookie: u64, cert: ParsedCertificate, sc: tls_xray::x509::Sc081Assessment| {
+        let mut o = TlsCryptoObservation {
+            sock_cookie: cookie,
+            transport: Transport::Tcp,
+            pid: 4000,
+            comm: "curl".to_string(),
+            cgroup_id: 1,
+            container_id: None,
+            pod_uid: None,
+            src_ip: None,
+            src_port: 50000,
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+            dst_port: 443,
+            first_seen_ns: cookie,
+            last_seen_ns: cookie + 10,
+            tls_version: Some(TLS_VERSION_1_3),
+            sni: Some("sc081.example.com".to_string()),
+            alpn: vec!["h2".to_string()],
+            cipher_suite: Some(0x1302),
+            offered_groups: vec![0x11EC],
+            key_share_groups: vec![0x11EC],
+            offered_signature_algorithms: vec![],
+            offered_pqc_signature_algorithms: vec![],
+            negotiated_group: Some(0x11EC),
+            ech_offered: false,
+            ech_config_id: None,
+            hrr_triggered: false,
+            hrr_requested_group: None,
+            pqc_downgrade: false,
+            draft_pqc: false,
+            leaf_cert: Some(cert),
+            cert_source: Some(CertSource::PeerD2i),
+            chain_len: 1,
+            cert_verify_ret: Some(1),
+            sc081: Some(sc),
+            risk_level: RiskLevel::QuantumSafe,
+            risk_reasons: vec![],
+        };
+        o.recompute_risk();
+        o
+    };
+
+    let obs_pub = make_obs(0x8101, cert_pub, sc_pub);
+    let obs_int = make_obs(0x8102, cert_internal, sc_int);
+    let obs_ss = make_obs(0x8103, cert_ss, sc_ss);
+
+    // PublicTrusted ActiveViolation -> Critical; PrivatePki & SelfSigned -> advisory MediumHybridPartial
+    assert_eq!(obs_pub.risk_level, RiskLevel::Critical);
+    assert_eq!(obs_int.risk_level, RiskLevel::MediumHybridPartial);
+    assert_eq!(obs_ss.risk_level, RiskLevel::MediumHybridPartial);
+
+    // 100% parity between evaluate_risk and classify_risk_level_ref
+    for o in [&obs_pub, &obs_int, &obs_ss] {
+        let fast = classify_risk_level_ref(
+            o.tls_version,
+            o.cipher_suite,
+            o.negotiated_group,
+            o.pqc_downgrade,
+            o.draft_pqc,
+            o.leaf_cert.as_ref(),
+            o.cert_source,
+            o.cert_verify_ret,
+            o.sc081.as_ref(),
+        );
+        assert_eq!(fast, o.risk_level);
+    }
+
+    // CLI output appends [private-pki] and [self-signed], omits tag for public_trusted
+    let tbl = render_observations_table(&[obs_pub.clone(), obs_int.clone(), obs_ss.clone()]);
+    assert!(tbl.contains("[private-pki]"));
+    assert!(tbl.contains("[self-signed]"));
+
+    // CBOM properties include sc081_trust_scope and sc081_100d_countdown_days
+    let cbom17_str = export_cbom_json_with_spec(
+        &[obs_pub.clone(), obs_int.clone(), obs_ss.clone()],
+        CbomSpecVersion::V1_7,
+    )
+    .unwrap();
+    let cbom17: Value = serde_json::from_str(&cbom17_str).unwrap();
+    validate_official_cyclonedx_17_cbom(&cbom17);
+    assert!(cbom17_str.contains("tls-xray:sc081_trust_scope"));
+    assert!(cbom17_str.contains("tls-xray:sc081_100d_countdown_days"));
+    assert!(cbom17_str.contains("public_trusted"));
+    assert!(cbom17_str.contains("likely_private_pki"));
+    assert!(cbom17_str.contains("self_signed"));
+
+    // Prometheus metrics snapshot counts ONLY PublicTrusted in violations, private/self-signed in advisories
+    let snap =
+        MetricsSnapshot::from_observations(&[obs_pub, obs_int, obs_ss], ProbeStats::default());
+    assert_eq!(snap.sc081_active_violations, 1);
+    assert_eq!(snap.sc081_private_pki_advisories, 2);
+    assert_eq!(snap.sc081_100d_at_risk, 3);
+    assert_eq!(snap.sc081_100d_countdown_days, 80);
 }

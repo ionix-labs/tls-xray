@@ -56,6 +56,23 @@ pub struct CbomDocument {
     pub components: Vec<CbomComponent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<CbomDependency>,
+    /// CycloneDX 1.7 root-level data attribution (`#/definitions/citation`; omitted in 1.6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<CbomCitation>,
+}
+
+/// Strictly compliant CycloneDX 1.7 `citation` (`additionalProperties: false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbomCitation {
+    #[serde(rename = "bom-ref", skip_serializing_if = "Option::is_none")]
+    pub bom_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointers: Vec<String>,
+    pub timestamp: String,
+    #[serde(rename = "attributedTo", skip_serializing_if = "Option::is_none")]
+    pub attributed_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +90,9 @@ pub struct CbomTools {
 pub struct CbomToolComponent {
     #[serde(rename = "type")]
     pub component_type: String,
+    /// CycloneDX 1.7 only (target of `citations[].attributedTo`; omitted in 1.6).
+    #[serde(rename = "bom-ref", skip_serializing_if = "Option::is_none")]
+    pub bom_ref: Option<String>,
     pub name: String,
     pub version: String,
 }
@@ -493,6 +513,14 @@ pub fn build_cbom_with_spec(
                 name: "tls-xray:sc081_status".to_string(),
                 value: sc.status.as_label().to_string(),
             });
+            props.push(CbomProperty {
+                name: "tls-xray:sc081_trust_scope".to_string(),
+                value: sc.trust_scope.as_label().to_string(),
+            });
+            props.push(CbomProperty {
+                name: "tls-xray:sc081_100d_countdown_days".to_string(),
+                value: sc.days_until_100d_milestone.to_string(),
+            });
             if let Some(days) = sc.validity_days_ceil {
                 props.push(CbomProperty {
                     name: "tls-xray:sc081_validity_days".to_string(),
@@ -574,6 +602,68 @@ pub fn build_cbom_with_spec(
         }
     };
 
+    let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let tool_bom_ref = match spec {
+        CbomSpecVersion::V1_6 => None,
+        CbomSpecVersion::V1_7 => Some("tool:tls-xray:ebpf-probe".to_string()),
+    };
+
+    let citations = match spec {
+        CbomSpecVersion::V1_6 => Vec::new(),
+        CbomSpecVersion::V1_7 if !components.is_empty() => {
+            let mut l1_ptrs = Vec::new();
+            let mut l2_ptrs = Vec::new();
+            let mut derived_ptrs = Vec::new();
+            for (idx, comp) in components.iter().enumerate() {
+                let ptr = format!("/components/{idx}");
+                match comp.crypto_properties.asset_type.as_str() {
+                    "protocol" => l1_ptrs.push(ptr),
+                    "certificate" => l2_ptrs.push(ptr),
+                    "algorithm" | "related-crypto-material" => derived_ptrs.push(ptr),
+                    _ => derived_ptrs.push(ptr),
+                }
+            }
+            let mut cites = Vec::with_capacity(3);
+            if !l1_ptrs.is_empty() {
+                cites.push(CbomCitation {
+                    bom_ref: Some("cite:ebpf:l1-handshakes".to_string()),
+                    pointers: l1_ptrs,
+                    timestamp: timestamp.clone(),
+                    attributed_to: tool_bom_ref.clone(),
+                    note: Some(
+                        "Layer-1 zero-plaintext eBPF TCP/QUIC handshake telemetry".to_string(),
+                    ),
+                });
+            }
+            if !l2_ptrs.is_empty() {
+                cites.push(CbomCitation {
+                    bom_ref: Some("cite:ebpf:l2-certificates".to_string()),
+                    pointers: l2_ptrs,
+                    timestamp: timestamp.clone(),
+                    attributed_to: tool_bom_ref.clone(),
+                    note: Some(
+                        "Layer-2 zero-plaintext eBPF X.509 public DER certificate capture (OpenSSL/Go/GnuTLS)"
+                            .to_string(),
+                    ),
+                });
+            }
+            if !derived_ptrs.is_empty() {
+                cites.push(CbomCitation {
+                    bom_ref: Some("cite:ebpf:derived-crypto-assets".to_string()),
+                    pointers: derived_ptrs,
+                    timestamp: timestamp.clone(),
+                    attributed_to: tool_bom_ref.clone(),
+                    note: Some(
+                        "Cryptographic algorithm and SPKI public-key assets derived from observed handshakes and certificates"
+                            .to_string(),
+                    ),
+                });
+            }
+            cites
+        }
+        CbomSpecVersion::V1_7 => Vec::new(),
+    };
+
     CbomDocument {
         schema,
         bom_format: "CycloneDX".to_string(),
@@ -581,10 +671,11 @@ pub fn build_cbom_with_spec(
         serial_number: format!("urn:uuid:{}", Uuid::new_v4()),
         version: 1,
         metadata: CbomMetadata {
-            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            timestamp,
             tools: CbomTools {
                 components: vec![CbomToolComponent {
                     component_type: "application".to_string(),
+                    bom_ref: tool_bom_ref,
                     name: "tls-xray".to_string(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
                 }],
@@ -592,6 +683,7 @@ pub fn build_cbom_with_spec(
         },
         components,
         dependencies: dep_list,
+        citations,
     }
 }
 
@@ -1121,6 +1213,14 @@ fn register_certificate_component(
             props.push(CbomProperty {
                 name: "tls-xray:sc081_status".to_string(),
                 value: sc.status.as_label().to_string(),
+            });
+            props.push(CbomProperty {
+                name: "tls-xray:sc081_trust_scope".to_string(),
+                value: sc.trust_scope.as_label().to_string(),
+            });
+            props.push(CbomProperty {
+                name: "tls-xray:sc081_100d_countdown_days".to_string(),
+                value: sc.days_until_100d_milestone.to_string(),
             });
             if let Some(days) = sc.validity_days_ceil {
                 props.push(CbomProperty {

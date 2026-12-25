@@ -16,7 +16,10 @@ use crate::quic::{
     MAX_PENDING_INITIAL_PACKET,
 };
 use crate::tls::{is_pqc_signature_scheme, signature_scheme_display, TlsHandshakeTracker};
-use crate::x509::{evaluate_sc081_leaf, parse_x509_der, ParsedCertificate, Sc081Status};
+use crate::x509::{
+    days_until_sc081_100d_milestone, evaluate_sc081_leaf, parse_x509_der, ParsedCertificate,
+    Sc081Status,
+};
 
 /// Derive a deterministic synthetic flow key for unconnected UDP QUIC sockets
 /// (high bit set so it never collides with kernel socket cookies).
@@ -1024,6 +1027,7 @@ impl Correlator {
     /// Build a Prometheus `MetricsSnapshot` in place with zero observation cloning or sorting.
     pub fn metrics_snapshot_at(&self, now: DateTime<Utc>, stats: ProbeStats) -> MetricsSnapshot {
         let mut snap = MetricsSnapshot {
+            sc081_100d_countdown_days: days_until_sc081_100d_milestone(now),
             probe_stats: stats,
             ..MetricsSnapshot::default()
         };
@@ -1071,12 +1075,15 @@ impl Correlator {
                 snap.ech_offered += 1;
             }
             if let Some(ref sc) = sc081 {
-                match sc.status {
-                    Sc081Status::ActiveViolation { .. } | Sc081Status::InvalidDates => {
-                        snap.sc081_active_violations += 1;
-                    }
-                    Sc081Status::FutureReadinessWarning { .. } => snap.sc081_future_warnings += 1,
-                    Sc081Status::Compliant47d | Sc081Status::NotApplicableCa => {}
+                if sc.is_public_active_violation() {
+                    snap.sc081_active_violations += 1;
+                } else if sc.is_private_pki_advisory() {
+                    snap.sc081_private_pki_advisories += 1;
+                } else if matches!(sc.status, Sc081Status::FutureReadinessWarning { .. }) {
+                    snap.sc081_future_warnings += 1;
+                }
+                if sc.exceeds_100d_limit {
+                    snap.sc081_100d_at_risk += 1;
                 }
             }
         }

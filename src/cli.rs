@@ -10,7 +10,7 @@ use crate::cbom::CbomSpecVersion;
 use crate::events::ProbeStats;
 use crate::model::{RiskLevel, TlsCryptoObservation, Transport};
 use crate::tls::{named_group_display, tls_version_name};
-use crate::x509::Sc081Status;
+use crate::x509::{CertTrustScope, Sc081Status};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -182,10 +182,18 @@ fn format_cert_and_sc081(obs: &TlsCryptoObservation) -> String {
         Some(_) => "vfy=err",
         None => "",
     };
+    let scope_tag = match obs.sc081.as_ref().map(|s| s.trust_scope) {
+        Some(CertTrustScope::SelfSigned) => " [self-signed]",
+        Some(CertTrustScope::LikelyPrivatePki) => " [private-pki]",
+        Some(CertTrustScope::PublicTrusted) | None => "",
+    };
     if vfy.is_empty() {
-        format!("{cn} ({}, {sc_str})", cert.pubkey_alg_name)
+        format!("{cn} ({}, {sc_str}){scope_tag}", cert.pubkey_alg_name)
     } else {
-        format!("{cn} ({}, {sc_str}, {vfy})", cert.pubkey_alg_name)
+        format!(
+            "{cn} ({}, {sc_str}, {vfy}){scope_tag}",
+            cert.pubkey_alg_name
+        )
     }
 }
 

@@ -11,9 +11,10 @@ use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 use x509_parser::public_key::PublicKey;
 
 pub use sc081::{
-    evaluate_sc081, evaluate_sc081_leaf, sc081_milestone_100d, sc081_milestone_200d,
-    sc081_milestone_47d, Sc081Assessment, Sc081Status, SC081_LIMIT_100D_SECS,
-    SC081_LIMIT_200D_SECS, SC081_LIMIT_47D_SECS, SECS_PER_DAY,
+    classify_cert_trust_scope, days_until_sc081_100d_milestone, evaluate_sc081,
+    evaluate_sc081_leaf, sc081_milestone_100d, sc081_milestone_200d, sc081_milestone_47d,
+    CertTrustScope, Sc081Assessment, Sc081Status, SC081_LIMIT_100D_SECS, SC081_LIMIT_200D_SECS,
+    SC081_LIMIT_47D_SECS, SECS_PER_DAY,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -589,6 +590,12 @@ pub struct ParsedCertificate {
     pub not_before: DateTime<Utc>,
     pub not_after: DateTime<Utc>,
     pub is_ca: bool,
+    #[serde(default)]
+    pub is_self_signed: bool,
+    #[serde(default)]
+    pub has_ct_scts: bool,
+    #[serde(default)]
+    pub has_cabf_policy_oid: bool,
     pub sig_alg_oid: String,
     pub sig_alg_name: String,
     pub sig_alg_is_pqc: bool,
@@ -701,6 +708,31 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedCertificate, X509Error> {
         .map(|bc| bc.value.ca)
         .unwrap_or(false);
 
+    let is_self_signed =
+        !cert.subject().as_raw().is_empty() && cert.subject().as_raw() == cert.issuer().as_raw();
+
+    let mut has_ct_scts = false;
+    let mut has_cabf_policy_oid = false;
+    for ext in cert.extensions() {
+        let oid_str = ext.oid.to_id_string();
+        if oid_str == "1.3.6.1.4.1.11129.2.4.2" {
+            has_ct_scts = true;
+        }
+        if let x509_parser::extensions::ParsedExtension::CertificatePolicies(policies) =
+            ext.parsed_extension()
+        {
+            for pol in policies {
+                let p_oid = pol.policy_id.to_id_string();
+                if matches!(
+                    p_oid.as_str(),
+                    "2.23.140.1.1" | "2.23.140.1.2.1" | "2.23.140.1.2.2" | "2.23.140.1.2.3"
+                ) {
+                    has_cabf_policy_oid = true;
+                }
+            }
+        }
+    }
+
     let mut san_dns = Vec::new();
     let mut san_ips = Vec::new();
     if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
@@ -805,6 +837,9 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedCertificate, X509Error> {
         not_before,
         not_after,
         is_ca,
+        is_self_signed,
+        has_ct_scts,
+        has_cabf_policy_oid,
         sig_alg_oid,
         sig_alg_name,
         sig_alg_is_pqc,
