@@ -6,8 +6,8 @@ Thank you for your interest in contributing to **tls-xray**. This guide outlines
 
 All changes must preserve these non-negotiable guarantees:
 
-1. **Zero-Plaintext Iron Law**: Never hook `SSL_read*`, `SSL_write*`, `SSL_peek*`, or emit TLS `0x17` Application Data, ECH `enc`/`payload`, or private key material to userspace or ring buffers.
-2. **Zero Go `uretprobe`**: Never attach `uretprobe` to Go binaries (goroutine stack growth invalidates return trampolines). Entry-only `uprobe` is mandatory.
+1. **Zero-Plaintext Iron Law**: Never hook `SSL_read*`, `SSL_write*`, `SSL_peek*`, `gnutls_record_*`, or emit TLS `0x17` Application Data, ECH `enc`/`payload`, or private key material to userspace or ring buffers.
+2. **Zero Go / GnuTLS-Import `uretprobe`**: Never attach `uretprobe` to Go binaries (goroutine stack growth invalidates return trampolines) or `gnutls_x509_crt_import`. Entry-only `uprobe` is mandatory, and all `uretprobe` attachments are gated by a strict allowlist.
 3. **Bounded Resources & Verifier Budget**: Keep all eBPF programs well within Linux 5.14/5.15 BPF verifier limits (`< 5,000` verified instructions per program across Clang 14 through Clang 23) and enforce hard memory/map caps in both kernel and userspace.
 4. **Zero Secrets in Repository**: Never commit private keys, API tokens, passwords, or machine-specific absolute paths.
 

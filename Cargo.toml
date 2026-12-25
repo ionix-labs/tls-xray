@@ -6,7 +6,6 @@ rust-version = "1.87"
 description = "Zero-plaintext cloud-native runtime TLS, QUIC/HTTP3, ECH, CA/B SC-081v3, and Post-Quantum Cryptography (PQC) eBPF observability engine"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/ionix-labs/tls-xray"
-homepage = "https://github.com/ionix-labs/tls-xray"
 readme = "README.md"
 keywords = ["ebpf", "tls", "pqc", "cbom", "security"]
 categories = ["command-line-utilities", "cryptography", "network-programming"]

@@ -64,8 +64,11 @@
   }
 
   function normalizeRow(entry) {
-    const obs = entry.observation || null;
-    const isScanned = entry.status === "scanned" && obs !== null;
+    const e = entry && typeof entry === "object" ? entry : {};
+    const obs = e.observation && typeof e.observation === "object" ? e.observation : null;
+    const isScanned = e.status === "scanned" && obs !== null;
+    const offeredNames = obs && Array.isArray(obs.offered_names) ? obs.offered_names : [];
+    const keyShareNames = obs && Array.isArray(obs.key_share_names) ? obs.key_share_names : [];
     const pqcStatus = isScanned ? obs.pqc_status || "UNKNOWN" : "NO_TLS_CLIENT";
     const negotiated = isScanned
       ? obs.negotiated_name || (obs.negotiated_group ? "0x" + obs.negotiated_group.toString(16) : "-")
@@ -78,12 +81,12 @@
     const risk = isScanned ? obs.risk_level || "Unknown" : "NotScanned";
 
     return {
-      raw: entry,
-      slug: entry.slug || entry.image,
-      image: entry.image || "",
-      category: entry.category || "Uncategorized",
-      probeScope: entry.probe_scope || "unknown",
-      status: entry.status || "unknown",
+      raw: e,
+      slug: e.slug || e.image || "",
+      image: e.image || "",
+      category: e.category || "Uncategorized",
+      probeScope: e.probe_scope || "unknown",
+      status: e.status || "unknown",
       isScanned,
       pqcStatus,
       negotiated,
@@ -91,18 +94,22 @@
       hrr,
       sc081,
       risk,
+      offeredNames,
+      keyShareNames,
       searchHaystack: [
-        entry.image,
-        entry.slug,
-        entry.category,
-        entry.probe_scope,
-        entry.stack_info,
+        e.image,
+        e.slug,
+        e.category,
+        e.probe_scope,
+        e.stack_info,
         obs && obs.sni,
         obs && obs.comm,
         obs && obs.negotiated_name,
         obs && obs.pqc_status,
         obs && obs.leaf_cert_cn,
         obs && obs.leaf_cert_alg,
+        offeredNames.join(" "),
+        keyShareNames.join(" "),
         sc081.label,
       ]
         .filter(Boolean)
@@ -200,8 +207,8 @@
       fields.push(
         ["Process / Transport", (obs.comm || "-") + " (" + (obs.transport || "tcp") + ")"],
         ["TLS Version / SNI", formatTlsVersion(obs.tls_version) + " / " + (obs.sni || "-")],
-        ["Offered Groups", (obs.offered_names || []).join(", ") || "-"],
-        ["Key Share Groups", (obs.key_share_names || []).join(", ") || "-"],
+        ["Offered Groups", (Array.isArray(obs.offered_names) ? obs.offered_names : []).join(", ") || "-"],
+        ["Key Share Groups", (Array.isArray(obs.key_share_names) ? obs.key_share_names : []).join(", ") || "-"],
         ["Negotiated Group", row.negotiated],
         [
           "Leaf Certificate",
@@ -536,8 +543,9 @@
     wireControls();
     try {
       const data = await loadDataset();
-      state.metadata = data.metadata || null;
-      state.images = Array.isArray(data.images) ? data.images.map(normalizeRow) : [];
+      const safeData = data && typeof data === "object" ? data : {};
+      state.metadata = safeData.metadata || null;
+      state.images = Array.isArray(safeData.images) ? safeData.images.map(normalizeRow) : [];
       populateFilterOptions(state.images);
       renderKpisAndMeta(state.metadata, state.images);
       renderTable();
