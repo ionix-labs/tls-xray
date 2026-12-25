@@ -61,9 +61,7 @@ GO_BPF_URETPROBE_C_RE = re.compile(
     r"\bBPF_URETPROBE\s*\(\s*([A-Za-z0-9_]+)",
     re.DOTALL,
 )
-RS_ATTACH_UPROBE_CALL_RE = re.compile(
-    r"(?P<sep>\.|::)\s*(?P<method>attach_uprobe(?:_with_opts)?)(?:\s*::\s*<[^()]*>)?\s*\("
-)
+RS_ATTACH_UPROBE_IDENT_RE = re.compile(r"\b(attach_uprobe(?:_with_opts)?)\b")
 
 
 def fold_c_line_continuations(src: str) -> str:
@@ -611,9 +609,86 @@ def _extract_allowlisted_prog_field(expr: str) -> str | None:
     return field if field in ALLOWED_BPF_URETPROBE_FUNCS else None
 
 
+def _extract_balanced_angles(s: str, open_idx: int) -> int | None:
+    """Return index of matching `>` for `s[open_idx] == '<'`, handling nested `<>`, `()`,
+    `[]`, `{}`, and `->` arrows inside generic type parameters (e.g. `::<&(str)>`)."""
+    if open_idx >= len(s) or s[open_idx] != "<":
+        return None
+    angle_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+    i = open_idx
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            if paren_depth == 0:
+                return None
+            paren_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            if bracket_depth == 0:
+                return None
+            bracket_depth -= 1
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            if brace_depth == 0:
+                return None
+            brace_depth -= 1
+        elif paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+            if ch == "<":
+                angle_depth += 1
+            elif ch == ">":
+                if i > open_idx and s[i - 1] == "-":
+                    i += 1
+                    continue
+                angle_depth -= 1
+                if angle_depth == 0:
+                    return i
+        i += 1
+    return None
+
+
+def _strip_rust_struct_type_prefix(expr: str) -> str | None:
+    """Extract the inner `{...}` body of a Rust struct literal (with optional path & balanced turbofish)."""
+    s = expr.strip()
+    if not s.endswith("}"):
+        return None
+    i = 0
+    n = len(s)
+    if i < n and s[i] == "{":
+        return s[1:-1]
+    # Parse optional type path with optional balanced `::<...>` segments before `{`.
+    while i < n:
+        while i < n and s[i].isspace():
+            i += 1
+        if i < n and s[i] == "{":
+            return s[i + 1 : -1]
+        if s[i : i + 2] == "::":
+            i += 2
+            while i < n and s[i].isspace():
+                i += 1
+            if i < n and s[i] == "<":
+                close_idx = _extract_balanced_angles(s, i)
+                if close_idx is None:
+                    return None
+                i = close_idx + 1
+                continue
+        m_id = re.match(r"[A-Za-z_][A-Za-z0-9_]*", s[i:])
+        if not m_id:
+            return None
+        i += m_id.end()
+    return None
+
+
 def _strip_rust_string_literals(expr: str) -> str:
     """Replace Rust normal, byte, raw, and char literals with empty placeholders so literal
-    contents (e.g., `"retprobe: false "`) can never spoof Rust AST/struct field checks."""
+    contents (e.g., `"retprobe: false "` or `"attach_uprobe"`) can never spoof Rust checks."""
     out: list[str] = []
     i = 0
     n = len(expr)
@@ -647,6 +722,17 @@ def _strip_rust_string_literals(expr: str) -> str:
             out.append('""')
             i = j
             continue
+        # Explicit Rust char / byte-char literal (`'x'`, `'\n'`, `b'('`), leaving lifetimes (`'a`) intact.
+        if ch == "'" or (ch == "b" and i + 1 < n and expr[i + 1] == "'"):
+            start_q = i + (1 if ch == "b" else 0)
+            m_char = re.match(
+                r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\])'",
+                expr[start_q:],
+            )
+            if m_char:
+                out.append("''")
+                i = start_q + m_char.end()
+                continue
         out.append(ch)
         i += 1
     return "".join(out)
@@ -761,20 +847,70 @@ def scan_rust_source(rel_label: str, raw_text: str) -> list[str]:
                 seen_api.add(sym)
                 errors.append(f"{rel_label}: forbidden '{sym}' reference in Rust source")
 
-    # Enforce strict uretprobe allowlist across ALL `attach_uprobe` and `attach_uprobe_with_opts`
-    # calls (both method syntax `expr.attach_uprobe(...)` and UFCS `Program::attach_uprobe(...)`).
-    for m in RS_ATTACH_UPROBE_CALL_RE.finditer(code):
-        sep = m.group("sep")
-        method = m.group("method")
-        open_paren = m.end() - 1
-        arg_list = _extract_balanced_parens(code, open_paren)
+    # Enforce strict uretprobe allowlist across EVERY occurrence of `attach_uprobe` and
+    # `attach_uprobe_with_opts` in comment-and-string-stripped Rust source. Fail closed on bare
+    # function-item bindings (`let f = ProgramMut::attach_uprobe::<&str>;`), parenthesized callees
+    # (`(ProgramMut::attach_uprobe)(...)`), and arbitrary balanced turbofish (`::<&(str)>`).
+    code_no_strings = _strip_rust_string_literals(code)
+    n_code = len(code_no_strings)
+    for m in RS_ATTACH_UPROBE_IDENT_RE.finditer(code_no_strings):
+        method = m.group(1)
+
+        # Locate preceding `.` or `::` separator (skipping whitespace).
+        prev_i = m.start() - 1
+        while prev_i >= 0 and code_no_strings[prev_i].isspace():
+            prev_i -= 1
+        if prev_i >= 1 and code_no_strings[prev_i - 1 : prev_i + 1] == "::":
+            sep = "::"
+            sep_start = prev_i - 1
+        elif prev_i >= 0 and code_no_strings[prev_i] == ".":
+            sep = "."
+            sep_start = prev_i
+        else:
+            errors.append(
+                f"{rel_label}: unvalidated `{method}` reference without direct `.` or `::` call receiver"
+            )
+            continue
+
+        # Parse optional balanced turbofish `::<...>` after method name.
+        p = m.end()
+        while p < n_code and code_no_strings[p].isspace():
+            p += 1
+        if p + 1 < n_code and code_no_strings[p : p + 2] == "::":
+            p += 2
+            while p < n_code and code_no_strings[p].isspace():
+                p += 1
+            if p >= n_code or code_no_strings[p] != "<":
+                errors.append(
+                    f"{rel_label}: malformed turbofish after `{method}`"
+                )
+                continue
+            close_angle = _extract_balanced_angles(code_no_strings, p)
+            if close_angle is None:
+                errors.append(
+                    f"{rel_label}: unclosed generic turbofish `<...>` on `{method}`"
+                )
+                continue
+            p = close_angle + 1
+            while p < n_code and code_no_strings[p].isspace():
+                p += 1
+
+        # Fail closed unless immediately followed by `(` (blocks bare fn-item bindings & parenthesized callees).
+        if p >= n_code or code_no_strings[p] != "(":
+            errors.append(
+                f"{rel_label}: unvalidated non-call `{method}` reference "
+                f"(bare function-item bindings and parenthesized callees are forbidden)"
+            )
+            continue
+
+        arg_list = _extract_balanced_parens(code_no_strings, p)
         if arg_list is None:
             errors.append(f"{rel_label}: unclosed '{method}(' call")
             continue
 
         args = _split_top_level_args(arg_list)
         if sep == ".":
-            target_expr = _extract_rust_receiver(code, m.start())
+            target_expr = _extract_rust_receiver(code_no_strings, sep_start)
             call_args = args
         else:
             if not args:
@@ -797,17 +933,12 @@ def scan_rust_source(rel_label: str, raw_text: str) -> list[str]:
             )
         else:
             # `attach_uprobe_with_opts(pid, binary_path, func_offset, opts)` -> exact 4th arg (`opts`).
-            # Strip string literals inside `opts` and enforce an explicit struct literal with a literal
-            # boolean `retprobe` field so path literals like `"/tmp/retprobe: false "` or opaque vars fail closed.
+            # Enforce an explicit struct literal with a literal boolean `retprobe` field so path
+            # literals like `"/tmp/retprobe: false "` or opaque vars fail closed.
             if len(call_args) >= 4:
-                opts_clean = _strip_rust_string_literals(call_args[3]).strip()
-                m_struct = re.match(
-                    r"^(?:[A-Za-z_][A-Za-z0-9_:]*(?:\s*::\s*<[^()]*>)?\s*)?\{(.*)\}$",
-                    opts_clean,
-                    re.DOTALL,
-                )
-                if m_struct:
-                    fields = _split_top_level_args(m_struct.group(1))
+                opts_body = _strip_rust_struct_type_prefix(call_args[3])
+                if opts_body is not None:
+                    fields = _split_top_level_args(opts_body)
                     retprobe_vals: list[str] = []
                     for field in fields:
                         mf = re.match(r"^retprobe\s*:\s*(.+)$", field.strip(), re.DOTALL)
@@ -1191,6 +1322,8 @@ SITE_RESOURCE_TAGS = frozenset(
     {"img", "script", "link", "iframe", "object", "embed", "source", "audio", "video", "track"}
 )
 SITE_RESOURCE_ATTRS = frozenset({"src", "href", "data", "srcset", "poster"})
+SITE_URL_ATTRS = frozenset({"href", "src", "action", "formaction"})
+FORBIDDEN_NON_JS_URL_SCHEMES = ("data:", "vbscript:", "blob:")
 
 
 def _is_external_or_proto_relative(url: str) -> bool:
@@ -1198,10 +1331,84 @@ def _is_external_or_proto_relative(url: str) -> bool:
     return u.startswith("http://") or u.startswith("https://") or u.startswith("//")
 
 
-def _is_javascript_uri(val: str) -> bool:
+def _strip_ctrl_ws_lower(val: str) -> str:
     # Strip ASCII control characters and whitespace before checking scheme (browsers ignore them).
-    compact = re.sub(r"[\x00-\x20]+", "", val).lower()
-    return compact.startswith("javascript:")
+    return re.sub(r"[\x00-\x20]+", "", val).lower()
+
+
+def _is_javascript_uri(val: str) -> bool:
+    return _strip_ctrl_ws_lower(val).startswith("javascript:")
+
+
+def _forbidden_url_scheme(val: str) -> str | None:
+    compact = _strip_ctrl_ws_lower(val)
+    for scheme in FORBIDDEN_NON_JS_URL_SCHEMES:
+        if compact.startswith(scheme):
+            return scheme
+    return None
+
+
+def _validate_csp_content(csp: str, rel_label: str) -> list[str]:
+    """Parse semicolon-delimited CSP directives and enforce strong default-src + script-src."""
+    errs: list[str] = []
+    if SITE_UNSAFE_CSP_RE.search(csp):
+        errs.append(
+            f"{rel_label}: forbidden 'unsafe-inline' or 'unsafe-eval' in CSP meta tag"
+        )
+
+    directives: dict[str, list[str]] = {}
+    for raw_part in csp.split(";"):
+        part = raw_part.strip()
+        if not part:
+            continue
+        tokens = part.split()
+        name = tokens[0].lower()
+        values = [t.lower() for t in tokens[1:]]
+        if name not in directives:
+            directives[name] = values
+
+    def _disallowed_sources(values: list[str]) -> list[str]:
+        bad: list[str] = []
+        for tok in values:
+            if (
+                tok == "*"
+                or "*" in tok
+                or tok in ("'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'")
+                or tok.startswith(("http:", "https:", "data:", "blob:", "//"))
+            ):
+                bad.append(tok)
+        return bad
+
+    for required_dir in ("default-src", "script-src"):
+        vals = directives.get(required_dir)
+        if not vals or "'self'" not in vals:
+            errs.append(
+                f"{rel_label}: CSP meta tag must include `{required_dir}` containing `'self'`"
+            )
+            continue
+        bad = _disallowed_sources(vals)
+        if bad:
+            errs.append(
+                f"{rel_label}: CSP `{required_dir}` contains disallowed source(s): {', '.join(bad)}"
+            )
+
+    return errs
+
+
+def _extract_meta_refresh_url(content: str) -> str | None:
+    """Extract redirect target URL from `<meta http-equiv="refresh" content="...">`."""
+    m = re.match(r"^\s*\d+(?:\.\d+)?\s*[;,]\s*(.*)$", content, re.DOTALL)
+    if not m:
+        return None
+    rest = m.group(1).strip()
+    if not rest:
+        return None
+    m_url = re.match(r"(?i)^url\s*=\s*(.*)$", rest, re.DOTALL)
+    if m_url:
+        rest = m_url.group(1).strip()
+    if len(rest) >= 2 and rest[0] == rest[-1] and rest[0] in ("'", '"'):
+        rest = rest[1:-1].strip()
+    return rest or None
 
 
 class SiteHtmlValidator(HTMLParser):
@@ -1220,6 +1427,16 @@ class SiteHtmlValidator(HTMLParser):
     def _validate_tag(self, tag: str, attrs: list[tuple[str, str | None]], self_closing: bool) -> None:
         tag_low = tag.lower()
         attr_map: dict[str, str] = {}
+        rel_values: list[str] = []
+        for raw_name, raw_val in attrs:
+            name = raw_name.lower()
+            val = "" if raw_val is None else raw_val
+            if name not in attr_map:
+                attr_map[name] = val
+            if name == "rel":
+                rel_values.append(val.strip().lower())
+
+        is_exact_icon_link = tag_low == "link" and len(rel_values) == 1 and rel_values[0] == "icon"
 
         # 0. Ban `<base>` tags completely (prevents base-URL hijacking of relative assets/scripts).
         if tag_low == "base":
@@ -1228,7 +1445,6 @@ class SiteHtmlValidator(HTMLParser):
         for raw_name, raw_val in attrs:
             name = raw_name.lower()
             val = "" if raw_val is None else raw_val
-            attr_map[name] = val
 
             # 1. Reject ALL `on*` inline event handler attributes.
             if name.startswith("on"):
@@ -1242,13 +1458,28 @@ class SiteHtmlValidator(HTMLParser):
                     f"{self.rel_label}: forbidden javascript: URI in attribute '{raw_name}' on <{tag_low}>"
                 )
 
+            # 2b. Reject `data:`, `vbscript:`, and `blob:` across ALL href/src/action/formaction
+            #     attributes on ANY tag (exempting ONLY exact `<link rel="icon" href="data:,">`).
+            if name in SITE_URL_ATTRS:
+                bad_scheme = _forbidden_url_scheme(val)
+                if bad_scheme is not None:
+                    if not (
+                        bad_scheme == "data:"
+                        and is_exact_icon_link
+                        and name == "href"
+                        and val.strip() == "data:,"
+                    ):
+                        self.errors.append(
+                            f"{self.rel_label}: forbidden {bad_scheme} URI '{val.strip()}' in attribute '{raw_name}' on <{tag_low}>"
+                        )
+
             # 3. Reject external CSS url(...) / @import inside inline style attribute.
             if name == "style" and SITE_EXTERNAL_CSS_URL_RE.search(val):
                 self.errors.append(
                     f"{self.rel_label}: forbidden external asset URL in style attribute on <{tag_low}>"
                 )
 
-            # 4. Reject external, protocol-relative, or forbidden data: URLs on resource tags
+            # 4. Reject external, protocol-relative, or forbidden scheme URLs on resource tags
             #    (parsing EVERY comma-separated candidate URL in `srcset`).
             if tag_low in SITE_RESOURCE_TAGS and name in SITE_RESOURCE_ATTRS:
                 if name == "srcset":
@@ -1265,9 +1496,9 @@ class SiteHtmlValidator(HTMLParser):
                             self.errors.append(
                                 f"{self.rel_label}: forbidden javascript: srcset URL '{cand_url}' on <{tag_low}>"
                             )
-                        elif cand_url.lower().startswith("data:"):
+                        elif _forbidden_url_scheme(cand_url) is not None:
                             self.errors.append(
-                                f"{self.rel_label}: forbidden data: srcset URL '{cand_url}' on <{tag_low}>"
+                                f"{self.rel_label}: forbidden {_forbidden_url_scheme(cand_url)} srcset URL '{cand_url}' on <{tag_low}>"
                             )
                 else:
                     trimmed = val.strip()
@@ -1275,15 +1506,11 @@ class SiteHtmlValidator(HTMLParser):
                         self.errors.append(
                             f"{self.rel_label}: forbidden external/protocol-relative URL '{trimmed}' on <{tag_low} {name}>"
                         )
-                    elif trimmed.lower().startswith("data:"):
-                        # Only allow empty data:, favicon on <link rel="icon">
-                        if not (
-                            tag_low == "link"
-                            and name == "href"
-                            and trimmed == "data:,"
-                        ):
+                    elif name not in SITE_URL_ATTRS:
+                        bad_scheme = _forbidden_url_scheme(val)
+                        if bad_scheme is not None:
                             self.errors.append(
-                                f"{self.rel_label}: forbidden data: URI '{trimmed}' on <{tag_low} {name}>"
+                                f"{self.rel_label}: forbidden {bad_scheme} URI '{trimmed}' on <{tag_low} {name}>"
                             )
 
         # 5. `<script>` must specify a local relative `src` (never inline or external).
@@ -1296,7 +1523,7 @@ class SiteHtmlValidator(HTMLParser):
             elif (
                 _is_external_or_proto_relative(src)
                 or _is_javascript_uri(src)
-                or src.lower().startswith("data:")
+                or _forbidden_url_scheme(src) is not None
                 or src.startswith("/")
             ):
                 self.errors.append(
@@ -1306,15 +1533,24 @@ class SiteHtmlValidator(HTMLParser):
                 self._in_script = True
                 self._script_body = []
 
-        # 6. Require `<meta http-equiv="Content-Security-Policy" content="...">` without unsafe-inline / unsafe-eval.
+        # 6. Enforce strong `<meta http-equiv="Content-Security-Policy">` directives and block
+        #    external/dangerous `<meta http-equiv="refresh">` redirects.
         if tag_low == "meta":
-            if attr_map.get("http-equiv", "").strip().lower() == "content-security-policy":
+            http_equiv = attr_map.get("http-equiv", "").strip().lower()
+            if http_equiv == "content-security-policy":
                 csp = attr_map.get("content", "")
                 if csp.strip():
                     self._has_csp = True
-                if SITE_UNSAFE_CSP_RE.search(csp):
+                    self.errors.extend(_validate_csp_content(csp, self.rel_label))
+            elif http_equiv == "refresh":
+                refresh_url = _extract_meta_refresh_url(attr_map.get("content", ""))
+                if refresh_url is not None and (
+                    _is_external_or_proto_relative(refresh_url)
+                    or _is_javascript_uri(refresh_url)
+                    or _forbidden_url_scheme(refresh_url) is not None
+                ):
                     self.errors.append(
-                        f"{self.rel_label}: forbidden 'unsafe-inline' or 'unsafe-eval' in CSP meta tag"
+                        f"{self.rel_label}: forbidden external/dangerous meta refresh redirect '{refresh_url}'"
                     )
 
         # 7. Tighten `<a href>` external links to exact repo regex.
@@ -1672,6 +1908,48 @@ def run_self_test() -> list[str]:
         ),
     )
     expect_reject(
+        "Rust Turbofish with parens attach_uprobe::<&(str)>(true)",
+        scan_rust_source(
+            "r_turbofish_paren.rs",
+            "progs.on_go_x509_parse_cert.attach_uprobe::<&(str)>(true, -1, p, off);",
+        ),
+    )
+    expect_reject(
+        "Rust nested generic Turbofish attach_uprobe::<Vec<Option<&(str)>>>(true)",
+        scan_rust_source(
+            "r_turbofish_nested.rs",
+            "progs.on_go_x509_parse_cert.attach_uprobe::<Vec<Option<&(str)>>>(true, -1, p, off);",
+        ),
+    )
+    expect_reject(
+        "Rust bare function-item binding let f = ProgramMut::attach_uprobe::<&str>;",
+        scan_rust_source(
+            "r_fn_item.rs",
+            "let f = ProgramMut::attach_uprobe::<&str>;",
+        ),
+    )
+    expect_reject(
+        "Rust parenthesized callee (ProgramMut::attach_uprobe)(...)",
+        scan_rust_source(
+            "r_paren_callee.rs",
+            "(ProgramMut::attach_uprobe)(&progs.on_go_x509_parse_cert, true, -1, p, off);",
+        ),
+    )
+    expect_reject(
+        "Rust parenthesized turbofish callee (ProgramMut::attach_uprobe::<&(str)>)(...)",
+        scan_rust_source(
+            "r_paren_turbo_callee.rs",
+            "(ProgramMut::attach_uprobe::<&(str)>)(&progs.on_go_x509_parse_cert, true, -1, p, off);",
+        ),
+    )
+    expect_pass(
+        "Rust valid allowlisted Turbofish attach_uprobe::<&(str)>(true)",
+        scan_rust_source(
+            "r_turbofish_ok.rs",
+            "progs.on_d2i_x509_exit.attach_uprobe::<&(str)>(true, -1, p, off);",
+        ),
+    )
+    expect_reject(
         "Rust attach_uprobe_with_opts path-literal retprobe:false spoofing",
         scan_rust_source(
             "r_spoof_path.rs",
@@ -1825,7 +2103,7 @@ def run_self_test() -> list[str]:
         "Hygiene site multi-candidate srcset external URL",
         scan_site_html(
             "docs/site/index.html",
-            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">'
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
             '<img srcset="./local-1x.png 1x, https://evil.example/2x.png 2x">',
         ),
     )
@@ -1833,8 +2111,130 @@ def run_self_test() -> list[str]:
         "Hygiene site forbidden <base> tag",
         scan_site_html(
             "docs/site/index.html",
-            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">'
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
             '<base href="https://evil.example/">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site <a href=\"data:text/html,...\">",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<a href="data:text/html,<script>alert(1)</script>">x</a>',
+        ),
+    )
+    expect_reject(
+        "Hygiene site control-char obfuscated DaTa: href",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<a href=" \t\x01DaTa:text/html,hi">x</a>',
+        ),
+    )
+    expect_reject(
+        "Hygiene site vbscript: in formaction",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<button formaction="vbscript:msgbox(1)">go</button>',
+        ),
+    )
+    expect_reject(
+        "Hygiene site blob: in form action",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<form action="blob:https://example.com/abc"></form>',
+        ),
+    )
+    expect_reject(
+        "Hygiene site non-icon <link rel=\"stylesheet\" href=\"data:,\">",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<link rel="stylesheet" href="data:,">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site non-empty icon <link rel=\"icon\" href=\"data:image/svg+xml,...\">",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<link rel="icon" href="data:image/svg+xml,<svg/>">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site weak CSP default-src *",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src *; script-src \'self\'">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site weak CSP upgrade-insecure-requests only",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site weak CSP missing script-src",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site weak CSP script-src https:",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\' https:">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site weak CSP script-src data:",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\' data:">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site weak CSP default-src blob:",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\' blob:; script-src \'self\'">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site meta refresh external https URL",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<meta http-equiv="refresh" content="0; url=https://evil.example/phish">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site meta refresh protocol-relative URL",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<meta http-equiv="refresh" content="0; url=//evil.example/phish">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site meta refresh javascript: URL",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<meta http-equiv="refresh" content="0; url=javascript:alert(1)">',
+        ),
+    )
+    expect_reject(
+        "Hygiene site meta refresh data: URL",
+        scan_site_html(
+            "docs/site/index.html",
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+            '<meta http-equiv="refresh" content="0; url=data:text/html,<script>alert(1)</script>">',
         ),
     )
     expect_reject("Hygiene site inline <script>", scan_hygiene_text("docs/site/index.html", "<script>alert(1)</script>"))
