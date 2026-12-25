@@ -325,7 +325,10 @@ impl DiscoveryCache {
 
     pub fn is_known(&self, key: &(u64, u64)) -> bool {
         self.attached_inodes.contains(key)
-            || self.attached_inode_aliases.contains_key(key)
+            || self
+                .attached_inode_aliases
+                .get(key)
+                .is_some_and(|primary| primary.0 != key.0)
             || self.negative_inodes.contains(key)
             || self.capacity_rejected_inodes.contains(key)
     }
@@ -336,13 +339,17 @@ impl DiscoveryCache {
             return true;
         }
         if let Some(alt) = cand.alt_inode {
-            if self.is_known(&alt) {
+            if alt.0 != primary.0 && self.is_known(&alt) {
                 return true;
             }
         }
         if let Some(ref ck) = cand.canonical_key {
-            if self.attached_canonical_keys.contains_key(ck) {
-                return true;
+            if let Some(&existing) = self.attached_canonical_keys.get(ck) {
+                // Only treat canonical_key as an alias across different st_dev (overlayfs).
+                // Same st_dev with a different st_ino indicates atomic binary/library replacement.
+                if existing.0 != primary.0 {
+                    return true;
+                }
             }
         }
         false
@@ -358,7 +365,8 @@ impl DiscoveryCache {
         let primary = (cand.dev, cand.ino);
         self.mark_attached(primary);
         if let Some(alt) = cand.alt_inode {
-            if alt != primary {
+            // Only record cross-device overlayfs aliases; never alias two distinct inodes on the same st_dev.
+            if alt.0 != primary.0 {
                 self.negative_inodes.remove(&alt);
                 self.capacity_rejected_inodes.remove(&alt);
                 self.attached_inode_aliases.insert(alt, primary);
@@ -369,7 +377,9 @@ impl DiscoveryCache {
         }
     }
 
-    /// Resolve a secondary inode alias or canonical path back to its primary attached `(dev, ino)` key.
+    /// Resolve a cross-device secondary inode alias or canonical path back to its primary attached `(dev, ino)` key.
+    /// Same-device distinct inodes (`primary.0 == inode.0 && primary.1 != inode.1`) are never merged so atomic
+    /// hot-swaps (`mv server.new server` or `apt upgrade libssl3`) attach cleanly and do not keep dead inodes alive.
     pub fn attached_primary_for_alias(
         &self,
         inode: (u64, u64),
@@ -380,19 +390,27 @@ impl DiscoveryCache {
             return Some(inode);
         }
         if let Some(&primary) = self.attached_inode_aliases.get(&inode) {
-            return Some(primary);
+            if primary.0 != inode.0 {
+                return Some(primary);
+            }
         }
         if let Some(alt) = alt_inode {
-            if self.attached_inodes.contains(&alt) {
-                return Some(alt);
-            }
-            if let Some(&primary) = self.attached_inode_aliases.get(&alt) {
-                return Some(primary);
+            if alt.0 != inode.0 {
+                if self.attached_inodes.contains(&alt) {
+                    return Some(alt);
+                }
+                if let Some(&primary) = self.attached_inode_aliases.get(&alt) {
+                    if primary.0 != inode.0 {
+                        return Some(primary);
+                    }
+                }
             }
         }
         if let Some(ck) = canonical_key {
             if let Some(&primary) = self.attached_canonical_keys.get(ck) {
-                return Some(primary);
+                if primary.0 != inode.0 {
+                    return Some(primary);
+                }
             }
         }
         None
@@ -448,6 +466,8 @@ impl DiscoveryCache {
             }
             self.attached_inode_aliases
                 .retain(|_, primary| !evicted_set.contains(primary));
+            // Only remove a canonical_key entry when it still points to an evicted primary;
+            // if a same-device atomic hot-swap already re-pointed `ck` to `new_primary`, preserve it.
             self.attached_canonical_keys
                 .retain(|_, primary| !evicted_set.contains(primary));
             self.capacity_rejected_inodes.clear();
@@ -527,7 +547,7 @@ where
         let mut expanded_live: Option<HashSet<(u64, u64)>> = None;
         if !cache.attached_inode_aliases.is_empty() {
             for (alias, &primary) in &cache.attached_inode_aliases {
-                if live.contains(alias) && !live.contains(&primary) {
+                if alias.0 != primary.0 && live.contains(alias) && !live.contains(&primary) {
                     expanded_live
                         .get_or_insert_with(|| live.clone())
                         .insert(primary);
@@ -1120,7 +1140,7 @@ fn collect_candidate_for_path(
     is_system: bool,
     cache: &DiscoveryCache,
     batch_seen: &mut HashSet<(u64, u64)>,
-    batch_seen_canonical: &mut HashSet<CanonicalFileKey>,
+    batch_seen_canonical: &mut HashMap<CanonicalFileKey, (u64, u64)>,
     live_inodes: &mut HashSet<(u64, u64)>,
     out: &mut Vec<DiscoveryCandidate>,
 ) {
@@ -1138,9 +1158,12 @@ fn collect_candidate_for_path(
         return;
     }
     if let Some(ref ck) = canonical_key {
-        if !batch_seen_canonical.insert(ck.clone()) {
-            return;
+        if let Some(&seen) = batch_seen_canonical.get(ck) {
+            if seen.0 != key.0 {
+                return;
+            }
         }
+        batch_seen_canonical.insert(ck.clone(), key);
     }
     out.push(DiscoveryCandidate {
         path: path.to_path_buf(),
@@ -1159,7 +1182,7 @@ fn collect_candidates_for_pid_with_seen(
     pid: u32,
     cache: &DiscoveryCache,
     batch_seen: &mut HashSet<(u64, u64)>,
-    batch_seen_canonical: &mut HashSet<CanonicalFileKey>,
+    batch_seen_canonical: &mut HashMap<CanonicalFileKey, (u64, u64)>,
     live_inodes: &mut HashSet<(u64, u64)>,
     out: &mut Vec<DiscoveryCandidate>,
 ) {
@@ -1195,10 +1218,12 @@ fn collect_candidates_for_pid_with_seen(
                     PathBuf::from(mapped),
                 )
             });
+        // Only treat stat(2) as an overlayfs alias when it lives on a different st_dev than
+        // `/proc/<pid>/maps` backing_key (never merge same-device atomic replacements).
         let stat_inode = fs::metadata(&resolved_proc_path)
             .ok()
             .map(|m| (m.dev(), m.ino()))
-            .filter(|&k| k != backing_key);
+            .filter(|&k| k.0 != backing_key.0);
         if let Some(alt) = stat_inode {
             live_inodes.insert(alt);
         }
@@ -1226,9 +1251,12 @@ fn collect_candidates_for_pid_with_seen(
             }
         }
         if let Some(ref ck) = canonical_key {
-            if !batch_seen_canonical.insert(ck.clone()) {
-                continue;
+            if let Some(&seen) = batch_seen_canonical.get(ck) {
+                if seen.0 != backing_key.0 {
+                    continue;
+                }
             }
+            batch_seen_canonical.insert(ck.clone(), backing_key);
         }
 
         out.push(DiscoveryCandidate {
@@ -1249,7 +1277,7 @@ fn collect_candidates_for_pid_with_seen(
 pub fn collect_candidates_for_pid(pid: u32, cache: &DiscoveryCache) -> Vec<DiscoveryCandidate> {
     let mut candidates = Vec::new();
     let mut batch_seen = HashSet::new();
-    let mut batch_seen_canonical = HashSet::new();
+    let mut batch_seen_canonical = HashMap::new();
     let mut live_inodes = HashSet::new();
     collect_candidates_for_pid_with_seen(
         pid,
@@ -1272,7 +1300,7 @@ pub fn collect_discovery_candidates(
 ) -> CandidateScanResult {
     let mut candidates = Vec::new();
     let mut batch_seen = HashSet::new();
-    let mut batch_seen_canonical = HashSet::new();
+    let mut batch_seen_canonical = HashMap::new();
     let mut live_inodes = HashSet::new();
     let self_mnt_ns = mnt_ns_id(None);
 
@@ -1327,7 +1355,7 @@ pub fn collect_discovery_candidates(
              mnt_ns: Option<(u64, u64)>,
              cache: &DiscoveryCache,
              batch_seen: &mut HashSet<(u64, u64)>,
-             batch_seen_canonical: &mut HashSet<CanonicalFileKey>,
+             batch_seen_canonical: &mut HashMap<CanonicalFileKey, (u64, u64)>,
              live_inodes: &mut HashSet<(u64, u64)>,
              candidates: &mut Vec<DiscoveryCandidate>| {
                 let Ok((resolved_dir, logical_dir)) =

@@ -8716,3 +8716,155 @@ fn test_r2_p2_3_correlator_pid_secondary_index_sync_match_evict_cleanup() {
     assert_eq!(corr.pid_indexed_connections(2002), 0);
     assert_eq!(corr.pid_indexed_connections(3000), 0);
 }
+
+#[test]
+fn test_r2_p1_1_same_device_atomic_hot_swap_and_eviction_invariant() {
+    use tls_xray::probe::discovery::{
+        process_discovery_candidates, CandidateInspection, CanonicalFileKey, DiscoveryCache,
+        DiscoveryCandidate, UprobeLinkRegistry,
+    };
+
+    let ck = CanonicalFileKey {
+        mnt_ns_dev: 4,
+        mnt_ns_ino: 4026532200,
+        logical_path: PathBuf::from("/usr/local/bin/tls-server"),
+    };
+    let old_primary = (8u64, 1001u64);
+    let new_primary = (8u64, 2002u64);
+
+    let old_cand = DiscoveryCandidate {
+        path: PathBuf::from("/proc/100/root/usr/local/bin/tls-server"),
+        fallback_path: Some(PathBuf::from("/usr/local/bin/tls-server")),
+        dev: old_primary.0,
+        ino: old_primary.1,
+        alt_inode: None,
+        canonical_key: Some(ck.clone()),
+        check_go: true,
+        is_system: false,
+    };
+    // Atomic binary replacement (`mv tls-server.new tls-server && restart`):
+    // same st_dev (8), different st_ino (2002), identical CanonicalFileKey.
+    // Even if a stale same-device alt_inode points to old_primary, it MUST NOT alias.
+    let new_cand = DiscoveryCandidate {
+        path: PathBuf::from("/proc/200/root/usr/local/bin/tls-server"),
+        fallback_path: Some(PathBuf::from("/usr/local/bin/tls-server")),
+        dev: new_primary.0,
+        ino: new_primary.1,
+        alt_inode: Some(old_primary),
+        canonical_key: Some(ck.clone()),
+        check_go: true,
+        is_system: false,
+    };
+
+    let mut reg = UprobeLinkRegistry::<u32>::new(16, 3);
+    let mut cache = DiscoveryCache::new();
+    let mut inspected = Vec::new();
+
+    // Tick 0: attach initial inode (8, 1001).
+    let live0: HashSet<(u64, u64)> = [old_primary].into_iter().collect();
+    let attached0 = process_discovery_candidates(
+        std::slice::from_ref(&old_cand),
+        Some(&live0),
+        &mut reg,
+        &mut cache,
+        false,
+        |c| {
+            inspected.push((c.dev, c.ino));
+            CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system))
+        },
+        |r, &(dev, ino, ref path, is_sys)| r.insert((dev, ino), path.clone(), is_sys, vec![1u32]),
+    );
+    assert_eq!(attached0, 1);
+    assert!(reg.contains(&old_primary));
+    assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&old_primary));
+
+    // After hot-swap: new_primary (8, 2002) MUST NOT match old_primary (8, 1001) as an alias.
+    assert_eq!(
+        cache.attached_primary_for_alias(new_primary, Some(old_primary), Some(&ck)),
+        None,
+        "same-device distinct inode must never alias old_primary"
+    );
+    assert!(
+        !cache.is_known_candidate(&new_cand),
+        "new_primary must not be treated as already-known after same-device hot-swap"
+    );
+
+    // Tick 1: old process gone, only new_primary is live; new_primary attaches cleanly,
+    // old_primary misses round 1 (not kept alive), and attached_canonical_keys[ck] -> new_primary.
+    let live_new_only: HashSet<(u64, u64)> = [new_primary].into_iter().collect();
+    let attached1 = process_discovery_candidates(
+        std::slice::from_ref(&new_cand),
+        Some(&live_new_only),
+        &mut reg,
+        &mut cache,
+        false,
+        |c| {
+            inspected.push((c.dev, c.ino));
+            CandidateInspection::Target((c.dev, c.ino, c.path.clone(), c.is_system))
+        },
+        |r, &(dev, ino, ref path, is_sys)| r.insert((dev, ino), path.clone(), is_sys, vec![2u32]),
+    );
+    assert_eq!(attached1, 1, "hot-swapped new_primary must attach cleanly");
+    assert_eq!(inspected, vec![old_primary, new_primary]);
+    assert!(reg.contains(&old_primary));
+    assert!(reg.contains(&new_primary));
+    assert_eq!(cache.attached_canonical_keys.get(&ck), Some(&new_primary));
+    assert!(
+        !cache.attached_inode_aliases.contains_key(&old_primary),
+        "same-device alt_inode must never be inserted into attached_inode_aliases"
+    );
+
+    // Ticks 2 & 3: only new_primary is live; old_primary reaches 3 dead ticks and is evicted.
+    for _ in 0..2 {
+        assert_eq!(
+            cache.attached_primary_for_alias(new_primary, None, Some(&ck)),
+            Some(new_primary),
+            "new_primary resolves directly to itself"
+        );
+        let attached_noop = process_discovery_candidates(
+            std::slice::from_ref(&new_cand),
+            Some(&live_new_only),
+            &mut reg,
+            &mut cache,
+            false,
+            |_| -> CandidateInspection<()> {
+                panic!("already-attached new_primary must not be re-inspected");
+            },
+            |_, _: &()| false,
+        );
+        assert_eq!(attached_noop, 0);
+    }
+
+    // Critical eviction invariant: old_primary evicted after 3 dead ticks, while new_primary
+    // remains registered AND attached_canonical_keys[ck] STILL maps to new_primary!
+    assert_eq!(reg.len(), 1);
+    assert!(
+        !reg.contains(&old_primary),
+        "dead old_primary must evict after 3 missed rounds"
+    );
+    assert!(
+        reg.contains(&new_primary),
+        "live new_primary must remain attached"
+    );
+    assert!(
+        !cache.attached_inodes.contains(&old_primary),
+        "evicted old_primary must be removed from attached_inodes"
+    );
+    assert!(
+        cache.attached_inodes.contains(&new_primary),
+        "new_primary must remain in attached_inodes"
+    );
+    assert_eq!(
+        cache.attached_canonical_keys.get(&ck),
+        Some(&new_primary),
+        "evicting dead old_primary must NEVER wipe attached_canonical_keys[ck] pointing to new_primary"
+    );
+
+    // Cross-device overlayfs alias (dev=90) for the same canonical_key STILL deduplicates to new_primary!
+    let overlay_alias = (90u64, 7777u64);
+    assert_eq!(
+        cache.attached_primary_for_alias(overlay_alias, None, Some(&ck)),
+        Some(new_primary),
+        "cross-device overlayfs alias must still resolve to new_primary via preserved canonical_key"
+    );
+}
