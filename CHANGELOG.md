@@ -22,9 +22,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Verified
 
-- **3-Compiler Dual-Kernel BPF Verifier**: Verified all 28/28 active BPF programs load cleanly (`rc=0`, all `< 5,000` insns) across WSL2 `5.15` (`Ubuntu clang 14.0.0`, max `3,389` insns; `on_go_x509_parse_cert=1,955`; `on_gnutls_x509_crt_import=2,314`), Dockerfile `Debian clang 14.0.6` (max `3,318` insns; `1,778` / `2,169`), and EL9 `5.14` (`clang 23.1.3`, max `4,377` insns; `1,756` / `2,167`).
+- **3-Compiler Dual-Kernel BPF Verifier**: Verified all 28/28 active BPF programs load cleanly (`rc=0`, all `< 5,000` insns) across WSL2 `5.15` (`Ubuntu clang 14.0.0`, max `3,492` insns; `on_go_x509_parse_cert=1,955`; `on_gnutls_x509_crt_import=2,440`), Dockerfile `Debian clang 14.0.6` (max `3,456` insns; `1,778` / `2,326`), and EL9 `5.14` (`clang 23.1.3`, max `4,477` insns; `1,756` / `2,215`), alongside 66/66 Rust integration tests.
 - **Official OpenSSL 4.0.4 & GnuTLS 3.8.10 Live Proofs**: Verified automatic OpenSSL 4.0.4 discovery (`/opt/openssl-4.0/lib64/libssl.so.4` & `libcrypto.so.4` without `--lib`) on live `X25519MLKEM768` (`0x11EC`) and `curveSM2MLKEM768` (`0x11EE`, CycloneDX 1.7 `alg:kem:curvesm2mlkem768` schema valid), and real `gnutls-cli` (`libgnutls.so.30`) trusted (`cert_verify_ret=1`) and untrusted self-signed (`cert_verify_ret=0`) captures with `CANARY_LEAKS=0` and `drops=0`.
-- **Tri-Mode Live Kernel Smoke**: Verified `scripts/ci_live_smoke.sh --strict` across `native`, `least-priv` (`CAP_SYS_ADMIN=0`), and non-privileged Podman `container` modes (`CANARY_LEAKS=0`, `drops(l1=0,l2=0)`, `fail_closed=0`).
+- **Tri-Mode Live Kernel Smoke**: Verified `scripts/ci_live_smoke.sh --strict` across `native`, `least-priv` (`CAP_SYS_ADMIN=0`), and non-privileged Podman `container` (`NoNewPrivs=1`, `CAP_SYS_ADMIN=0`, `CANARY_LEAKS=0`, `drops(l1=0,l2=0)`, `fail_closed=0`, `cbom16_components > 0`).
 
 ## [0.4.0] - 2026-12-21
 
