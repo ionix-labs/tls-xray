@@ -27,7 +27,7 @@ spec:
       serviceAccountName: tls-xray
       containers:
         - name: tls-xray
-          image: ghcr.io/ionix-labs/tls-xray:v0.4.0
+          image: ghcr.io/ionix-labs/tls-xray:v0.5.0
           imagePullPolicy: IfNotPresent
           args:
             - scan

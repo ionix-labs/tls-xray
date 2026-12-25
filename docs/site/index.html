@@ -12,7 +12,7 @@
     <div class="container topbar-inner">
       <div class="brand">
         <span class="brand-badge">tls-xray</span>
-        <span class="version-pill" id="site-version">v0.4.0</span>
+        <span class="version-pill" id="site-version">v0.5.0</span>
         <span class="countdown-pill" id="sc081-countdown">SC-081v3 100-day milestone: calculating...</span>
       </div>
       <nav class="topbar-links" aria-label="Primary">
@@ -33,7 +33,7 @@
       <div class="quickstart-box">
         <div class="quickstart-label">30-Second Least-Privilege Scan (No CAP_SYS_ADMIN, Zero Plaintext)</div>
         <div class="quickstart-row">
-          <code id="quickstart-cmd">docker run --rm --pid=host --network=host --read-only --cap-drop=ALL --cap-add=BPF --cap-add=PERFMON --cap-add=SYS_PTRACE --cap-add=DAC_READ_SEARCH --security-opt seccomp=unconfined -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro ghcr.io/ionix-labs/tls-xray:v0.4.0 scan --duration 30s --cbom-spec 1.7</code>
+          <code id="quickstart-cmd">docker run --rm --pid=host --network=host --read-only --cap-drop=ALL --cap-add=BPF --cap-add=PERFMON --cap-add=SYS_PTRACE --cap-add=DAC_READ_SEARCH --security-opt seccomp=unconfined -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro ghcr.io/ionix-labs/tls-xray:v0.5.0 scan --duration 30s --cbom-spec 1.7</code>
           <button type="button" class="btn btn-primary" id="copy-cmd-btn">Copy Command</button>
         </div>
       </div>

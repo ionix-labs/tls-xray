@@ -8,7 +8,10 @@ Used identically by `.github/workflows/ci.yml` (x86_64 + aarch64) and `.github/w
   - `--bpf-elf`:     Extracts ALL compiled BPF ELFs embedded in `tls_xray.skel.rs` under
                      `CARGO_TARGET_DIR` (default: `target/`) or an explicit `--bpf-obj`, and
                      inspects sections, symbols, and raw strings via `readelf -SW` / `readelf -sW`.
-  - `--version-tag`: Verifies Git tag == `Cargo.toml` version == `Chart.yaml` version & appVersion.
+  - `--version-tag`: Verifies Git tag == `Cargo.toml` version == `Chart.yaml` version & appVersion
+                     == `deploy/daemonset.yaml` tag == `SECURITY.md` supported version table.
+  - `--hygiene`:     Scans all Git-tracked files for CJK characters, personal absolute paths,
+                     credential/key patterns, old placeholders, and `docs/site/` XSS/CDN violations.
   - `--self-test`:   Runs built-in positive/negative adversarial regression checks.
 """
 
@@ -571,6 +574,16 @@ def run_version_parity_gate(repo_root: pathlib.Path, git_tag: str) -> list[str]:
     ds_tag = m_ds.group(1) if m_ds else None
     expected_tag = f"v{expected}"
 
+    sec_txt = (repo_root / "SECURITY.md").read_text(encoding="utf-8")
+    ver_parts = expected.split(".")
+    minor_branch = f"{ver_parts[0]}.{ver_parts[1]}.x" if len(ver_parts) >= 2 else f"{expected}.x"
+    sec_yes_ok = bool(
+        re.search(rf"(?m)^\|\s*`{re.escape(minor_branch)}`\s*\|\s*Yes\s*\|", sec_txt)
+    )
+    sec_no_ok = bool(
+        re.search(rf"(?m)^\|\s*`<\s*{re.escape(expected)}`\s*\|\s*No\s*\|", sec_txt)
+    )
+
     if cargo_ver != expected:
         errors.append(f"Version mismatch: tag '{git_tag}' ({expected}) != Cargo.toml version '{cargo_ver}'")
     if chart_ver != expected:
@@ -579,11 +592,124 @@ def run_version_parity_gate(repo_root: pathlib.Path, git_tag: str) -> list[str]:
         errors.append(f"Version mismatch: tag '{git_tag}' ({expected}) != Chart.yaml appVersion '{app_ver}'")
     if ds_tag != expected_tag:
         errors.append(f"Version mismatch: tag '{git_tag}' ({expected_tag}) != deploy/daemonset.yaml image tag '{ds_tag}'")
+    if not sec_yes_ok or not sec_no_ok:
+        errors.append(
+            f"Version mismatch: SECURITY.md supported versions table missing `{minor_branch}` (Yes) / `< {expected}` (No)"
+        )
 
     if not errors:
         print(
             f"Release version parity passed: tag={git_tag} == Cargo.toml={cargo_ver} == "
-            f"Chart.yaml={chart_ver}/{app_ver} == daemonset.yaml={ds_tag}."
+            f"Chart.yaml={chart_ver}/{app_ver} == daemonset.yaml={ds_tag} == SECURITY.md={minor_branch}."
+        )
+    return errors
+
+
+CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
+PERSONAL_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[/\\](?:Users|my_work)[/\\][^\s\"'<>`]+|/(?:Users|home)/[A-Za-z0-9._-]+/[^\s\"'<>`]*|/mnt/[c-z]/(?:Users|my_work)/[^\s\"'<>`]*)"
+)
+OLD_PLACEHOLDER_RE = re.compile(
+    r"(?:\byour-org/tls-xray\b|\bYOUR_ORG\b|\bREPLACE_ME_TOKEN\b|\bTODO_PLACEHOLDER\b)"
+)
+SECRET_KEY_HDR_RE = re.compile(
+    r"-----BEGIN\s+(?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE" + r" KEY-----"
+)
+SECRET_TOKEN_RE = re.compile(
+    r"(?:\bgh" + r"[po]_[A-Za-z0-9]{20,}\b|\bgithub_" + r"pat_[A-Za-z0-9_]{20,}\b|\bAK" + r"IA[0-9A-Z]{16}\b)"
+)
+SITE_XSS_RE = re.compile(
+    r"(?:\.\s*(?:innerHTML|outerHTML)\b|\binsertAdjacentHTML\s*\(|\bdocument\s*\.\s*write\s*\(|\beval\s*\(|\bnew\s+Function\s*\()"
+)
+SITE_INLINE_HANDLER_RE = re.compile(
+    r"(?i)<[^>]+\bon(?:click|load|error|mouseover|focus|blur|input|change|submit|keydown|keyup)\s*="
+)
+SITE_UNSAFE_INLINE_RE = re.compile(r"(?i)'unsafe-inline'")
+SITE_EXTERNAL_ASSET_RE = re.compile(
+    r"(?i)(?:<script[^>]+src\s*=\s*[\"']https?://|<link[^>]+href\s*=\s*[\"']https?://|url\(\s*[\"']?https?://|cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|ajax\.googleapis\.com|code\.jquery\.com)"
+)
+SITE_HREF_RE = re.compile(r'(?i)<a\b[^>]*\bhref\s*=\s*"(https?://[^"]+)"')
+
+
+def scan_hygiene_text(rel_label: str, text: str) -> list[str]:
+    errors: list[str] = []
+    norm_label = rel_label.replace("\\", "/")
+
+    # Skip self-test regex fixture patterns inside this gate script itself when checking
+    # personal-path/placeholder literals, while still enforcing CJK & real secret checks.
+    is_gate_script = norm_label == "scripts/verify_security_gates.py"
+
+    if CJK_CHAR_RE.search(text):
+        errors.append(f"{norm_label}: contains CJK/non-English characters")
+
+    if SECRET_KEY_HDR_RE.search(text):
+        errors.append(f"{norm_label}: contains private key header material")
+
+    if SECRET_TOKEN_RE.search(text):
+        errors.append(f"{norm_label}: contains hardcoded credential/token pattern")
+
+    if not is_gate_script:
+        if PERSONAL_PATH_RE.search(text):
+            errors.append(f"{norm_label}: contains personal/machine-specific absolute path")
+        if OLD_PLACEHOLDER_RE.search(text):
+            errors.append(f"{norm_label}: contains forbidden legacy placeholder")
+
+    if norm_label.startswith("docs/site/"):
+        if SITE_XSS_RE.search(text):
+            errors.append(f"{norm_label}: forbidden DOM XSS sink (innerHTML/insertAdjacentHTML/eval)")
+        if SITE_UNSAFE_INLINE_RE.search(text):
+            errors.append(f"{norm_label}: forbidden 'unsafe-inline' in CSP")
+        if norm_label.endswith(".html") and SITE_INLINE_HANDLER_RE.search(text):
+            errors.append(f"{norm_label}: forbidden inline HTML event handler")
+        if SITE_EXTERNAL_ASSET_RE.search(text):
+            errors.append(f"{norm_label}: forbidden external script/stylesheet/CDN asset")
+        if norm_label.endswith(".html"):
+            for m in SITE_HREF_RE.finditer(text):
+                url = m.group(1)
+                if not url.startswith("https://github.com/ionix-labs/tls-xray"):
+                    errors.append(f"{norm_label}: unexpected external link '{url}'")
+
+    return errors
+
+
+def run_hygiene_gate(repo_root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    try:
+        tracked = subprocess.check_output(
+            ["git", "-C", str(repo_root), "ls-files"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).splitlines()
+    except Exception:
+        tracked = [
+            str(p.relative_to(repo_root)).replace("\\", "/")
+            for p in sorted(repo_root.rglob("*"))
+            if p.is_file() and ".git" not in p.parts and "target" not in p.parts
+        ]
+
+    if not tracked:
+        return ["Hygiene gate: no tracked files discovered"]
+
+    scanned = 0
+    for rel in tracked:
+        p = repo_root / rel
+        if not p.is_file():
+            continue
+        raw = p.read_bytes()
+        if b"\x00" in raw:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            errors.append(f"{rel}: non-UTF-8 text file")
+            continue
+        scanned += 1
+        errors.extend(scan_hygiene_text(rel, text))
+
+    if not errors:
+        print(
+            f"Open-source hygiene gate passed across {scanned} Git-tracked files "
+            f"(zero CJK, zero secrets, zero personal paths, zero legacy placeholders, zero docs/site XSS/CDN)."
         )
     return errors
 
@@ -760,7 +886,36 @@ def run_self_test() -> list[str]:
                 f"self-test FAILED: relative CARGO_TARGET_DIR resolution failed, got {found_rel}"
             )
 
-    # 7. No-argument invocation must fail closed (non-zero exit)
+    # 7. Hygiene gate red-team tests (CJK, personal paths, secrets, placeholders, docs/site XSS/CDN)
+    expect_reject("Hygiene CJK char", scan_hygiene_text("README.md", "hello \u4e2d\u6587 world"))
+    expect_reject("Hygiene Win path", scan_hygiene_text("README.md", "path C:\\Users\\alice\\repo"))
+    expect_reject("Hygiene Unix home", scan_hygiene_text("README.md", "path /home/alice/work"))
+    expect_reject("Hygiene WSL path", scan_hygiene_text("README.md", "path /mnt/e/my_work/repo"))
+    expect_reject(
+        "Hygiene private key",
+        scan_hygiene_text("doc.md", "-----BEGIN EC PRIVATE" + " KEY-----\n"),
+    )
+    expect_reject(
+        "Hygiene token",
+        scan_hygiene_text("doc.md", "token = gh" + "p_1234567890abcdef1234567890"),
+    )
+    expect_reject("Hygiene placeholder", scan_hygiene_text("README.md", "https://github.com/your-org/tls-xray"))
+    expect_reject("Hygiene site innerHTML", scan_hygiene_text("docs/site/app.js", "el.innerHTML = x;"))
+    expect_reject("Hygiene site insertAdjacentHTML", scan_hygiene_text("docs/site/app.js", "el.insertAdjacentHTML('beforeend', x);"))
+    expect_reject("Hygiene site inline onclick", scan_hygiene_text("docs/site/index.html", '<button onclick="run()">x</button>'))
+    expect_reject("Hygiene site unsafe-inline CSP", scan_hygiene_text("docs/site/index.html", "script-src 'self' 'unsafe-inline'"))
+    expect_reject("Hygiene site external CDN script", scan_hygiene_text("docs/site/index.html", '<script src="https://cdn.jsdelivr.net/npm/x"></script>'))
+    expect_reject("Hygiene site unexpected external link", scan_hygiene_text("docs/site/index.html", '<a href="https://evil.example/x">x</a>'))
+    expect_pass(
+        "Hygiene clean docs/site",
+        scan_hygiene_text(
+            "docs/site/index.html",
+            '<a href="https://github.com/ionix-labs/tls-xray">repo</a><script src="./app.js"></script>',
+        )
+        + scan_hygiene_text("docs/site/app.js", "const el = document.createElement('div'); el.textContent = 'ok';"),
+    )
+
+    # 8. No-argument invocation must fail closed (non-zero exit)
     proc = subprocess.run(
         [sys.executable, str(pathlib.Path(__file__).resolve())],
         capture_output=True,
@@ -771,9 +926,10 @@ def run_self_test() -> list[str]:
 
     if not errors:
         print(
-            "Security gate self-test passed (SSL_read/write/peek/_ex/_early_data, C line continuation, "
-            "C ## token pasting, BPF_URETPROBE, static __noinline, Rust multi-line/var Go uprobe, "
-            "CARGO_TARGET_DIR multi-skel discovery, and fail-closed no-arg exit)."
+            "Security gate self-test passed (SSL/GnuTLS record APIs, C line continuation, "
+            "C ## token pasting, BPF_URETPROBE, static __noinline, Rust multi-line/var Go & GnuTLS uprobe, "
+            "CARGO_TARGET_DIR multi-skel discovery, open-source hygiene/XSS/CDN red-team checks, "
+            "and fail-closed no-arg exit)."
         )
     return errors
 
@@ -800,7 +956,12 @@ def main() -> int:
     parser.add_argument(
         "--version-tag",
         default=None,
-        help="Verify Git tag matches Cargo.toml and Helm Chart.yaml",
+        help="Verify Git tag matches Cargo.toml, Helm Chart.yaml, daemonset.yaml, and SECURITY.md",
+    )
+    parser.add_argument(
+        "--hygiene",
+        action="store_true",
+        help="Run international open-source hygiene & docs/site XSS/CDN gate across all git-tracked files",
     )
     parser.add_argument(
         "--self-test",
@@ -809,9 +970,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not (args.static or args.bpf_elf or args.version_tag or args.self_test):
+    if not (args.static or args.bpf_elf or args.version_tag or args.hygiene or args.self_test):
         parser.error(
-            "at least one gate flag (--static, --bpf-elf, --version-tag, or --self-test) is required"
+            "at least one gate flag (--static, --bpf-elf, --version-tag, --hygiene, or --self-test) is required"
         )
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
@@ -825,6 +986,9 @@ def main() -> int:
         if not errs:
             print("Static zero-plaintext & Go uretprobe gate passed across bpf/ and src/.")
         errors.extend(errs)
+
+    if args.hygiene:
+        errors.extend(run_hygiene_gate(repo_root))
 
     if args.bpf_elf:
         errors.extend(run_bpf_elf_gate(repo_root, args.bpf_obj))

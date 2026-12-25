@@ -4,6 +4,22 @@ All notable changes to `tls-xray` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-25
+
+### Added
+
+- **Layer-2C Zero-Plaintext GnuTLS Public X.509 Capture**:
+  - Added ABI-stable `gnutls_handshake`, `gnutls_deinit`, entry-only `gnutls_x509_crt_import` (`GNUTLS_X509_FMT_DER = 0` only, zero `uretprobe`, never hooking `gnutls_x509_crt_export*`), and reentrancy-safe `gnutls_certificate_verify_peers3`/`gnutls_certificate_verify_peers2` uprobes (`CERT_SRC_GNUTLS_X509 = 4`, preserving the 112-byte `RawEventHdr`).
+  - Extended `scripts/verify_security_gates.py` to hard-ban `gnutls_record_(recv|send|cork|uncork)*` across BPF C, Rust, and compiled BPF ELF sections/symbols/strings and verify `on_gnutls_x509_crt_import` is strictly in section `uprobe`.
+- **OpenSSL 4.0 (`curveSM2MLKEM768`) & RFC 8998 Codepoints + CBOM 1.7 Mapping**:
+  - Registered `0x11EE` (`curveSM2MLKEM768`, HybridPqc L3), `0x0029` (`curveSM2`), `0x00C6` (`TLS_SM4_GCM_SM3`), `0x00C7` (`TLS_SM4_CCM_SM3`), `0x0708` (`sm2sig_sm3`), and X.509 OIDs `1.2.156.10197.1.501` (`SM2-SM3`) / `1.2.156.10197.1.301` (`SM2`) with CycloneDX 1.7 `algorithmFamily` (`ML-KEM`, `SM2`, `SM3`, `SM4`) and `ellipticCurve` (`oscaa/SM2`).
+- **CycloneDX 1.7 Root-Level `citations` & CA/B SC-081v3 100-Day Countdown / Trust Scope**:
+  - Emits root-level `citations` (RFC 6901 `pointers` covering 100% of `components[]` attributed to `tool:tls-xray:ebpf-probe`) strictly for `--cbom-spec 1.7` while keeping 1.6 output isolated with zero `citations` leakage.
+  - Added `CertTrustScope` (`PublicTrusted`, `SelfSigned`, `LikelyPrivatePki`), `days_until_100d_milestone` (`2027-03-15`), `exceeds_100d_limit`, CLI `[self-signed]`/`[private-pki]` tags, and 3 zero-high-cardinality Prometheus gauges (`tls_xray_sc081_100d_at_risk`, `tls_xray_sc081_private_pki_advisories`, `tls_xray_sc081_100d_countdown_days`) with 100% Grafana dashboard parity.
+- **Dual-Arch Live Kernel Smoke CI, Hygiene Gate & Zero-Dependency Top-50 Scorecard**:
+  - Added `scripts/ci_live_smoke.sh` (4 zero-external-network loopback scenarios covering OpenSSL, stripped Go 1.24+ `X25519MLKEM768`, UDP QUIC v1 Initial with coalesced 1-RTT canary truncation, and GnuTLS `gnutls-cli` under least-privilege `setpriv` with `CAP_SYS_ADMIN=0`) wired into x86_64 and aarch64 CI.
+  - Added zero-dependency GitHub Pages Top-50 PQC & SC-081v3 Scorecard (`docs/site/`, `.github/workflows/pages.yml`) and `--hygiene` + `SECURITY.md` `--version-tag` checks in `scripts/verify_security_gates.py`.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

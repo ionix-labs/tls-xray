@@ -4,15 +4,15 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.4.x` | Yes |
-| `< 0.4.0` | No |
+| `0.5.x` | Yes |
+| `< 0.5.0` | No |
 
 ## Architectural Security Guarantees
 
 `tls-xray` is designed as a **read-only, zero-plaintext** cryptographic observability agent. The following properties are enforced by automated CI security gates (`scripts/verify_security_gates.py`) on every build:
 
 1. **Zero Application Plaintext Access**:
-   - The probe never hooks `SSL_read`, `SSL_write`, `SSL_peek`, `SSL_read_ex`, `SSL_write_ex`, `SSL_peek_ex`, `SSL_read_early_data`, `SSL_write_early_data`, or equivalent decrypt/encrypt paths.
+   - The probe never hooks `SSL_read`, `SSL_write`, `SSL_peek`, `SSL_read_ex`, `SSL_write_ex`, `SSL_peek_ex`, `SSL_read_early_data`, `SSL_write_early_data`, `gnutls_record_recv*`, `gnutls_record_send*`, `gnutls_record_cork*`, `gnutls_record_uncork*`, or equivalent decrypt/encrypt paths.
    - Layer-1 kernel tracing (`fentry`/`fexit` on `tcp_sendmsg`/`tcp_recvmsg` and `udp_sendmsg`/`udp_recvmsg`) captures only unencrypted TLS handshake records (`0x16`), QUIC Initial packets (RFC 9001 / RFC 9369), and public handshake metadata. On the first TLS `0x17` Application Data record or any fail-closed condition, the per-socket state transitions monotonically to `STATE_DONE` under `bpf_spin_lock`, bypassing all subsequent payload traffic.
    - RFC 9849 Encrypted Client Hello (`0xFE0D`) outer extensions are parsed strictly zero-copy (`skip_vec_u16`): `enc` and `payload` ciphertexts are skipped without heap allocation or ring-buffer emission.
 2. **Zero Go `uretprobe` Crash Surface**:

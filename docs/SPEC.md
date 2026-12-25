@@ -1,14 +1,14 @@
-# Specification & Architectural Boundaries (`tls-xray v0.4.0`)
+# Specification & Architectural Boundaries (`tls-xray v0.5.0`)
 
 > **Mission**: Zero-plaintext, read-only, cloud-native eBPF observability engine for runtime TLS, QUIC/HTTP3, Encrypted Client Hello (RFC 9849), CA/B Forum SC-081v3 short-lived certificate compliance, and Post-Quantum Cryptography (PQC).  
 > **Architecture Details**: See [ARCHITECTURE_ADR.md](ARCHITECTURE_ADR.md).  
-> **Scope Decision**: Single-binary read-only observability probe covering TCP + QUIC/HTTP3 + ECH + OpenSSL 1.1/3.x/4.0 / BoringSSL / AWS-LC + Go 1.18+ with CycloneDX 1.6 & 1.7 dual-version CBOM output. Inline transparent PQC upgrade proxies (TPROXY / `sockmap` MITM) are explicitly out of scope.
+> **Scope Decision**: Single-binary read-only observability probe covering TCP + QUIC/HTTP3 + ECH + OpenSSL 1.1/3.x/4.0 / BoringSSL / AWS-LC + GnuTLS + Go 1.18+ with CycloneDX 1.6 & 1.7 dual-version CBOM output. Inline transparent PQC upgrade proxies (TPROXY / `sockmap` MITM) are explicitly out of scope.
 
 ---
 
 ## 1. Delivered Capabilities & Permanent Non-Goals
 
-### Delivered Capabilities (`v0.4.0`)
+### Delivered Capabilities (`v0.5.0`)
 
 1. **Layer 1A (TCP + RFC 9849 ECH)**:
    - `fentry/fexit tcp_sendmsg` and BTF-adaptive dual-signature `fentry/fexit tcp_recvmsg` (`v515` 6-arg / `v519+` 5-arg) backed by `BPF_MAP_TYPE_SK_STORAGE` (`bpf_spin_lock`, monotonic `STATE_DONE`, and `seq` concurrency versioning), per-CPU atomic busy bits (`-mcpu=v3` preemption protection), and `BPF_MAP_TYPE_RINGBUF`.
@@ -21,19 +21,19 @@
 3. **Layer 2A (OpenSSL 1.1/3.x/4.0 / BoringSSL / AWS-LC / Netty / CPython)**:
    - Tracks `SSL_do_handshake`, `SSL_connect`, `SSL_accept`, `SSL_clear`, and `SSL_free` (cleaning `hs_map[tid]`) alongside the Layer-1 `0x16` active window to gate `d2i_X509`, `i2d_X509` (up to **16 KiB** DER supporting ML-DSA-87 and RFC 10073 Composite ML-DSA; oversized DER increments `ringbuf_drops_l2`), and `X509_verify_cert`.
    - `O_NONBLOCK` streaming `pread` ELF64 parser validates host architecture/endianness, strips GNU symbol version suffixes (`@@OPENSSL_4.0.0`), covers `libssl.so.4`/`libcrypto.so.4` and `/opt/openssl-4.0/lib*`, enforces a 48 MiB cumulative read budget, and evicts idle container `bpf_link` FDs via a 256-inode bounded `UprobeLinkRegistry`.
-4. **Layer 2B (Go 1.18–1.25+)**:
-   - Locates `crypto/x509.ParseCertificate` in stripped binaries via `.gopclntab` + `.rela.dyn` and attaches **entry-only `uprobe` (never Go `uretprobe`)**.
-   - Uses underflow-safe cross-CPU timestamps, dual-bucket atomic token buckets (isolating leaf/intermediate certificates from self-signed root CAs), and 4 pure-scalar global `__noinline` BPF DER subprograms (`tls_xray_der_read_tl`, `tls_xray_der_cmp8`, `tls_xray_der_dn_equal`, `tls_xray_der_is_self_signed` + `der_byte_at` barrier) compatible with `Ubuntu clang 14.0.0`, `Debian clang 14.0.6`, and `CentOS clang 23.1.3`.
+4. **Layer 2B (Go 1.18–1.25+) & Layer 2C (GnuTLS)**:
+   - **Go**: Locates `crypto/x509.ParseCertificate` in stripped binaries via `.gopclntab` + `.rela.dyn` and attaches **entry-only `uprobe` (never Go `uretprobe`)**, using underflow-safe cross-CPU timestamps, dual-bucket atomic token buckets, and 4 pure-scalar global `__noinline` BPF DER subprograms (`tls_xray_der_read_tl`, `tls_xray_der_cmp8`, `tls_xray_der_dn_equal`, `tls_xray_der_is_self_signed` + `der_byte_at` barrier).
+   - **GnuTLS**: Discovers `libgnutls.so*` and attaches `gnutls_handshake`, `gnutls_deinit`, entry-only `gnutls_x509_crt_import` (`GNUTLS_X509_FMT_DER = 0`, zero `uretprobe`, never hooking `gnutls_x509_crt_export*` or `gnutls_record_*`), and `gnutls_certificate_verify_peers3`/`gnutls_certificate_verify_peers2`.
 5. **Userspace Protocol, Compliance, CBOM & Operations Engine**:
-   - Full `ClientHello`/`ServerHello`/HRR/ECH parser supporting RFC 10024 (`0x11EC`/`0x11EB`/`0x11ED`), legacy draft `0x6399`, ML-DSA (`0x0904`–`0x0906`), and all 12 IANA SLH-DSA TLS `SignatureScheme` values (`0x0911`–`0x091C`).
-   - `x509-parser` supporting all 18 RFC 10073 Composite ML-DSA OIDs (`1.3.6.1.5.5.7.6.37`–`.54`) and inclusive-second CA/B Forum SC-081v3 compliance evaluation.
-   - Dual-version **CycloneDX 1.6 & 1.7 (ECMA-424 2nd Edition)** CBOM export (`--cbom-spec 1.6|1.7`) validated offline against official OWASP JSON Schemas with `FormatChecker`.
-   - Bounded-concurrency Prometheus `/metrics` (including low-cardinality `tls_xray_ech_offered`) & `/healthz`, Grafana dashboard, least-privilege Kubernetes DaemonSet/Helm Chart, and multi-arch `Dockerfile`.
+   - Full `ClientHello`/`ServerHello`/HRR/ECH parser supporting RFC 10024 (`0x11EC`/`0x11EB`/`0x11ED`), OpenSSL 4.0 `curveSM2MLKEM768` (`0x11EE`), RFC 8998 (`0x0029`/`0x00C6`/`0x00C7`/`0x0708`), legacy draft `0x6399`, ML-DSA (`0x0904`–`0x0906`), and all 12 IANA SLH-DSA TLS `SignatureScheme` values (`0x0911`–`0x091C`).
+   - `x509-parser` supporting all 18 RFC 10073 Composite ML-DSA OIDs (`1.3.6.1.5.5.7.6.37`–`.54`), SM2/SM2-SM3 OIDs (`1.2.156.10197.1.301`/`.501`), and inclusive-second CA/B Forum SC-081v3 compliance evaluation with `CertTrustScope` (`PublicTrusted`/`SelfSigned`/`LikelyPrivatePki`) and 100-day milestone countdown (`2027-03-15`).
+   - Dual-version **CycloneDX 1.6 & 1.7 (ECMA-424 2nd Edition)** CBOM export (`--cbom-spec 1.6|1.7`, with 1.7 root-level `citations`) validated offline against official OWASP JSON Schemas with `FormatChecker`.
+   - Bounded-concurrency Prometheus `/metrics` (100% matched with `deploy/grafana-dashboard.json`) & `/healthz`, least-privilege Kubernetes DaemonSet/Helm Chart, multi-arch `Dockerfile`, dual-arch live kernel CI smoke (`scripts/ci_live_smoke.sh`), and zero-dependency Top-50 Scorecard (`docs/site/`).
 
 ### Permanent Redlines (Prohibited by Policy & CI Gates)
 
 - Inline MITM / transparent PQC upgrade proxies (TPROXY / `sockmap`).
-- Any hook on `SSL_read*`, `SSL_write*`, or `SSL_peek*` plaintext buffers, or any persistence/decryption of ECH `enc`/`payload` (blocked by static & BPF ELF CI gates).
+- Any hook on `SSL_read*`, `SSL_write*`, `SSL_peek*`, or `gnutls_record_(recv|send|cork|uncork)*` plaintext buffers, `gnutls_x509_crt_export*`, or any persistence/decryption of ECH `enc`/`payload` (blocked by static & BPF ELF CI gates).
 - Any Go `uretprobe` attachment (prevents goroutine stack-growth corruption; blocked by static & BPF ELF CI gates).
 - Hardcoding unassigned IANA draft codepoints (`draft-ietf-tls-composite-mldsa-00` `TBD1`–`TBD16`, `draft-beck-tls-hybrid-codepoints-00` `TBD1`–`TBD6`).
 
