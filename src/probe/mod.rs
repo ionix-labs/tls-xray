@@ -277,8 +277,10 @@ mod linux_impl {
         ) -> Result<Self> {
             let tcp_vlen = detect_btf_func_vlen("tcp_recvmsg")?
                 .ok_or_else(|| anyhow!("BTF symbol `tcp_recvmsg` not found in vmlinux BTF"))?;
-            if tcp_vlen != 5 && tcp_vlen != 6 {
-                bail!("unsupported tcp_recvmsg BTF parameter count: {tcp_vlen} (expected 5 or 6)");
+            if tcp_vlen != 4 && tcp_vlen != 5 && tcp_vlen != 6 {
+                bail!(
+                    "unsupported tcp_recvmsg BTF parameter count: {tcp_vlen} (expected 4, 5, or 6)"
+                );
             }
 
             let udp_vlen = if cfg.enable_quic {
@@ -302,21 +304,31 @@ mod linux_impl {
                 .open(open_obj)
                 .context("failed to open embedded tls_xray eBPF skeleton")?;
 
-            // TCP recvmsg variant selection
-            let tcp_v515 = tcp_vlen == 6;
+            // TCP recvmsg variant selection (v515: 6 args, v519: 5 args, v619/7.0+: 4 args)
             open_skel
                 .progs
                 .tcp_recvmsg_enter_v515
-                .set_autoload(tcp_v515);
-            open_skel.progs.tcp_recvmsg_exit_v515.set_autoload(tcp_v515);
+                .set_autoload(tcp_vlen == 6);
+            open_skel
+                .progs
+                .tcp_recvmsg_exit_v515
+                .set_autoload(tcp_vlen == 6);
             open_skel
                 .progs
                 .tcp_recvmsg_enter_v519
-                .set_autoload(!tcp_v515);
+                .set_autoload(tcp_vlen == 5);
             open_skel
                 .progs
                 .tcp_recvmsg_exit_v519
-                .set_autoload(!tcp_v515);
+                .set_autoload(tcp_vlen == 5);
+            open_skel
+                .progs
+                .tcp_recvmsg_enter_v619
+                .set_autoload(tcp_vlen == 4);
+            open_skel
+                .progs
+                .tcp_recvmsg_exit_v619
+                .set_autoload(tcp_vlen == 4);
 
             // QUIC UDP v4/v6 autoload selection (fentry + fexit for both sendmsg and recvmsg)
             open_skel
@@ -352,6 +364,14 @@ mod linux_impl {
                 .progs
                 .udp_recvmsg_exit_v519
                 .set_autoload(udp_vlen == Some(5));
+            open_skel
+                .progs
+                .udp_recvmsg_enter_v619
+                .set_autoload(udp_vlen == Some(4));
+            open_skel
+                .progs
+                .udp_recvmsg_exit_v619
+                .set_autoload(udp_vlen == Some(4));
 
             open_skel
                 .progs
@@ -369,6 +389,14 @@ mod linux_impl {
                 .progs
                 .udpv6_recvmsg_exit_v519
                 .set_autoload(udpv6_vlen == Some(5));
+            open_skel
+                .progs
+                .udpv6_recvmsg_enter_v619
+                .set_autoload(udpv6_vlen == Some(4));
+            open_skel
+                .progs
+                .udpv6_recvmsg_exit_v619
+                .set_autoload(udpv6_vlen == Some(4));
 
             let skel = open_skel.load().map_err(|err| {
                 let kernel_rel = read_kernel_release();
@@ -403,7 +431,7 @@ mod linux_impl {
                 skel.progs.tcp_sendmsg_exit.attach(),
                 "tcp_sendmsg_exit",
             )?);
-            if tcp_v515 {
+            if tcp_vlen == 6 {
                 links.push(attach_req(
                     skel.progs.tcp_recvmsg_enter_v515.attach(),
                     "tcp_recvmsg_enter_v515",
@@ -412,7 +440,7 @@ mod linux_impl {
                     skel.progs.tcp_recvmsg_exit_v515.attach(),
                     "tcp_recvmsg_exit_v515",
                 )?);
-            } else {
+            } else if tcp_vlen == 5 {
                 links.push(attach_req(
                     skel.progs.tcp_recvmsg_enter_v519.attach(),
                     "tcp_recvmsg_enter_v519",
@@ -420,6 +448,15 @@ mod linux_impl {
                 links.push(attach_req(
                     skel.progs.tcp_recvmsg_exit_v519.attach(),
                     "tcp_recvmsg_exit_v519",
+                )?);
+            } else {
+                links.push(attach_req(
+                    skel.progs.tcp_recvmsg_enter_v619.attach(),
+                    "tcp_recvmsg_enter_v619",
+                )?);
+                links.push(attach_req(
+                    skel.progs.tcp_recvmsg_exit_v619.attach(),
+                    "tcp_recvmsg_exit_v619",
                 )?);
             }
 
@@ -497,6 +534,23 @@ mod linux_impl {
                             );
                         }
                     }
+                } else if udp_vlen == Some(4) {
+                    match (
+                        skel.progs.udp_recvmsg_enter_v619.attach(),
+                        skel.progs.udp_recvmsg_exit_v619.attach(),
+                    ) {
+                        (Ok(l1), Ok(l2)) => {
+                            links.push(l1);
+                            links.push(l2);
+                        }
+                        (r1, r2) => {
+                            eprintln!(
+                                "tls-xray: warning: failed to attach QUIC udp_recvmsg(v619) (enter={:?}, exit={:?})",
+                                r1.err(),
+                                r2.err()
+                            );
+                        }
+                    }
                 } else {
                     eprintln!(
                         "tls-xray: warning: unsupported or missing `udp_recvmsg` BTF signature ({udp_vlen:?}); IPv4 QUIC RX disabled"
@@ -531,6 +585,23 @@ mod linux_impl {
                         (r1, r2) => {
                             eprintln!(
                                 "tls-xray: warning: failed to attach QUIC udpv6_recvmsg(v519) (enter={:?}, exit={:?})",
+                                r1.err(),
+                                r2.err()
+                            );
+                        }
+                    }
+                } else if udpv6_vlen == Some(4) {
+                    match (
+                        skel.progs.udpv6_recvmsg_enter_v619.attach(),
+                        skel.progs.udpv6_recvmsg_exit_v619.attach(),
+                    ) {
+                        (Ok(l1), Ok(l2)) => {
+                            links.push(l1);
+                            links.push(l2);
+                        }
+                        (r1, r2) => {
+                            eprintln!(
+                                "tls-xray: warning: failed to attach QUIC udpv6_recvmsg(v619) (enter={:?}, exit={:?})",
                                 r1.err(),
                                 r2.err()
                             );

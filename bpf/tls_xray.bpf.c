@@ -877,6 +877,18 @@ int BPF_PROG(tcp_recvmsg_exit_v519, struct sock *sk, struct msghdr *msg, size_t 
     return handle_tcp_recv_exit(sk, flags, ret);
 }
 
+SEC("fentry/tcp_recvmsg")
+int BPF_PROG(tcp_recvmsg_enter_v619, struct sock *sk, struct msghdr *msg, size_t len,
+             int flags) {
+    return handle_tcp_recv_enter(sk, msg, flags);
+}
+
+SEC("fexit/tcp_recvmsg")
+int BPF_PROG(tcp_recvmsg_exit_v619, struct sock *sk, struct msghdr *msg, size_t len,
+             int flags, int ret) {
+    return handle_tcp_recv_exit(sk, flags, ret);
+}
+
 /* --- Layer 1B: QUIC v1/v2 Initial-Only Zero-Plaintext UDP Capture --- */
 /* Endian-independent explicit big-endian RFC 9000 §16 varint decoder (1/2/4-byte forms). */
 static __always_inline int decode_quic_varint4(const __u8 b[4], __u32 *val_out, __u32 *sz_out) {
@@ -1205,6 +1217,18 @@ int BPF_PROG(udp_recvmsg_exit_v519, struct sock *sk, struct msghdr *msg, size_t 
     return handle_udp_recv_exit(sk, msg, len, flags, ret);
 }
 
+SEC("fentry/udp_recvmsg")
+int BPF_PROG(udp_recvmsg_enter_v619, struct sock *sk, struct msghdr *msg, size_t len,
+             int flags) {
+    return handle_udp_recv_enter(sk, msg, len, flags);
+}
+
+SEC("fexit/udp_recvmsg")
+int BPF_PROG(udp_recvmsg_exit_v619, struct sock *sk, struct msghdr *msg, size_t len,
+             int flags, int ret) {
+    return handle_udp_recv_exit(sk, msg, len, flags, ret);
+}
+
 SEC("fentry/udpv6_recvmsg")
 int BPF_PROG(udpv6_recvmsg_enter_v515, struct sock *sk, struct msghdr *msg, size_t len,
              int noblock, int flags) {
@@ -1226,6 +1250,18 @@ int BPF_PROG(udpv6_recvmsg_enter_v519, struct sock *sk, struct msghdr *msg, size
 SEC("fexit/udpv6_recvmsg")
 int BPF_PROG(udpv6_recvmsg_exit_v519, struct sock *sk, struct msghdr *msg, size_t len,
              int flags, int *addr_len, int ret) {
+    return handle_udp_recv_exit(sk, msg, len, flags, ret);
+}
+
+SEC("fentry/udpv6_recvmsg")
+int BPF_PROG(udpv6_recvmsg_enter_v619, struct sock *sk, struct msghdr *msg, size_t len,
+             int flags) {
+    return handle_udp_recv_enter(sk, msg, len, flags);
+}
+
+SEC("fexit/udpv6_recvmsg")
+int BPF_PROG(udpv6_recvmsg_exit_v619, struct sock *sk, struct msghdr *msg, size_t len,
+             int flags, int ret) {
     return handle_udp_recv_exit(sk, msg, len, flags, ret);
 }
 
