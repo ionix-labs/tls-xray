@@ -38,7 +38,7 @@ jobs:
       - name: Install eBPF build & live-smoke toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq binutils clang llvm libelf-dev zlib1g-dev pkg-config linux-tools-common linux-tools-generic gnutls-bin python3-jsonschema python3-rfc3339-validator
+          sudo apt-get install -y -qq binutils clang llvm libelf-dev zlib1g-dev pkg-config linux-tools-common linux-tools-generic gnutls-bin python3-jsonschema
           BPFTOOL=$(find /usr/lib/linux-tools* -maxdepth 2 -name bpftool -type f -print -quit)
           test -n "$BPFTOOL"
           sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
