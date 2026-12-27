@@ -76,10 +76,7 @@ jobs:
 
       - name: Live kernel zero-plaintext & least-privilege smoke (x86_64)
         timeout-minutes: 3
-        run: |
-          echo "Host perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)"
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          sudo env "PATH=$PATH" bash scripts/ci_live_smoke.sh --strict --mode least-priv --bin target/release/tls-xray
+        run: sudo env "PATH=$PATH" bash scripts/ci_live_smoke.sh --strict --mode least-priv --bin target/release/tls-xray
 
   verify-aarch64:
     name: Verify (aarch64)
@@ -147,7 +144,4 @@ jobs:
 
       - name: Live kernel zero-plaintext & least-privilege smoke (aarch64)
         timeout-minutes: 3
-        run: |
-          echo "Host perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)"
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          sudo env "PATH=$PATH" bash scripts/ci_live_smoke.sh --strict --mode least-priv --bin target/release/tls-xray
+        run: sudo env "PATH=$PATH" bash scripts/ci_live_smoke.sh --strict --mode least-priv --bin target/release/tls-xray

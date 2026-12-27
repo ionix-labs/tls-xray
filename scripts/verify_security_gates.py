@@ -958,6 +958,30 @@ def scan_rust_source(rel_label: str, raw_text: str) -> list[str]:
                 f"or `retprobe: true` on audited allowlist)"
             )
 
+    # Enforce the same strict retprobe allowlist on `attach_uprobe_multi_ret(...)` calls
+    # (ignoring its own `fn attach_uprobe_multi_ret(` definition).
+    for m in re.finditer(r"\battach_uprobe_multi_ret\b", code_no_strings):
+        prefix_before = code_no_strings[max(0, m.start() - 16) : m.start()]
+        if re.search(r"\bfn\s+$", prefix_before):
+            continue
+        p = m.end()
+        while p < n_code and code_no_strings[p].isspace():
+            p += 1
+        if p >= n_code or code_no_strings[p] != "(":
+            errors.append(f"{rel_label}: unvalidated non-call `attach_uprobe_multi_ret` reference")
+            continue
+        arg_list = _extract_balanced_parens(code_no_strings, p)
+        if arg_list is None:
+            errors.append(f"{rel_label}: unclosed `attach_uprobe_multi_ret(` call")
+            continue
+        args = _split_top_level_args(arg_list)
+        target_expr = args[0] if args else ""
+        if _extract_allowlisted_prog_field(target_expr) is None:
+            errors.append(
+                f"{rel_label}: unallowlisted `attach_uprobe_multi_ret` target `{target_expr}` "
+                f"(non-allowlisted programs such as Go/GnuTLS-import must never attach as uretprobe)"
+            )
+
     return errors
 
 

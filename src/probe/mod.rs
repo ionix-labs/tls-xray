@@ -157,12 +157,16 @@ mod linux_impl {
     use std::collections::HashSet;
     use std::ffi::CString;
     use std::mem::MaybeUninit;
-    use std::path::PathBuf;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::ptr::NonNull;
     use std::time::{Duration, Instant};
 
     use anyhow::{anyhow, bail, Context, Result};
     use libbpf_rs::skel::{OpenSkel, SkelBuilder};
-    use libbpf_rs::{ErrorKind, Link, MapCore, MapFlags, OpenObject, RingBufferBuilder};
+    use libbpf_rs::{
+        AsRawLibbpf, ErrorKind, Link, MapCore, MapFlags, OpenObject, RingBufferBuilder,
+    };
 
     use crate::events::{
         decode_ringbuf_event_ref, EventKind, KernelEvent, KernelEventRef, ProbeStats, STAT_COUNT,
@@ -256,6 +260,87 @@ mod linux_impl {
         Tick(ProbeStats),
     }
 
+    /// Attach an entry-only uprobe via `BPF_TRACE_UPROBE_MULTI` (`sys_bpf(BPF_LINK_CREATE)`),
+    /// which requires only `CAP_BPF + CAP_PERFMON` (zero `CAP_SYS_ADMIN`, even on Linux 7.0 where
+    /// `perf_uprobe_event_init()` was hardened to require `CAP_SYS_ADMIN`).
+    fn attach_uprobe_multi_entry(
+        prog: &libbpf_rs::ProgramMut<'_>,
+        path: &Path,
+        offset: usize,
+    ) -> libbpf_rs::Result<Link> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| libbpf_rs::Error::from_raw_os_error(libc::EINVAL))?;
+        let off = offset as std::os::raw::c_ulong;
+        let opts = libbpf_rs::libbpf_sys::bpf_uprobe_multi_opts {
+            sz: std::mem::size_of::<libbpf_rs::libbpf_sys::bpf_uprobe_multi_opts>()
+                as libbpf_rs::libbpf_sys::size_t,
+            offsets: &off as *const _,
+            cnt: 1,
+            retprobe: false,
+            ..Default::default()
+        };
+        // SAFETY: `prog.as_libbpf_object()` is a valid loaded `bpf_program*`, `c_path` is a valid
+        // NUL-terminated path, and `opts` borrows `off` strictly for the synchronous FFI call.
+        let ptr = unsafe {
+            libbpf_rs::libbpf_sys::bpf_program__attach_uprobe_multi(
+                prog.as_libbpf_object().as_ptr(),
+                -1,
+                c_path.as_ptr(),
+                std::ptr::null(),
+                &opts as *const _,
+            )
+        };
+        let Some(nn) = NonNull::new(ptr) else {
+            return Err(libbpf_rs::Error::from_raw_os_error(
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EINVAL),
+            ));
+        };
+        // SAFETY: `nn` is a newly allocated, non-null `bpf_link*` returned by libbpf.
+        Ok(unsafe { Link::from_ptr(nn) })
+    }
+
+    /// Attach an audited allowlisted uretprobe via `BPF_TRACE_UPROBE_MULTI` (`retprobe: true`).
+    /// Must ONLY be called on audited non-Go, non-GnuTLS-import exit programs (enforced by CI gate).
+    fn attach_uprobe_multi_ret(
+        prog: &libbpf_rs::ProgramMut<'_>,
+        path: &Path,
+        offset: usize,
+    ) -> libbpf_rs::Result<Link> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| libbpf_rs::Error::from_raw_os_error(libc::EINVAL))?;
+        let off = offset as std::os::raw::c_ulong;
+        let opts = libbpf_rs::libbpf_sys::bpf_uprobe_multi_opts {
+            sz: std::mem::size_of::<libbpf_rs::libbpf_sys::bpf_uprobe_multi_opts>()
+                as libbpf_rs::libbpf_sys::size_t,
+            offsets: &off as *const _,
+            cnt: 1,
+            retprobe: true,
+            ..Default::default()
+        };
+        // SAFETY: `prog.as_libbpf_object()` is a valid loaded `bpf_program*`, `c_path` is a valid
+        // NUL-terminated path, and `opts` borrows `off` strictly for the synchronous FFI call.
+        let ptr = unsafe {
+            libbpf_rs::libbpf_sys::bpf_program__attach_uprobe_multi(
+                prog.as_libbpf_object().as_ptr(),
+                -1,
+                c_path.as_ptr(),
+                std::ptr::null(),
+                &opts as *const _,
+            )
+        };
+        let Some(nn) = NonNull::new(ptr) else {
+            return Err(libbpf_rs::Error::from_raw_os_error(
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EINVAL),
+            ));
+        };
+        // SAFETY: `nn` is a newly allocated, non-null `bpf_link*` returned by libbpf.
+        Ok(unsafe { Link::from_ptr(nn) })
+    }
+
     pub struct TlsProbe<'obj> {
         skel: TlsXraySkel<'obj>,
         /// Global Layer-1 kernel fentry/fexit links (TCP + QUIC UDP).
@@ -266,6 +351,7 @@ mod linux_impl {
         discovery_cache: DiscoveryCache,
         scanned_pids: HashSet<(u32, u64)>,
         attached_libs: Vec<PathBuf>,
+        use_uprobe_multi: bool,
         cfg: ProbeConfig,
         last_rescan: Instant,
     }
@@ -397,6 +483,38 @@ mod linux_impl {
                 .progs
                 .udpv6_recvmsg_exit_v619
                 .set_autoload(udpv6_vlen == Some(4));
+
+            // Prefer BPF_TRACE_UPROBE_MULTI on Linux >= 6.6 (detected via vmlinux BTF) so Layer-2
+            // uprobe attachment uses sys_bpf(BPF_LINK_CREATE) with CAP_BPF + CAP_PERFMON only and
+            // never requires CAP_SYS_ADMIN even on Linux 7.0+ (where perf_uprobe_event_init does).
+            let use_uprobe_multi = detect_btf_func_vlen("bpf_uprobe_multi_link_attach")?.is_some();
+            if use_uprobe_multi {
+                let set_multi = |prog: &mut libbpf_rs::OpenProgramMut<'_>| {
+                    // SAFETY: `prog.as_libbpf_object()` is a valid non-null `bpf_program*` owned by `open_skel`.
+                    unsafe {
+                        libbpf_rs::libbpf_sys::bpf_program__set_expected_attach_type(
+                            prog.as_libbpf_object().as_ptr(),
+                            libbpf_rs::libbpf_sys::BPF_TRACE_UPROBE_MULTI,
+                        );
+                    }
+                };
+                set_multi(&mut open_skel.progs.on_ssl_handshake_enter);
+                set_multi(&mut open_skel.progs.on_ssl_handshake_exit);
+                set_multi(&mut open_skel.progs.on_ssl_free);
+                set_multi(&mut open_skel.progs.on_d2i_x509_enter);
+                set_multi(&mut open_skel.progs.on_d2i_x509_exit);
+                set_multi(&mut open_skel.progs.on_i2d_x509_enter);
+                set_multi(&mut open_skel.progs.on_i2d_x509_exit);
+                set_multi(&mut open_skel.progs.on_x509_verify_enter);
+                set_multi(&mut open_skel.progs.on_x509_verify_exit);
+                set_multi(&mut open_skel.progs.on_gnutls_handshake_exit);
+                set_multi(&mut open_skel.progs.on_gnutls_x509_crt_import);
+                set_multi(&mut open_skel.progs.on_gnutls_vfy_enter);
+                set_multi(&mut open_skel.progs.on_gnutls_vfy3_enter);
+                set_multi(&mut open_skel.progs.on_gnutls_vfy2_enter);
+                set_multi(&mut open_skel.progs.on_gnutls_vfy_exit);
+                set_multi(&mut open_skel.progs.on_go_x509_parse_cert);
+            }
 
             let skel = open_skel.load().map_err(|err| {
                 let kernel_rel = read_kernel_release();
@@ -620,6 +738,7 @@ mod linux_impl {
                 discovery_cache: DiscoveryCache::new(),
                 scanned_pids: HashSet::new(),
                 attached_libs: Vec::new(),
+                use_uprobe_multi,
                 cfg,
                 last_rescan: Instant::now(),
             };
@@ -639,6 +758,7 @@ mod linux_impl {
             progs: &mut skel::TlsXrayProgs<'_>,
             registry: &mut UprobeLinkRegistry<Link>,
             target: &LibraryTarget,
+            use_uprobe_multi: bool,
         ) -> bool {
             let key = (target.dev, target.ino);
             if !registry.can_attach(&key) {
@@ -646,18 +766,27 @@ mod linux_impl {
             }
             let mut target_links = Vec::new();
             let p = &target.path;
+            let attach_entry = |prog: &libbpf_rs::ProgramMut<'_>, off: u64| {
+                if use_uprobe_multi {
+                    attach_uprobe_multi_entry(prog, p, off as usize)
+                } else {
+                    prog.attach_uprobe(false, -1, p, off as usize)
+                }
+            };
 
             // OpenSSL / BoringSSL atomic (uprobe, uretprobe) pairs
             for hs_sym in ["SSL_do_handshake", "SSL_connect", "SSL_accept"] {
                 if let Some(&off) = target.openssl_symbols.get(hs_sym) {
-                    if let (Ok(l_en), Ok(l_ex)) = (
-                        progs
-                            .on_ssl_handshake_enter
-                            .attach_uprobe(false, -1, p, off as usize),
+                    let l_ex = if use_uprobe_multi {
+                        attach_uprobe_multi_ret(&progs.on_ssl_handshake_exit, p, off as usize)
+                    } else {
                         progs
                             .on_ssl_handshake_exit
-                            .attach_uprobe(true, -1, p, off as usize),
-                    ) {
+                            .attach_uprobe(true, -1, p, off as usize)
+                    };
+                    if let (Ok(l_en), Ok(l_ex)) =
+                        (attach_entry(&progs.on_ssl_handshake_enter, off), l_ex)
+                    {
                         target_links.push(l_en);
                         target_links.push(l_ex);
                     }
@@ -666,49 +795,50 @@ mod linux_impl {
 
             for cleanup_sym in ["SSL_free", "SSL_clear"] {
                 if let Some(&off) = target.openssl_symbols.get(cleanup_sym) {
-                    if let Ok(l) = progs.on_ssl_free.attach_uprobe(false, -1, p, off as usize) {
+                    if let Ok(l) = attach_entry(&progs.on_ssl_free, off) {
                         target_links.push(l);
                     }
                 }
             }
 
             if let Some(&off) = target.openssl_symbols.get("d2i_X509") {
-                if let (Ok(l_en), Ok(l_ex)) = (
-                    progs
-                        .on_d2i_x509_enter
-                        .attach_uprobe(false, -1, p, off as usize),
+                let l_ex = if use_uprobe_multi {
+                    attach_uprobe_multi_ret(&progs.on_d2i_x509_exit, p, off as usize)
+                } else {
                     progs
                         .on_d2i_x509_exit
-                        .attach_uprobe(true, -1, p, off as usize),
-                ) {
+                        .attach_uprobe(true, -1, p, off as usize)
+                };
+                if let (Ok(l_en), Ok(l_ex)) = (attach_entry(&progs.on_d2i_x509_enter, off), l_ex) {
                     target_links.push(l_en);
                     target_links.push(l_ex);
                 }
             }
 
             if let Some(&off) = target.openssl_symbols.get("i2d_X509") {
-                if let (Ok(l_en), Ok(l_ex)) = (
-                    progs
-                        .on_i2d_x509_enter
-                        .attach_uprobe(false, -1, p, off as usize),
+                let l_ex = if use_uprobe_multi {
+                    attach_uprobe_multi_ret(&progs.on_i2d_x509_exit, p, off as usize)
+                } else {
                     progs
                         .on_i2d_x509_exit
-                        .attach_uprobe(true, -1, p, off as usize),
-                ) {
+                        .attach_uprobe(true, -1, p, off as usize)
+                };
+                if let (Ok(l_en), Ok(l_ex)) = (attach_entry(&progs.on_i2d_x509_enter, off), l_ex) {
                     target_links.push(l_en);
                     target_links.push(l_ex);
                 }
             }
 
             if let Some(&off) = target.openssl_symbols.get("X509_verify_cert") {
-                if let (Ok(l_en), Ok(l_ex)) = (
-                    progs
-                        .on_x509_verify_enter
-                        .attach_uprobe(false, -1, p, off as usize),
+                let l_ex = if use_uprobe_multi {
+                    attach_uprobe_multi_ret(&progs.on_x509_verify_exit, p, off as usize)
+                } else {
                     progs
                         .on_x509_verify_exit
-                        .attach_uprobe(true, -1, p, off as usize),
-                ) {
+                        .attach_uprobe(true, -1, p, off as usize)
+                };
+                if let (Ok(l_en), Ok(l_ex)) = (attach_entry(&progs.on_x509_verify_enter, off), l_ex)
+                {
                     target_links.push(l_en);
                     target_links.push(l_ex);
                 }
@@ -716,45 +846,44 @@ mod linux_impl {
 
             // Layer 2C: GnuTLS public X.509 DER & verify peers probes (zero record plaintext hooks)
             if let Some(&off) = target.gnutls_symbols.get("gnutls_handshake") {
-                if let (Ok(l_en), Ok(l_ex)) = (
-                    progs
-                        .on_ssl_handshake_enter
-                        .attach_uprobe(false, -1, p, off as usize),
+                let l_ex = if use_uprobe_multi {
+                    attach_uprobe_multi_ret(&progs.on_gnutls_handshake_exit, p, off as usize)
+                } else {
                     progs
                         .on_gnutls_handshake_exit
-                        .attach_uprobe(true, -1, p, off as usize),
-                ) {
+                        .attach_uprobe(true, -1, p, off as usize)
+                };
+                if let (Ok(l_en), Ok(l_ex)) =
+                    (attach_entry(&progs.on_ssl_handshake_enter, off), l_ex)
+                {
                     target_links.push(l_en);
                     target_links.push(l_ex);
                 }
             }
 
             if let Some(&off) = target.gnutls_symbols.get("gnutls_deinit") {
-                if let Ok(l) = progs.on_ssl_free.attach_uprobe(false, -1, p, off as usize) {
+                if let Ok(l) = attach_entry(&progs.on_ssl_free, off) {
                     target_links.push(l);
                 }
             }
 
             // Entry-only uprobe on gnutls_x509_crt_import (ZERO uretprobe)
             if let Some(&off) = target.gnutls_symbols.get("gnutls_x509_crt_import") {
-                if let Ok(l) =
-                    progs
-                        .on_gnutls_x509_crt_import
-                        .attach_uprobe(false, -1, p, off as usize)
-                {
+                if let Ok(l) = attach_entry(&progs.on_gnutls_x509_crt_import, off) {
                     target_links.push(l);
                 }
             }
 
             if let Some(&off) = target.gnutls_symbols.get("gnutls_certificate_verify_peers") {
-                if let (Ok(l_en), Ok(l_ex)) = (
-                    progs
-                        .on_gnutls_vfy_enter
-                        .attach_uprobe(false, -1, p, off as usize),
+                let l_ex = if use_uprobe_multi {
+                    attach_uprobe_multi_ret(&progs.on_gnutls_vfy_exit, p, off as usize)
+                } else {
                     progs
                         .on_gnutls_vfy_exit
-                        .attach_uprobe(true, -1, p, off as usize),
-                ) {
+                        .attach_uprobe(true, -1, p, off as usize)
+                };
+                if let (Ok(l_en), Ok(l_ex)) = (attach_entry(&progs.on_gnutls_vfy_enter, off), l_ex)
+                {
                     target_links.push(l_en);
                     target_links.push(l_ex);
                 }
@@ -764,14 +893,15 @@ mod linux_impl {
                 .gnutls_symbols
                 .get("gnutls_certificate_verify_peers3")
             {
-                if let (Ok(l_en), Ok(l_ex)) = (
-                    progs
-                        .on_gnutls_vfy3_enter
-                        .attach_uprobe(false, -1, p, off as usize),
+                let l_ex = if use_uprobe_multi {
+                    attach_uprobe_multi_ret(&progs.on_gnutls_vfy_exit, p, off as usize)
+                } else {
                     progs
                         .on_gnutls_vfy_exit
-                        .attach_uprobe(true, -1, p, off as usize),
-                ) {
+                        .attach_uprobe(true, -1, p, off as usize)
+                };
+                if let (Ok(l_en), Ok(l_ex)) = (attach_entry(&progs.on_gnutls_vfy3_enter, off), l_ex)
+                {
                     target_links.push(l_en);
                     target_links.push(l_ex);
                 }
@@ -781,14 +911,15 @@ mod linux_impl {
                 .gnutls_symbols
                 .get("gnutls_certificate_verify_peers2")
             {
-                if let (Ok(l_en), Ok(l_ex)) = (
-                    progs
-                        .on_gnutls_vfy2_enter
-                        .attach_uprobe(false, -1, p, off as usize),
+                let l_ex = if use_uprobe_multi {
+                    attach_uprobe_multi_ret(&progs.on_gnutls_vfy_exit, p, off as usize)
+                } else {
                     progs
                         .on_gnutls_vfy_exit
-                        .attach_uprobe(true, -1, p, off as usize),
-                ) {
+                        .attach_uprobe(true, -1, p, off as usize)
+                };
+                if let (Ok(l_en), Ok(l_ex)) = (attach_entry(&progs.on_gnutls_vfy2_enter, off), l_ex)
+                {
                     target_links.push(l_en);
                     target_links.push(l_ex);
                 }
@@ -796,11 +927,7 @@ mod linux_impl {
 
             // Go >= 1.18 entry-only uprobe (NEVER uretprobe on Go!)
             if let Some(go_off) = target.go_parse_cert_offset {
-                if let Ok(l) =
-                    progs
-                        .on_go_x509_parse_cert
-                        .attach_uprobe(false, -1, p, go_off as usize)
-                {
+                if let Ok(l) = attach_entry(&progs.on_go_x509_parse_cert, go_off) {
                     target_links.push(l);
                 }
             }
@@ -819,6 +946,7 @@ mod linux_impl {
             );
             let live_opt = (!include_system_dirs).then_some(&scan.live_inodes);
             let progs = &mut self.skel.progs;
+            let use_uprobe_multi = self.use_uprobe_multi;
             let _ = process_discovery_candidates(
                 &scan.candidates,
                 live_opt,
@@ -826,7 +954,9 @@ mod linux_impl {
                 &mut self.discovery_cache,
                 true,
                 inspect_candidate,
-                |registry, target| Self::attach_target_to_progs(progs, registry, target),
+                |registry, target| {
+                    Self::attach_target_to_progs(progs, registry, target, use_uprobe_multi)
+                },
             );
             self.attached_libs = self.uprobe_registry.attached_paths();
             if include_system_dirs && !self.cfg.extra_libs.is_empty() {
@@ -924,6 +1054,7 @@ mod linux_impl {
                         if self.scanned_pids.insert((pid, cgroup_id)) {
                             let candidates = collect_candidates_for_pid(pid, &self.discovery_cache);
                             let progs = &mut self.skel.progs;
+                            let use_uprobe_multi = self.use_uprobe_multi;
                             let newly_attached = process_discovery_candidates(
                                 &candidates,
                                 None,
@@ -932,7 +1063,12 @@ mod linux_impl {
                                 true,
                                 inspect_candidate,
                                 |registry, target| {
-                                    Self::attach_target_to_progs(progs, registry, target)
+                                    Self::attach_target_to_progs(
+                                        progs,
+                                        registry,
+                                        target,
+                                        use_uprobe_multi,
+                                    )
                                 },
                             );
                             if newly_attached > 0 {
