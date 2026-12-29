@@ -522,15 +522,65 @@
     }
 
     const copyBtn = document.getElementById("copy-cmd-btn");
+    const cmdEl = document.getElementById("quickstart-cmd");
+    const QUICKSTART_COMMANDS = {
+      docker: cmdEl.textContent || "",
+      binary:
+        "curl -fsSLO https://github.com/ionix-labs/tls-xray/releases/download/v0.5.0/tls-xray-v0.5.0-linux-x86_64.tar.gz && tar -xzf tls-xray-v0.5.0-linux-x86_64.tar.gz && sudo ./tls-xray-v0.5.0-linux-x86_64/tls-xray scan --duration 30s --cbom-spec 1.7 --cbom cbom.json",
+    };
+
+    for (const tab of document.querySelectorAll(".tab-btn")) {
+      tab.addEventListener("click", () => {
+        const mode = tab.getAttribute("data-mode");
+        if (!mode || !Object.prototype.hasOwnProperty.call(QUICKSTART_COMMANDS, mode)) {
+          return;
+        }
+        cmdEl.textContent = QUICKSTART_COMMANDS[mode];
+        for (const other of document.querySelectorAll(".tab-btn")) {
+          const active = other === tab;
+          other.classList.toggle("is-active", active);
+          other.setAttribute("aria-selected", String(active));
+        }
+      });
+    }
+
+    const downgradesCta = document.getElementById("filter-downgrades-cta");
+    if (downgradesCta) {
+      downgradesCta.addEventListener("click", () => {
+        document.getElementById("filter-search").value = "";
+        document.getElementById("filter-category").value = "all";
+        document.getElementById("filter-scope").value = "all";
+        document.getElementById("filter-pqc").value = "all";
+        document.getElementById("filter-anomaly").value = "downgrade";
+        document.getElementById("filter-sc081").value = "all";
+        renderTable();
+        const tableWrap = document.querySelector(".table-wrap");
+        if (tableWrap && tableWrap.scrollIntoView) {
+          tableWrap.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+    }
+
     copyBtn.addEventListener("click", async () => {
-      const cmd = document.getElementById("quickstart-cmd").textContent || "";
+      const cmd = cmdEl.textContent || "";
+      const defaultLabel = "Copy 30s Audit Command";
       try {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           await navigator.clipboard.writeText(cmd);
+        } else {
+          const tmp = document.createElement("textarea");
+          tmp.value = cmd;
+          tmp.setAttribute("readonly", "");
+          tmp.style.position = "fixed";
+          tmp.style.opacity = "0";
+          document.body.appendChild(tmp);
+          tmp.select();
+          document.execCommand("copy");
+          document.body.removeChild(tmp);
         }
-        copyBtn.textContent = "Copied";
+        copyBtn.textContent = "Copied!";
         window.setTimeout(() => {
-          copyBtn.textContent = "Copy Command";
+          copyBtn.textContent = defaultLabel;
         }, 1800);
       } catch (_) {
         copyBtn.textContent = "Copy Failed";
